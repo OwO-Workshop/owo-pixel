@@ -281,3 +281,36 @@ fn enforces_pre_allocation_dimension_and_cel_budget_caps() {
         })
     ));
 }
+
+#[test]
+fn erased_empty_cel_and_oversized_rgba_palette_are_handled_cleanly() {
+    // 1. Erasing the last opaque pixel via set_pixel leaves an all-transparent cel in Document;
+    //    encode_opix skips it so round-trip never fails or diverges.
+    let mut doc =
+        Document::new(CanvasSize::new(16, 16).expect("size"), ColorMode::Rgba32).expect("doc");
+    let lid = doc.root_layers()[0];
+    let fid = doc.frame_id(0).expect("f0");
+    doc.set_pixel(lid, fid, 3, 3, PixelValue::Rgba(Rgba8::WHITE))
+        .expect("paint");
+    doc.set_pixel(lid, fid, 3, 3, PixelValue::Rgba(Rgba8::TRANSPARENT))
+        .expect("erase");
+    let bytes = encode_document(&doc).expect("encode after erase");
+    let decoded = decode_opix(&bytes, &OpixDecodeLimits::default()).expect("decode after erase");
+    assert_eq!(
+        doc.composite_frame_hash(0).expect("orig"),
+        decoded.document.composite_frame_hash(0).expect("decoded")
+    );
+
+    // 2. Rgba32 palette exceeding 256 entries fails closed on encode (matching decode cap).
+    let oversized = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None)
+        .expect("core allows >256 rgba palette");
+    doc.set_palette(oversized).expect("set palette");
+    assert!(matches!(
+        encode_document(&doc),
+        Err(IoError::LimitExceeded {
+            kind: "palette_entries",
+            limit: 256,
+            requested: 257,
+        })
+    ));
+}

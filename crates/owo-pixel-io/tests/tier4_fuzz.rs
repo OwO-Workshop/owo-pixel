@@ -130,6 +130,62 @@ fn rejects_zip_bomb_and_forged_headers_without_oom_or_panic() {
         decode_opix(&forged, &OpixDecodeLimits::default()),
         Err(IoError::LimitExceeded { kind: "layers", .. })
     ));
+
+    // Memory-amplification attack: 1 cel_data reused across 2 frames with different x offsets.
+    let raw = [255u8, 0, 0, 255];
+    let compressed = lz4_flex::block::compress(&raw);
+    let mut amp = Vec::new();
+    amp.extend_from_slice(OPIX_MAGIC_V1);
+    amp.extend_from_slice(&16u16.to_le_bytes()); // width
+    amp.extend_from_slice(&16u16.to_le_bytes()); // height
+    amp.push(2); // Rgba32
+    amp.push(0); // flags
+    amp.push(0); // transparent_flag
+    amp.push(0); // transparent_idx
+    amp.extend_from_slice(&0u16.to_le_bytes()); // palette_len
+    amp.extend_from_slice(&1u16.to_le_bytes()); // layer_count
+    amp.extend_from_slice(&2u16.to_le_bytes()); // frame_count
+    amp.extend_from_slice(&0u16.to_le_bytes()); // tag_count
+    amp.extend_from_slice(&1u32.to_le_bytes()); // cel_data_count
+    amp.extend_from_slice(&2u32.to_le_bytes()); // cel_count
+    amp.extend_from_slice(&0u32.to_le_bytes()); // metadata_count
+    // 1 image layer
+    amp.extend_from_slice(&(-1i32).to_le_bytes());
+    amp.push(0);
+    amp.push(1);
+    amp.push(255);
+    amp.push(0);
+    amp.extend_from_slice(&1u16.to_le_bytes());
+    amp.push(b'L');
+    // 2 frames
+    amp.extend_from_slice(&100u32.to_le_bytes());
+    amp.extend_from_slice(&100u32.to_le_bytes());
+    // 1 cel_data (1x1 RGBA32)
+    amp.extend_from_slice(&1u16.to_le_bytes());
+    amp.extend_from_slice(&1u16.to_le_bytes());
+    amp.extend_from_slice(&4u32.to_le_bytes());
+    amp.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    amp.extend_from_slice(&compressed);
+    // 2 placements referencing data_idx=0 with different x (0 vs 1)
+    amp.extend_from_slice(&0u16.to_le_bytes());
+    amp.extend_from_slice(&0u16.to_le_bytes());
+    amp.extend_from_slice(&0i32.to_le_bytes());
+    amp.extend_from_slice(&0i32.to_le_bytes());
+    amp.push(255);
+    amp.extend_from_slice(&0u32.to_le_bytes());
+    amp.extend_from_slice(&0u16.to_le_bytes());
+    amp.extend_from_slice(&1u16.to_le_bytes());
+    amp.extend_from_slice(&1i32.to_le_bytes()); // different x!
+    amp.extend_from_slice(&0i32.to_le_bytes());
+    amp.push(255);
+    amp.extend_from_slice(&0u32.to_le_bytes());
+    let amp = seal_with_digest(amp);
+    assert!(matches!(
+        decode_opix(&amp, &OpixDecodeLimits::default()),
+        Err(IoError::InvalidFormat {
+            context: "cel_data_reused_across_layers_or_offsets",
+        })
+    ));
 }
 
 #[test]

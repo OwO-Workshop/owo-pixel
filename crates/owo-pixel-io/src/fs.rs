@@ -83,22 +83,32 @@ pub fn write_atomic(
     let target = resolve_target_path(path, confined_root)?;
 
     // Refuse to overwrite an existing symlink even in unconfined mode.
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(IoError::PathRejected {
-                reason: "target_is_symlink",
-            });
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(IoError::PathRejected {
+                    reason: "target_is_symlink",
+                });
+            }
+            if meta.is_dir() {
+                return Err(IoError::PathRejected {
+                    reason: "target_is_directory",
+                });
+            }
         }
-        if meta.is_dir() {
-            return Err(IoError::PathRejected {
-                reason: "target_is_directory",
-            });
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(IoError::Io(err)),
     }
 
-    let parent = target.parent().ok_or(IoError::PathRejected {
-        reason: "missing_parent_directory",
-    })?;
+    let parent = match target.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => {
+            return Err(IoError::PathRejected {
+                reason: "missing_parent_directory",
+            });
+        }
+    };
     if !parent.is_dir() {
         return Err(IoError::PathRejected {
             reason: "parent_not_directory",
@@ -161,7 +171,21 @@ pub fn load_opix(
     }
 
     let file = File::open(&target)?;
-    let cap = usize::try_from(meta.len())
+    // Re-validate opened file descriptor to close the lstat->open TOCTOU window.
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(IoError::PathRejected {
+            reason: "target_not_regular_file",
+        });
+    }
+    if opened_meta.len() > limits.max_file_bytes as u64 {
+        return Err(IoError::LimitExceeded {
+            kind: "file_bytes",
+            limit: limits.max_file_bytes,
+            requested: usize::try_from(opened_meta.len()).unwrap_or(usize::MAX),
+        });
+    }
+    let cap = usize::try_from(opened_meta.len())
         .unwrap_or(limits.max_file_bytes)
         .min(limits.max_file_bytes);
     let mut bytes = Vec::with_capacity(cap);

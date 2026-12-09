@@ -155,12 +155,16 @@ pub fn encode_opix(doc: &Document, metadata: &OpixMetadata) -> Result<Vec<u8>, I
                 context: "frame_count_overflow",
             })?;
             if let Some(cel) = doc.cel(lid, frame.id) {
+                let buf = doc.cel_buffer(cel.data_id).ok_or(IoError::InvalidFormat {
+                    context: "missing_cel_buffer",
+                })?;
+                // Skip all-transparent cels so decode_opix never drops a cel silently.
+                if buf.non_empty_bounds(doc.palette()).is_none() {
+                    continue;
+                }
                 let data_index = if let Some(&existing) = cel_data_map.get(&cel.data_id) {
                     existing
                 } else {
-                    let buf = doc.cel_buffer(cel.data_id).ok_or(IoError::InvalidFormat {
-                        context: "missing_cel_buffer",
-                    })?;
                     let idx = u32::try_from(cel_data_buffers.len()).map_err(|_| {
                         IoError::InvalidFormat {
                             context: "cel_data_count_overflow",
@@ -183,6 +187,17 @@ pub fn encode_opix(doc: &Document, metadata: &OpixMetadata) -> Result<Vec<u8>, I
     }
 
     let palette = doc.palette();
+    let max_palette = doc
+        .color_mode()
+        .max_palette_entries()
+        .unwrap_or(MAX_PALETTE_INDEXED8);
+    if palette.entries().len() > max_palette {
+        return Err(IoError::LimitExceeded {
+            kind: "palette_entries",
+            limit: max_palette,
+            requested: palette.entries().len(),
+        });
+    }
     let palette_len =
         u16::try_from(palette.entries().len()).map_err(|_| IoError::InvalidFormat {
             context: "palette_len_overflow",
@@ -608,7 +623,7 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
     }
 
     // 7. LZ4-compressed sparse cel data pool with strict pre-allocation & zip-bomb guards.
-    let mut cel_buffers: Vec<PixelBuffer> = Vec::with_capacity(cel_data_count);
+    let mut cel_buffers: Vec<Option<PixelBuffer>> = Vec::with_capacity(cel_data_count);
     let mut total_decompressed: usize = 0;
     for _ in 0..cel_data_count {
         let cw = r.read_u16("cel_width")?;
@@ -654,13 +669,13 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
                 context: "lz4_output_size_mismatch",
             });
         }
-        cel_buffers.push(pixel_buffer_from_raw(color_mode, cw, ch, raw)?);
+        cel_buffers.push(Some(pixel_buffer_from_raw(color_mode, cw, ch, raw)?));
     }
 
-    // 8. Cel placements (reconstructing linked cels).
+    // 8. Cel placements (reconstructing linked cels without cloning buffers).
     let mut prev_key: Option<(u16, u16)> = None;
     let mut referenced_data: BTreeSet<usize> = BTreeSet::new();
-    let mut link_sources: BTreeMap<(LayerId, usize, i32, i32), FrameId> = BTreeMap::new();
+    let mut data_owners: Vec<Option<(LayerId, FrameId, i32, i32)>> = vec![None; cel_data_count];
 
     for _ in 0..cel_count {
         let layer_idx = r.read_u16("cel_layer_index")?;
@@ -696,16 +711,26 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
         }
         referenced_data.insert(data_idx);
 
-        let link_key = (lid, data_idx, x, y);
-        if let Some(&src_fid) = link_sources.get(&link_key) {
+        if let Some((owner_lid, src_fid, owner_x, owner_y)) = data_owners[data_idx] {
+            if owner_lid != lid || owner_x != x || owner_y != y {
+                return Err(IoError::InvalidFormat {
+                    context: "cel_data_reused_across_layers_or_offsets",
+                });
+            }
             doc.link_cel(lid, src_fid, fid)?;
             doc.set_cel_opacity(lid, fid, opacity)?;
         } else {
-            let placed = doc.put_cel(lid, fid, x, y, cel_buffers[data_idx].clone())?;
-            if placed.is_some() {
-                doc.set_cel_opacity(lid, fid, opacity)?;
-                link_sources.insert(link_key, fid);
+            let buf = cel_buffers[data_idx].take().ok_or(IoError::InvalidFormat {
+                context: "cel_data_already_consumed",
+            })?;
+            let placed = doc.put_cel(lid, fid, x, y, buf)?;
+            if placed.is_none() {
+                return Err(IoError::InvalidFormat {
+                    context: "empty_cel_buffer",
+                });
             }
+            doc.set_cel_opacity(lid, fid, opacity)?;
+            data_owners[data_idx] = Some((lid, fid, x, y));
         }
     }
 
@@ -723,7 +748,6 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
     // 9. Canonical sorted UTF-8 metadata.
     let mut metadata = OpixMetadata::new();
     let mut total_meta_bytes: usize = 0;
-    let mut prev_meta_key: Option<String> = None;
     for _ in 0..metadata_count {
         let k_len = usize::from(r.read_u16("metadata_key_len")?);
         if k_len == 0 || k_len > MAX_METADATA_KEY_BYTES {
@@ -768,14 +792,13 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
             })?
             .to_string();
 
-        if let Some(ref prev) = prev_meta_key
+        if let Some(prev) = metadata.keys().next_back()
             && key <= *prev
         {
             return Err(IoError::InvalidFormat {
                 context: "metadata_order_or_duplicate",
             });
         }
-        prev_meta_key = Some(key.clone());
         metadata.insert(key, val);
     }
 
