@@ -399,6 +399,26 @@ def run_tier2_integration(repo_root: Path) -> dict[str, Any]:
                     {"code": "missing_theme_css", "file": "ui/themes/themes.css", "message": f"missing theme selector {preset}"}
                 )
 
+    # 3b. Cross-check JS stream topic constants against crates/owo-pixeld/src/abilities.rs
+    abilities_path = repo_root / "crates/owo-pixeld/src/abilities.rs"
+    stream_js_path = repo_root / "ui/stream.js"
+    if abilities_path.is_file() and stream_js_path.is_file():
+        abilities_src = abilities_path.read_text(encoding="utf-8")
+        stream_src = stream_js_path.read_text(encoding="utf-8")
+        for topic_const in ("TOPIC_DIRTY_RECT", "TOPIC_DOC_CHANGED", "TOPIC_LOCK_CHANGED"):
+            rust_line = next((ln for ln in abilities_src.splitlines() if f"const {topic_const}" in ln), "")
+            js_line = next((ln for ln in stream_src.splitlines() if f"const {topic_const}" in ln), "")
+            rust_val = rust_line.split('"')[1] if '"' in rust_line else ""
+            js_val = js_line.split('"')[1] if '"' in js_line else ""
+            if not rust_val or rust_val != js_val:
+                errors.append(
+                    {
+                        "code": "topic_drift",
+                        "file": "ui/stream.js",
+                        "message": f"{topic_const} mismatch: Rust={rust_val!r} vs JS={js_val!r}",
+                    }
+                )
+
     # 4. Run ui/ui-kit/owo-ui.js in Node with DOM mock to test switching all 9 themes
     theme_js = r"""
 import assert from 'node:assert/strict';
