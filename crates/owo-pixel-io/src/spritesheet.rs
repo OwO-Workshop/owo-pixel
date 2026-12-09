@@ -5,12 +5,13 @@ use std::path::Path;
 
 use owo_pixel_core::{BlendMode, ColorMode, Document, LayerId, LayerKind, TagDirection};
 
+use crate::IoError;
+use crate::fs::write_atomic_batch;
 use crate::json::{JsonValue, format_rgb_hex};
 use crate::png::{
     SpriteSheetGeometry, SpriteSheetLayout, compute_spritesheet_geometry, encode_png_rgba,
     encode_spritesheet_png,
 };
-use crate::{IoError, write_atomic};
 
 /// Required logical grid width/height for `OwO Spec` `16x16` OwO Buddy sprites.
 pub const OWO_BUDDY_LOGICAL_SIZE: u16 = 16;
@@ -219,8 +220,10 @@ pub fn export_aseprite_spritesheet_atomic(
 ) -> Result<SpriteSheetGeometry, IoError> {
     let (png_bytes, geom) = encode_spritesheet_png(doc, options.layout)?;
     let (json_text, _) = encode_aseprite_json(doc, options)?;
-    write_atomic(png_path, &png_bytes, confined_root)?;
-    write_atomic(json_path, json_text.as_bytes(), confined_root)?;
+    write_atomic_batch(
+        &[(png_path, &png_bytes), (json_path, json_text.as_bytes())],
+        confined_root,
+    )?;
     Ok(geom)
 }
 
@@ -343,7 +346,7 @@ pub fn encode_owo_buddy_json(
     let strip_width = frame_size * (OWO_BUDDY_FRAMES_PER_POSE as u32);
     let strip_height = frame_size * (OWO_BUDDY_POSE_COUNT as u32);
 
-    let default_pose_slugs = ["typing", "idle", "thinking", "alarmed"];
+    let default_pose_slugs = ["typing", "waving", "snoozing", "alarmed"];
     let mut poses_json = Vec::with_capacity(OWO_BUDDY_POSE_COUNT);
     for (row, &default_slug) in default_pose_slugs.iter().enumerate() {
         let start_frame = row * OWO_BUDDY_FRAMES_PER_POSE;
@@ -486,8 +489,10 @@ pub fn export_owo_buddy_atomic(
     }
 
     let png_bytes = encode_png_rgba(strip_w as u32, strip_h as u32, &sheet_rgba)?;
-    write_atomic(png_path, &png_bytes, confined_root)?;
-    write_atomic(json_path, json_text.as_bytes(), confined_root)?;
+    write_atomic_batch(
+        &[(png_path, &png_bytes), (json_path, json_text.as_bytes())],
+        confined_root,
+    )?;
     Ok(validation)
 }
 

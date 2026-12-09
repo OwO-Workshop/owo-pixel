@@ -204,6 +204,40 @@ fn confined_exports_fail_closed_on_traversal_nul_and_symlink_escape() {
     assert!(matches!(err, IoError::PathRejected { .. }));
     assert!(!outside.join("escape.png").exists());
 
+    // Multi-file atomic batch rejects 2nd escaping path without writing 1st valid file.
+    let err = export_owo_engine_clut_atomic(
+        Path::new("no_partial.png"),
+        Path::new("../escape.clut.json"),
+        Path::new("no_partial.lut"),
+        &doc,
+        &ClutExportOptions::default(),
+        Some(&root),
+    )
+    .expect_err("must reject escaping 2nd path");
+    assert!(matches!(err, IoError::PathRejected { .. }));
+    assert!(
+        !root.join("no_partial.png").exists(),
+        "batch export must not leave partial 1st file on disk"
+    );
+
+    // Multi-file atomic batch rejects duplicate target paths without writing anything.
+    let err = export_owo_engine_clut_atomic(
+        Path::new("dup.png"),
+        Path::new("dup.png"),
+        Path::new("dup.lut"),
+        &doc,
+        &ClutExportOptions::default(),
+        Some(&root),
+    )
+    .expect_err("must reject duplicate target path");
+    assert!(matches!(
+        err,
+        IoError::PathRejected {
+            reason: "duplicate_export_target_path"
+        }
+    ));
+    assert!(!root.join("dup.png").exists());
+
     // Absolute outside-root path
     let err = export_gif_atomic(
         &outside.join("escape.gif"),

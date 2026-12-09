@@ -293,40 +293,32 @@ pub fn encode_spritesheet_png(
     }
 
     // Attempt palette-indexed packing if document is Indexed4/Indexed8 and all frames are palette-exact.
-    if let Some(bit_depth) = indexed_bit_depth(doc.color_mode()) {
-        let mut all_indexed = Vec::with_capacity(frames_rgba.len());
-        let mut exact = true;
-        for frame_buf in &frames_rgba {
-            if let Some((_, indices)) = try_map_rgba_to_doc_palette(doc, frame_buf) {
-                all_indexed.push(indices);
-            } else {
-                exact = false;
-                break;
+    let has_empty_grid_cells = (geom.columns as usize) * (geom.rows as usize) > geom.frames.len();
+    if let Some((bit_depth, transparent_slot, all_indexed)) =
+        try_map_frames_to_doc_palette(doc, &frames_rgba)
+        && (!has_empty_grid_cells || transparent_slot.is_some())
+    {
+        let fill = transparent_slot.unwrap_or(0);
+        let mut sheet = vec![fill; sw * sh];
+        for (rect, frame_indices) in geom.frames.iter().zip(all_indexed.iter()) {
+            let fw = rect.w as usize;
+            let fh = rect.h as usize;
+            let ox = rect.x as usize;
+            let oy = rect.y as usize;
+            for y in 0..fh {
+                let src = y * fw;
+                let dst = (oy + y) * sw + ox;
+                sheet[dst..dst + fw].copy_from_slice(&frame_indices[src..src + fw]);
             }
         }
-        if exact {
-            let fill = doc.palette().transparent_index().unwrap_or(0);
-            let mut sheet = vec![fill; sw * sh];
-            for (rect, frame_indices) in geom.frames.iter().zip(all_indexed.iter()) {
-                let fw = rect.w as usize;
-                let fh = rect.h as usize;
-                let ox = rect.x as usize;
-                let oy = rect.y as usize;
-                for y in 0..fh {
-                    let src = y * fw;
-                    let dst = (oy + y) * sw + ox;
-                    sheet[dst..dst + fw].copy_from_slice(&frame_indices[src..src + fw]);
-                }
-            }
-            let bytes = encode_png_indexed(
-                geom.sheet_width,
-                geom.sheet_height,
-                bit_depth,
-                &sheet,
-                doc.palette(),
-            )?;
-            return Ok((bytes, geom));
-        }
+        let bytes = encode_png_indexed(
+            geom.sheet_width,
+            geom.sheet_height,
+            bit_depth,
+            &sheet,
+            doc.palette(),
+        )?;
+        return Ok((bytes, geom));
     }
 
     let mut sheet_rgba = vec![0u8; sw * sh * 4];
@@ -416,12 +408,24 @@ pub(crate) fn indexed_bit_depth(mode: ColorMode) -> Option<u8> {
     }
 }
 
-/// Map a composited `Rgba32Buffer` back to exact palette indices when `doc` is indexed and every
-/// pixel resolves cleanly to an entry in `doc.palette()`.
+/// Map a single composited `Rgba32Buffer` back to exact palette indices when `doc` is indexed and
+/// every pixel resolves cleanly to an entry in `doc.palette()`.
 pub(crate) fn try_map_rgba_to_doc_palette(
     doc: &Document,
     rgba: &Rgba32Buffer,
 ) -> Option<(u8, Vec<u8>)> {
+    let (bit_depth, _, mut mapped) =
+        try_map_frames_to_doc_palette(doc, std::slice::from_ref(rgba))?;
+    Some((bit_depth, mapped.pop()?))
+}
+
+/// Map multiple composited frames back to exact palette indices using a single palette LUT build.
+///
+/// Returns `(bit_depth, resolved_transparent_index, per_frame_indices)`.
+pub(crate) fn try_map_frames_to_doc_palette(
+    doc: &Document,
+    frames: &[Rgba32Buffer],
+) -> Option<(u8, Option<u8>, Vec<Vec<u8>>)> {
     let bit_depth = indexed_bit_depth(doc.color_mode())?;
     let palette = doc.palette();
     let max_entries = if bit_depth == 4 { 16usize } else { 256usize };
@@ -444,24 +448,28 @@ pub(crate) fn try_map_rgba_to_doc_palette(
         lut.entry(color.to_bytes()).or_insert(idx);
     }
 
-    let raw = rgba.as_bytes();
-    let pixel_count = raw.len() / 4;
-    let mut indices = Vec::with_capacity(pixel_count);
-    for &px in raw.as_chunks::<4>().0 {
-        let rgba_px = Rgba8::from_bytes(px);
-        if rgba_px.a == 0 {
-            let tidx = transparent_slot?;
-            if usize::from(tidx) >= max_entries {
-                return None;
+    let mut all_indices = Vec::with_capacity(frames.len());
+    for rgba in frames {
+        let raw = rgba.as_bytes();
+        let pixel_count = raw.len() / 4;
+        let mut indices = Vec::with_capacity(pixel_count);
+        for &px in raw.as_chunks::<4>().0 {
+            let rgba_px = Rgba8::from_bytes(px);
+            if rgba_px.a == 0 {
+                let tidx = transparent_slot?;
+                if usize::from(tidx) >= max_entries {
+                    return None;
+                }
+                indices.push(tidx);
+            } else {
+                let &idx = lut.get(&rgba_px.to_bytes())?;
+                indices.push(idx);
             }
-            indices.push(tidx);
-        } else {
-            let &idx = lut.get(&rgba_px.to_bytes())?;
-            indices.push(idx);
         }
+        all_indices.push(indices);
     }
 
-    Some((bit_depth, indices))
+    Some((bit_depth, transparent_slot, all_indices))
 }
 
 fn encode_png_chunks(

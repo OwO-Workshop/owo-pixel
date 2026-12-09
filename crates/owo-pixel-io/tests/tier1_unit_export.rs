@@ -403,16 +403,90 @@ fn gif89a_palette_exact_transparent_timing_and_tag_loops() {
     assert_eq!(decoded.frames[2].2[2], 3);
     assert_eq!(decoded.frames[3].2[1], 2);
 
-    // LoopCount::Once omits NETSCAPE2.0 extension.
-    let once_bytes = encode_gif(
-        &doc,
-        &GifExportOptions {
-            tag_name: None,
-            loop_count: GifLoopCount::Once,
-        },
+    // LoopCount::Once and Finite(0) both omit NETSCAPE2.0 extension.
+    for loop_count in [GifLoopCount::Once, GifLoopCount::Finite(0)] {
+        let once_bytes = encode_gif(
+            &doc,
+            &GifExportOptions {
+                tag_name: None,
+                loop_count,
+            },
+        )
+        .expect("gif once");
+        assert_eq!(parse_gif(&once_bytes).loop_count, None);
+    }
+
+    // Semi-transparent pixels fail closed in GIF89a.
+    let mut semi_doc =
+        Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Rgba32).expect("semi");
+    let sl = semi_doc.root_layers()[0];
+    let sf0 = semi_doc.frame_id(0).expect("sf0");
+    semi_doc
+        .set_pixel(
+            sl,
+            sf0,
+            0,
+            0,
+            PixelValue::Rgba(Rgba8::new(100, 100, 100, 128)),
+        )
+        .expect("semi px");
+    assert!(matches!(
+        encode_gif(&semi_doc, &GifExportOptions::default()),
+        Err(IoError::ExportValidation {
+            reason: "gif_forbids_semi_transparent_pixels"
+        })
+    ));
+
+    // 1-color opaque indexed GIF must NOT mark padded index 1 as transparent.
+    let mut opaque1 =
+        Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Indexed4).expect("opaque1");
+    opaque1
+        .set_palette(
+            Palette::new(
+                ColorMode::Indexed4,
+                vec![Rgba8::new(40, 80, 120, 255)],
+                None,
+            )
+            .expect("1-color opaque pal"),
+        )
+        .expect("set pal");
+    let ol = opaque1.root_layers()[0];
+    let of0 = opaque1.frame_id(0).expect("of0");
+    let buf = owo_pixel_core::PixelBuffer::Indexed4(
+        owo_pixel_core::Indexed4Buffer::new_filled(8, 8, 0).expect("filled"),
+    );
+    opaque1.put_cel(ol, of0, 0, 0, buf).expect("put cel");
+    let opaque_gif = encode_gif(&opaque1, &GifExportOptions::default()).expect("opaque1 gif");
+    assert_eq!(parse_gif(&opaque_gif).frames[0].1, None);
+
+    // GIF pre-allocation cap rejects > MAX_EXPORT_PIXELS total frame pixels before compositing.
+    let mut huge_gif = Document::new_with_limits(
+        CanvasSize::new(2048, 2048).expect("2048x2048"),
+        ColorMode::Indexed4,
+        DocumentLimits::strict_max(),
     )
-    .expect("gif once");
-    assert_eq!(parse_gif(&once_bytes).loop_count, None);
+    .expect("huge gif");
+    for _ in 0..17 {
+        huge_gif.add_frame(100).expect("frame");
+    }
+    assert!(matches!(
+        encode_gif(&huge_gif, &GifExportOptions::default()),
+        Err(IoError::LimitExceeded {
+            kind: "gif_total_pixels",
+            ..
+        })
+    ));
+
+    // Indexed grid with empty trailing cells and fully opaque palette falls back to RGBA32 PNG.
+    opaque1.add_frame(100).expect("f2");
+    opaque1.add_frame(100).expect("f3");
+    let (grid_png, _) = encode_spritesheet_png(&opaque1, SpriteSheetLayout::Grid { columns: 2 })
+        .expect("opaque grid fallback");
+    let grid_chunks = parse_png_chunks(&grid_png);
+    assert_eq!(
+        grid_chunks[0].1[9], 6,
+        "must fall back to RGBA8 for empty grid cells"
+    );
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use owo_pixel_core::{Document, Rgba8};
 
-use crate::png::try_map_rgba_to_doc_palette;
+use crate::png::{MAX_EXPORT_PIXELS, try_map_frames_to_doc_palette};
 use crate::{IoError, write_atomic};
 
 /// GIF89a file header magic.
@@ -70,6 +70,31 @@ pub fn encode_gif(doc: &Document, options: &GifExportOptions) -> Result<Vec<u8>,
         });
     }
 
+    // Fail-closed pre-allocation budget across all exported frames before compositing.
+    let frame_pixels =
+        usize::from(width)
+            .checked_mul(usize::from(height))
+            .ok_or(IoError::LimitExceeded {
+                kind: "gif_total_pixels",
+                limit: MAX_EXPORT_PIXELS,
+                requested: usize::MAX,
+            })?;
+    let total_pixels =
+        frame_pixels
+            .checked_mul(frame_indices.len())
+            .ok_or(IoError::LimitExceeded {
+                kind: "gif_total_pixels",
+                limit: MAX_EXPORT_PIXELS,
+                requested: usize::MAX,
+            })?;
+    if total_pixels > MAX_EXPORT_PIXELS {
+        return Err(IoError::LimitExceeded {
+            kind: "gif_total_pixels",
+            limit: MAX_EXPORT_PIXELS,
+            requested: total_pixels,
+        });
+    }
+
     let mut composited = Vec::with_capacity(frame_indices.len());
     let mut delays_cs = Vec::with_capacity(frame_indices.len());
     for &idx in &frame_indices {
@@ -117,9 +142,10 @@ pub fn encode_gif(doc: &Document, options: &GifExportOptions) -> Result<Vec<u8>,
         }
     }
 
-    // Optional NETSCAPE2.0 Application Extension for looping
+    // Optional NETSCAPE2.0 Application Extension for looping.
+    // Note: GIF89a treats repeat count 0 as infinite, so `Finite(0)` omits the extension (play once).
     match options.loop_count {
-        GifLoopCount::Once => {}
+        GifLoopCount::Once | GifLoopCount::Finite(0) => {}
         GifLoopCount::Infinite => write_netscape_loop_ext(&mut out, 0),
         GifLoopCount::Finite(n) => write_netscape_loop_ext(&mut out, n),
     }
@@ -182,47 +208,48 @@ fn build_exact_gif_palette_and_frames(
     doc: &Document,
     composited: &[owo_pixel_core::Rgba32Buffer],
 ) -> Result<(Vec<[u8; 3]>, Option<u8>, Vec<Vec<u8>>), IoError> {
+    // GIF89a supports 1-bit transparency only; reject semi-transparent pixels fail-closed.
+    for buf in composited {
+        for &px in buf.as_bytes().as_chunks::<4>().0 {
+            if px[3] != 0 && px[3] != 255 {
+                return Err(IoError::ExportValidation {
+                    reason: "gif_forbids_semi_transparent_pixels",
+                });
+            }
+        }
+    }
+
     // Fast path: preserve exact palette order and transparent index for indexed documents
-    // when all composited frames match the document palette without semi-alpha blending.
-    if doc.color_mode().max_palette_entries().is_some() {
-        let mut all_frames = Vec::with_capacity(composited.len());
-        let mut exact = true;
-        for buf in composited {
-            if let Some((_, indices)) = try_map_rgba_to_doc_palette(doc, buf) {
-                all_frames.push(indices);
-            } else {
-                exact = false;
-                break;
+    // when all composited frames match the document palette.
+    if let Some((_, transparent_slot, all_frames)) = try_map_frames_to_doc_palette(doc, composited)
+    {
+        let palette = doc.palette();
+        let mut max_idx = palette.entries().len().saturating_sub(1);
+        if let Some(tidx) = palette.transparent_index() {
+            max_idx = max_idx.max(usize::from(tidx));
+        }
+        for frame in &all_frames {
+            for &idx in frame {
+                max_idx = max_idx.max(usize::from(idx));
             }
         }
-        if exact {
-            let palette = doc.palette();
-            let mut max_idx = palette.entries().len().saturating_sub(1);
-            if let Some(tidx) = palette.transparent_index() {
-                max_idx = max_idx.max(usize::from(tidx));
-            }
-            for frame in &all_frames {
-                for &idx in frame {
-                    max_idx = max_idx.max(usize::from(idx));
+        let count = (max_idx + 1).clamp(2, 256);
+        let mut gct = Vec::with_capacity(count);
+        for i in 0..count {
+            let c = palette.resolve(i as u8);
+            gct.push([c.r, c.g, c.b]);
+        }
+        let trans = transparent_slot.or_else(|| {
+            let bound = palette.entries().len().min(count);
+            (0..bound).find_map(|i| {
+                if palette.is_transparent_index(i as u8) {
+                    Some(i as u8)
+                } else {
+                    None
                 }
-            }
-            let count = (max_idx + 1).clamp(2, 256);
-            let mut gct = Vec::with_capacity(count);
-            for i in 0..count {
-                let c = palette.resolve(i as u8);
-                gct.push([c.r, c.g, c.b]);
-            }
-            let trans = palette.transparent_index().or_else(|| {
-                (0..count).find_map(|i| {
-                    if palette.is_transparent_index(i as u8) {
-                        Some(i as u8)
-                    } else {
-                        None
-                    }
-                })
-            });
-            return Ok((gct, trans, all_frames));
-        }
+            })
+        });
+        return Ok((gct, trans, all_frames));
     }
 
     // General palette-exact path for RGBA32 or blended frames: collect unique colors deterministically.

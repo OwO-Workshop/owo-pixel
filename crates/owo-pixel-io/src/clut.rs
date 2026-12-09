@@ -4,9 +4,10 @@ use std::path::Path;
 
 use owo_pixel_core::{ColorMode, Document};
 
+use crate::IoError;
+use crate::fs::write_atomic_batch;
 use crate::json::{JsonValue, format_blake3_hex, format_rgb_hex};
 use crate::png::{encode_png_indexed, try_map_rgba_to_doc_palette};
-use crate::{IoError, write_atomic};
 
 /// Exact byte length of the `OwO Engine` 256-entry 1D RGBA8 Palette LUT (`256 * 4`).
 pub const OWO_ENGINE_LUT_BYTES: usize = 256 * 4;
@@ -88,16 +89,11 @@ pub fn encode_owo_engine_clut(
     }
 
     let rgba = doc.composite_frame(options.frame_index)?;
-    let Some((mapped_depth, indices)) = try_map_rgba_to_doc_palette(doc, &rgba) else {
+    let Some((_, indices)) = try_map_rgba_to_doc_palette(doc, &rgba) else {
         return Err(IoError::ExportValidation {
             reason: "clut_composite_not_palette_exact",
         });
     };
-    if mapped_depth != bit_depth {
-        return Err(IoError::ExportValidation {
-            reason: "clut_bit_depth_mismatch",
-        });
-    }
 
     let texture_png = encode_png_indexed(
         u32::from(width),
@@ -194,12 +190,17 @@ pub fn export_owo_engine_clut_atomic(
     confined_root: Option<&Path>,
 ) -> Result<ClutExportOutput, IoError> {
     let output = encode_owo_engine_clut(doc, options)?;
-    write_atomic(png_path, &output.texture_png, confined_root)?;
-    write_atomic(json_path, output.metadata_json.as_bytes(), confined_root)?;
-    write_atomic(lut_path, &output.palette_lut_rgba, confined_root)?;
+    write_atomic_batch(
+        &[
+            (png_path, &output.texture_png),
+            (json_path, output.metadata_json.as_bytes()),
+            (lut_path, &output.palette_lut_rgba),
+        ],
+        confined_root,
+    )?;
     Ok(output)
 }
 
 const fn is_valid_clut_dim(dim: u16) -> bool {
-    (dim == 64 || dim == 128) && dim.is_power_of_two()
+    matches!(dim, 64 | 128)
 }

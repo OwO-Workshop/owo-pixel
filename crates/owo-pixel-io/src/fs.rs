@@ -133,6 +133,82 @@ pub fn write_atomic(
     Ok(())
 }
 
+/// Atomically persist multiple `(path, bytes)` outputs together:
+/// validates all target paths (and rejects duplicates) before staging any temp files, then stages
+/// and fsyncs all temp files before performing the final renames.
+pub(crate) fn write_atomic_batch(
+    items: &[(&Path, &[u8])],
+    confined_root: Option<&Path>,
+) -> Result<(), IoError> {
+    use std::collections::BTreeSet;
+
+    let mut targets = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+
+    for &(path, _) in items {
+        let target = resolve_target_path(path, confined_root)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(IoError::PathRejected {
+                        reason: "target_is_symlink",
+                    });
+                }
+                if meta.is_dir() {
+                    return Err(IoError::PathRejected {
+                        reason: "target_is_directory",
+                    });
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(IoError::Io(err)),
+        }
+        let parent = match target.parent() {
+            Some(p) if p.as_os_str().is_empty() => PathBuf::from("."),
+            Some(p) => p.to_path_buf(),
+            None => {
+                return Err(IoError::PathRejected {
+                    reason: "missing_parent_directory",
+                });
+            }
+        };
+        if !parent.is_dir() {
+            return Err(IoError::PathRejected {
+                reason: "parent_not_directory",
+            });
+        }
+        if !seen.insert(target.clone()) {
+            return Err(IoError::PathRejected {
+                reason: "duplicate_export_target_path",
+            });
+        }
+        targets.push((target, parent));
+    }
+
+    let mut staged = Vec::with_capacity(items.len());
+    for ((target, parent), &(_, bytes)) in targets.into_iter().zip(items.iter()) {
+        let (mut tmp_file, tmp_path) = create_unique_temp_file(&parent)?;
+        let guard = TempFileGuard::new(tmp_path.clone());
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        staged.push((tmp_path, target, parent, guard));
+    }
+
+    let mut synced_dirs = BTreeSet::new();
+    for (tmp_path, target, parent, mut guard) in staged {
+        fs::rename(&tmp_path, &target)?;
+        guard.disarm();
+        if synced_dirs.insert(parent.clone())
+            && let Ok(dir_handle) = File::open(&parent)
+        {
+            let _ = dir_handle.sync_all();
+        }
+    }
+
+    Ok(())
+}
+
 /// Encode `(doc, metadata)` into canonical `.opix` bytes and persist atomically to `path`.
 pub fn save_opix_atomic(
     path: &Path,
