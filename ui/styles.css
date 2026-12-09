@@ -1,61 +1,228 @@
-/* Zero-WASM Canvas2D viewport scaffold for owo ui pixel (strict CSP, zero external URLs). */
-:root {
-  color-scheme: dark;
-  --pixel-bg: #141418;
-  --pixel-surface: #1e1e26;
-  --pixel-border: #323240;
-  --pixel-fg: #f2f2f7;
-  --pixel-accent: #7cc4ff;
-}
+/* OwO Pixel WebView Editor Shell styles (built on tokens.css, themes.css, owo-ui.css).
+ * Zero external URLs, zero inline styles, strict-CSP compliant across all 9 OwO themes. */
 
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  background: var(--pixel-bg);
-  color: var(--pixel-fg);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-}
-
-.owo-pixel-shell {
+.pixel-app {
   display: grid;
-  grid-template-rows: auto 1fr;
-  min-height: 100vh;
+  grid-template-columns: 168px minmax(0, 1fr) 248px;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+  background: var(--owo-bg-window);
+  color: var(--owo-text-primary);
 }
 
-.owo-pixel-header {
+.pixel-topbar {
+  grid-column: 1 / -1;
+}
+
+.pixel-viewport-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--owo-space-2);
+}
+
+.pixel-readout {
+  min-width: 3rem;
+  text-align: center;
+  font-size: 12px;
+  color: var(--owo-text-primary);
+}
+
+.pixel-theme-label {
+  font-size: 12px;
+  color: var(--owo-text-muted);
+}
+
+.pixel-select {
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--owo-font-sans);
+}
+
+.pixel-dock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-3);
+  padding: var(--owo-space-3);
+  background: var(--owo-bg-panel);
+  border-right: 1px solid var(--owo-border-subtle);
+  overflow-y: auto;
+}
+
+.pixel-right-dock {
+  border-right: none;
+  border-left: 1px solid var(--owo-border-subtle);
+}
+
+.pixel-dock-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.75rem 1rem;
-  background: var(--pixel-surface);
-  border-bottom: 1px solid var(--pixel-border);
+  padding-bottom: var(--owo-space-2);
+  border-bottom: 1px solid var(--owo-border-subtle);
 }
 
-.owo-pixel-header h1 {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 600;
+.pixel-dock-header h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--owo-text-secondary);
 }
 
-.status-badge {
-  font-size: 0.75rem;
-  color: var(--pixel-accent);
-}
-
-.owo-pixel-stage {
+.pixel-tool-grid {
   display: grid;
-  place-items: center;
-  padding: 1.5rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--owo-space-2);
+}
+
+.pixel-tool-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 6px;
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-secondary);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.pixel-tool-btn:hover {
+  background: var(--owo-bg-surface-hover);
+  color: var(--owo-text-primary);
+}
+
+.pixel-tool-btn[aria-checked="true"],
+.pixel-btn-active {
+  background: var(--owo-bg-surface-active);
+  color: var(--owo-text-primary);
+  border-color: var(--owo-accent-primary);
+}
+
+.pixel-tool-key {
+  font-size: 10px;
+  color: var(--owo-text-muted);
+}
+
+.pixel-stage-shell {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  background: var(--owo-bg-window);
+}
+
+.pixel-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 #pixel-canvas {
-  width: 256px;
-  height: 256px;
+  display: block;
+  width: 100%;
+  height: 100%;
   image-rendering: pixelated;
-  border: 1px solid var(--pixel-border);
-  background: #000000;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.pixel-hud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-3);
+  padding: 6px var(--owo-space-3);
+  font-size: 11px;
+  color: var(--owo-text-secondary);
+  background: var(--owo-bg-panel);
+  border-top: 1px solid var(--owo-border-subtle);
+}
+
+.pixel-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2);
+}
+
+.pixel-btn-sm {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.pixel-layer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pixel-layer-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pixel-layer-item[data-active="true"] {
+  background: var(--owo-bg-surface-active);
+  border-color: var(--owo-accent-primary);
+}
+
+.pixel-layer-vis {
+  background: transparent;
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm);
+  color: var(--owo-text-secondary);
+  font-size: 10px;
+  padding: 2px 5px;
+  cursor: pointer;
+}
+
+.pixel-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pixel-swatch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm);
+  cursor: pointer;
+}
+
+.pixel-swatch[aria-selected="true"] {
+  border-color: var(--owo-accent-primary);
+  box-shadow: 0 0 0 1px var(--owo-accent-primary);
+}
+
+.pixel-swatch-chip {
+  display: block;
+  width: 100%;
+  height: 22px;
+  border-radius: 2px;
+  image-rendering: pixelated;
 }

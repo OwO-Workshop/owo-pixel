@@ -1,0 +1,437 @@
+// Pure-JS Canvas2D nearest-neighbor integer viewport & DirtyRect blitter for owo ui pixel.
+// Strict CSP: zero external URLs, zero dynamic code evaluation.
+
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 64;
+export const GRID_MIN_ZOOM = 8;
+
+const GHOST_ALPHA = 0.38;
+
+/** Clamp zoom to an integer in [1, 64]. Non-finite inputs fail closed to MIN_ZOOM. */
+export function clampZoom(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return MIN_ZOOM;
+  }
+  const floored = Math.floor(value);
+  if (floored < MIN_ZOOM) {
+    return MIN_ZOOM;
+  }
+  if (floored > MAX_ZOOM) {
+    return MAX_ZOOM;
+  }
+  return floored;
+}
+
+/** Step integer zoom up or down cleanly within [1, 64]. */
+export function stepZoom(currentZoom, delta) {
+  const base = clampZoom(currentZoom);
+  const step = typeof delta === "number" && Number.isFinite(delta) ? Math.trunc(delta) : 0;
+  return clampZoom(base + step);
+}
+
+/** Pixel-grid overlay renders iff integer zoom >= 8x. */
+export function shouldDrawPixelGrid(zoom) {
+  return clampZoom(zoom) >= GRID_MIN_ZOOM;
+}
+
+/** Map viewport-local screen coordinates to integer canvas pixel coordinates. */
+export function screenToCanvas(screenX, screenY, viewport) {
+  const zoom = clampZoom(viewport?.zoom);
+  const panX = Number.isFinite(viewport?.panX) ? Math.trunc(viewport.panX) : 0;
+  const panY = Number.isFinite(viewport?.panY) ? Math.trunc(viewport.panY) : 0;
+  const cw = Number.isInteger(viewport?.canvasWidth) && viewport.canvasWidth > 0 ? viewport.canvasWidth : 0;
+  const ch = Number.isInteger(viewport?.canvasHeight) && viewport.canvasHeight > 0 ? viewport.canvasHeight : 0;
+
+  const sx = Number.isFinite(screenX) ? screenX : 0;
+  const sy = Number.isFinite(screenY) ? screenY : 0;
+  const x = Math.floor((sx - panX) / zoom);
+  const y = Math.floor((sy - panY) / zoom);
+  const inBounds = x >= 0 && y >= 0 && x < cw && y < ch;
+  return { x, y, inBounds };
+}
+
+/** Map integer canvas pixel coordinates to top-left screen coordinates. */
+export function canvasToScreen(canvasX, canvasY, viewport) {
+  const zoom = clampZoom(viewport?.zoom);
+  const panX = Number.isFinite(viewport?.panX) ? Math.trunc(viewport.panX) : 0;
+  const panY = Number.isFinite(viewport?.panY) ? Math.trunc(viewport.panY) : 0;
+  const cx = Number.isFinite(canvasX) ? Math.trunc(canvasX) : 0;
+  const cy = Number.isFinite(canvasY) ? Math.trunc(canvasY) : 0;
+  return {
+    x: panX + cx * zoom,
+    y: panY + cy * zoom,
+  };
+}
+
+/** Compute the 9 integer screen origins for a 3x3 toroidal tile-wrap preview. */
+export function tileGhostOrigins(canvasWidth, canvasHeight, zoom, panX, panY) {
+  const z = clampZoom(zoom);
+  const px = Number.isFinite(panX) ? Math.trunc(panX) : 0;
+  const py = Number.isFinite(panY) ? Math.trunc(panY) : 0;
+  const tileW = Math.max(0, Math.trunc(canvasWidth)) * z;
+  const tileH = Math.max(0, Math.trunc(canvasHeight)) * z;
+
+  const origins = [];
+  for (let ty = -1; ty <= 1; ty += 1) {
+    for (let tx = -1; tx <= 1; tx += 1) {
+      origins.push({
+        tx,
+        ty,
+        x: px + tx * tileW,
+        y: py + ty * tileH,
+        isCenter: tx === 0 && ty === 0,
+      });
+    }
+  }
+  return origins;
+}
+
+/** Clamp a DirtyRect to canvas bounds; returns null when empty or outside canvas. */
+export function clampDirtyRect(rect, canvasWidth, canvasHeight) {
+  if (!rect || typeof rect !== "object") {
+    return null;
+  }
+  if (!Number.isInteger(canvasWidth) || !Number.isInteger(canvasHeight) || canvasWidth <= 0 || canvasHeight <= 0) {
+    return null;
+  }
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return null;
+  }
+  const rx = Math.trunc(rect.x);
+  const ry = Math.trunc(rect.y);
+  const rw = Math.trunc(rect.w);
+  const rh = Math.trunc(rect.h);
+  if (rw <= 0 || rh <= 0) {
+    return null;
+  }
+
+  const x0 = Math.max(0, rx);
+  const y0 = Math.max(0, ry);
+  const x1 = Math.min(canvasWidth, rx + rw);
+  const y1 = Math.min(canvasHeight, ry + rh);
+  if (x1 <= x0 || y1 <= y0) {
+    return null;
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** Blit an RGBA DirtyRect patch into the authoritative framebuffer. Fails closed on truncated patches. */
+export function applyDirtyPatch(framebuffer, canvasWidth, canvasHeight, rect, rgbaPatch) {
+  if (!(framebuffer instanceof Uint8ClampedArray)) {
+    throw new TypeError("framebuffer must be a Uint8ClampedArray");
+  }
+  if (!(rgbaPatch instanceof Uint8ClampedArray || rgbaPatch instanceof Uint8Array)) {
+    throw new TypeError("rgbaPatch must be a Uint8ClampedArray or Uint8Array");
+  }
+  if (framebuffer.length < canvasWidth * canvasHeight * 4) {
+    throw new RangeError("framebuffer too small for canvas dimensions");
+  }
+  if (!rect || typeof rect !== "object") {
+    return 0;
+  }
+
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return 0;
+  }
+  const rawX = Math.trunc(rect.x);
+  const rawY = Math.trunc(rect.y);
+  const rawW = Math.trunc(rect.w);
+  const rawH = Math.trunc(rect.h);
+  if (rawW <= 0 || rawH <= 0) {
+    return 0;
+  }
+  const expectedBytes = rawW * rawH * 4;
+  if (rgbaPatch.length < expectedBytes) {
+    throw new RangeError(`dirty patch truncated: need ${expectedBytes} bytes, got ${rgbaPatch.length}`);
+  }
+
+  const clamped = clampDirtyRect(rect, canvasWidth, canvasHeight);
+  if (!clamped) {
+    return 0;
+  }
+
+  const srcOffsetX = clamped.x - rawX;
+  const srcOffsetY = clamped.y - rawY;
+
+  for (let row = 0; row < clamped.h; row += 1) {
+    const srcStart = ((srcOffsetY + row) * rawW + srcOffsetX) * 4;
+    const dstStart = ((clamped.y + row) * canvasWidth + clamped.x) * 4;
+    framebuffer.set(rgbaPatch.subarray(srcStart, srcStart + clamped.w * 4), dstStart);
+  }
+  return clamped.w * clamped.h;
+}
+
+/** 120 Hz rAF-coalesced Canvas2D renderer with nearest-neighbor scaling, grid, and 3x3 tile preview. */
+export class Canvas2DRenderer {
+  constructor(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    this.ctx = opts.ctx || null;
+    this.canvasWidth = Math.max(1, Math.trunc(opts.canvasWidth || 64));
+    this.canvasHeight = Math.max(1, Math.trunc(opts.canvasHeight || 64));
+    this.viewportWidth = Math.max(1, Math.trunc(opts.viewportWidth || 512));
+    this.viewportHeight = Math.max(1, Math.trunc(opts.viewportHeight || 512));
+    this.zoom = clampZoom(opts.zoom ?? 4);
+    this.tileWrap = Boolean(opts.tileWrap);
+    this.panX = Number.isFinite(opts.panX) ? Math.trunc(opts.panX) : this._centerPanX();
+    this.panY = Number.isFinite(opts.panY) ? Math.trunc(opts.panY) : this._centerPanY();
+
+    this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
+    this.pendingDirtyCount = 0;
+    this._rafScheduled = false;
+    this._stagingCanvas = null;
+    this._stagingCtx = null;
+    this._stagingImage = null;
+    this._initStaging();
+  }
+
+  _centerPanX() {
+    return Math.floor((this.viewportWidth - this.canvasWidth * this.zoom) / 2);
+  }
+
+  _centerPanY() {
+    return Math.floor((this.viewportHeight - this.canvasHeight * this.zoom) / 2);
+  }
+
+  _initStaging() {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const stage = document.createElement("canvas");
+      stage.width = this.canvasWidth;
+      stage.height = this.canvasHeight;
+      const sctx = stage.getContext("2d");
+      if (sctx && typeof sctx.createImageData === "function") {
+        sctx.imageSmoothingEnabled = false;
+        this._stagingCanvas = stage;
+        this._stagingCtx = sctx;
+        this._stagingImage = sctx.createImageData(this.canvasWidth, this.canvasHeight);
+        // Share staging backing buffer so applyPatch stays O(dirty_rect) with zero full-frame copies.
+        this.framebuffer = this._stagingImage.data;
+      }
+    }
+  }
+
+  viewportState() {
+    return {
+      zoom: this.zoom,
+      panX: this.panX,
+      panY: this.panY,
+      canvasWidth: this.canvasWidth,
+      canvasHeight: this.canvasHeight,
+      viewportWidth: this.viewportWidth,
+      viewportHeight: this.viewportHeight,
+      tileWrap: this.tileWrap,
+    };
+  }
+
+  setZoom(nextZoom, anchorScreenX, anchorScreenY) {
+    const oldZoom = this.zoom;
+    const clamped = clampZoom(nextZoom);
+    if (clamped === oldZoom) {
+      return this.zoom;
+    }
+    if (Number.isFinite(anchorScreenX) && Number.isFinite(anchorScreenY)) {
+      const cx = (anchorScreenX - this.panX) / oldZoom;
+      const cy = (anchorScreenY - this.panY) / oldZoom;
+      this.zoom = clamped;
+      this.panX = Math.floor(anchorScreenX - cx * clamped);
+      this.panY = Math.floor(anchorScreenY - cy * clamped);
+    } else {
+      this.zoom = clamped;
+      this.panX = this._centerPanX();
+      this.panY = this._centerPanY();
+    }
+    return this.zoom;
+  }
+
+  centerCanvas() {
+    this.panX = this._centerPanX();
+    this.panY = this._centerPanY();
+  }
+
+  panBy(dx, dy) {
+    const stepX = Number.isFinite(dx) ? Math.trunc(dx) : 0;
+    const stepY = Number.isFinite(dy) ? Math.trunc(dy) : 0;
+    this.panX = Math.trunc(this.panX + stepX);
+    this.panY = Math.trunc(this.panY + stepY);
+  }
+
+  resizeViewport(width, height) {
+    this.viewportWidth = Math.max(1, Math.trunc(Number.isFinite(width) ? width : 1));
+    this.viewportHeight = Math.max(1, Math.trunc(Number.isFinite(height) ? height : 1));
+  }
+
+  setTileWrap(enabled) {
+    this.tileWrap = Boolean(enabled);
+  }
+
+  setPixel(x, y, rgba) {
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      return false;
+    }
+    if (x < 0 || y < 0 || x >= this.canvasWidth || y >= this.canvasHeight) {
+      return false;
+    }
+    const patch = new Uint8ClampedArray([rgba[0] & 255, rgba[1] & 255, rgba[2] & 255, rgba[3] & 255]);
+    this.applyPatch({ x, y, w: 1, h: 1 }, patch);
+    return true;
+  }
+
+  getPixel(x, y) {
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      return null;
+    }
+    if (x < 0 || y < 0 || x >= this.canvasWidth || y >= this.canvasHeight) {
+      return null;
+    }
+    const off = (y * this.canvasWidth + x) * 4;
+    return [
+      this.framebuffer[off],
+      this.framebuffer[off + 1],
+      this.framebuffer[off + 2],
+      this.framebuffer[off + 3],
+    ];
+  }
+
+  applyPatch(rect, rgbaPatch) {
+    const patched = applyDirtyPatch(this.framebuffer, this.canvasWidth, this.canvasHeight, rect, rgbaPatch);
+    if (patched > 0) {
+      this.pendingDirtyCount += 1;
+      if (this._stagingCtx && this._stagingImage) {
+        const clamped = clampDirtyRect(rect, this.canvasWidth, this.canvasHeight);
+        if (clamped) {
+          this._stagingCtx.putImageData(
+            this._stagingImage,
+            0,
+            0,
+            clamped.x,
+            clamped.y,
+            clamped.w,
+            clamped.h
+          );
+        }
+      }
+    }
+    return patched;
+  }
+
+  scheduleRender(rafFn) {
+    if (this._rafScheduled) {
+      return;
+    }
+    const schedule =
+      typeof rafFn === "function"
+        ? rafFn
+        : typeof globalThis.requestAnimationFrame === "function"
+          ? globalThis.requestAnimationFrame.bind(globalThis)
+          : (cb) => cb();
+    this._rafScheduled = true;
+    schedule(() => {
+      this._rafScheduled = false;
+      this.renderNow();
+    });
+  }
+
+  renderNow() {
+    const ctx = this.ctx;
+    if (!ctx) {
+      this.pendingDirtyCount = 0;
+      return;
+    }
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, this.viewportWidth, this.viewportHeight);
+
+    const drawW = this.canvasWidth * this.zoom;
+    const drawH = this.canvasHeight * this.zoom;
+    const tiles = this.tileWrap
+      ? tileGhostOrigins(this.canvasWidth, this.canvasHeight, this.zoom, this.panX, this.panY)
+      : [{ tx: 0, ty: 0, x: this.panX, y: this.panY, isCenter: true }];
+
+    for (const tile of tiles) {
+      ctx.save();
+      ctx.globalAlpha = tile.isCenter ? 1 : GHOST_ALPHA;
+      this._drawCheckerboard(ctx, tile.x, tile.y, drawW, drawH);
+      this._drawFramebufferTile(ctx, tile.x, tile.y, drawW, drawH);
+      ctx.restore();
+    }
+
+    if (shouldDrawPixelGrid(this.zoom)) {
+      this._drawPixelGrid(ctx, this.panX, this.panY, drawW, drawH);
+    }
+
+    // Crisp center canvas frame border
+    ctx.save();
+    ctx.strokeStyle = "rgba(200, 168, 107, 0.72)";
+    ctx.lineWidth = 1;
+    if (typeof ctx.strokeRect === "function") {
+      ctx.strokeRect(this.panX + 0.5, this.panY + 0.5, drawW, drawH);
+    }
+    ctx.restore();
+
+    this.pendingDirtyCount = 0;
+  }
+
+  _drawCheckerboard(ctx, originX, originY, drawW, drawH) {
+    ctx.fillStyle = "#1b1d24";
+    ctx.fillRect(originX, originY, drawW, drawH);
+    const cell = Math.max(4, this.zoom);
+    ctx.fillStyle = "#232630";
+    for (let y = 0; y < drawH; y += cell) {
+      for (let x = 0; x < drawW; x += cell) {
+        if ((((x / cell) | 0) + ((y / cell) | 0)) % 2 === 0) {
+          ctx.fillRect(originX + x, originY + y, Math.min(cell, drawW - x), Math.min(cell, drawH - y));
+        }
+      }
+    }
+  }
+
+  _drawFramebufferTile(ctx, originX, originY, drawW, drawH) {
+    if (this._stagingCanvas && typeof ctx.drawImage === "function") {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this._stagingCanvas, originX, originY, drawW, drawH);
+      return;
+    }
+    const z = this.zoom;
+    const fb = this.framebuffer;
+    for (let y = 0; y < this.canvasHeight; y += 1) {
+      for (let x = 0; x < this.canvasWidth; x += 1) {
+        const off = (y * this.canvasWidth + x) * 4;
+        const a = fb[off + 3];
+        if (a === 0) {
+          continue;
+        }
+        ctx.fillStyle = `rgba(${fb[off]},${fb[off + 1]},${fb[off + 2]},${(a / 255).toFixed(3)})`;
+        ctx.fillRect(originX + x * z, originY + y * z, z, z);
+      }
+    }
+  }
+
+  _drawPixelGrid(ctx, originX, originY, drawW, drawH) {
+    const z = this.zoom;
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= this.canvasWidth; x += 1) {
+      const gx = originX + x * z + 0.5;
+      ctx.moveTo(gx, originY);
+      ctx.lineTo(gx, originY + drawH);
+    }
+    for (let y = 0; y <= this.canvasHeight; y += 1) {
+      const gy = originY + y * z + 0.5;
+      ctx.moveTo(originX, gy);
+      ctx.lineTo(originX + drawW, gy);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}

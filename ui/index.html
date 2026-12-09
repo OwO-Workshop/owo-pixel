@@ -1,22 +1,89 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-owo-theme="owo_brass">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="owo-token" content="">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'">
   <title>OwO Pixel</title>
+  <link rel="stylesheet" href="./tokens/tokens.css">
+  <link rel="stylesheet" href="./themes/themes.css">
+  <link rel="stylesheet" href="./ui-kit/owo-ui.css">
   <link rel="stylesheet" href="./styles.css">
+  <script src="./ui-kit/owo-ui.js" defer></script>
 </head>
 <body>
-  <main class="owo-pixel-shell">
-    <header class="owo-pixel-header">
-      <h1>OwO Pixel</h1>
-      <span id="status-badge" class="status-badge">Canvas2D · Strict CSP</span>
+  <div class="pixel-app">
+    <header class="owo-topbar pixel-topbar">
+      <div class="owo-topbar-title">
+        <h1>OwO Pixel</h1>
+        <span id="status-badge" class="owo-pill owo-pill--happy">Canvas2D · Strict CSP</span>
+        <span id="stream-badge" class="owo-pill">Stream: Local</span>
+      </div>
+
+      <div class="pixel-viewport-controls" role="toolbar" aria-label="Viewport controls">
+        <button id="zoom-out-btn" type="button" class="owo-btn" aria-label="Zoom out">−</button>
+        <span id="zoom-readout" class="owo-mono pixel-readout">8×</span>
+        <button id="zoom-in-btn" type="button" class="owo-btn" aria-label="Zoom in">+</button>
+        <button id="zoom-fit-btn" type="button" class="owo-btn" aria-label="Center canvas">Center</button>
+        <button id="tile-wrap-toggle" type="button" class="owo-btn" aria-pressed="false">3×3 Tile</button>
+        <span id="grid-badge" class="owo-pill">Grid ≥8×</span>
+      </div>
+
+      <div class="owo-topbar-actions">
+        <span id="lock-badge" class="owo-pill">Lock: Ready</span>
+        <label class="pixel-theme-label" for="theme-select">Theme</label>
+        <select id="theme-select" class="pixel-select" aria-label="OwO Theme">
+          <option value="owo_brass">OwO Brass</option>
+          <option value="midnight">Midnight</option>
+          <option value="nord">Nord</option>
+          <option value="gruvbox">Gruvbox</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="tokyo_night">Tokyo Night</option>
+          <option value="monochrome_dark">Monochrome Dark</option>
+          <option value="slate_light">Slate Light</option>
+          <option value="monochrome_light">Monochrome Light</option>
+        </select>
+      </div>
     </header>
-    <section class="owo-pixel-stage">
-      <canvas id="pixel-canvas" width="64" height="64" aria-label="OwO Pixel Canvas2D viewport"></canvas>
-    </section>
-  </main>
+
+    <aside id="tool-dock" class="pixel-dock" aria-label="Tool dock">
+      <div class="pixel-dock-header">
+        <h2>Tools</h2>
+      </div>
+      <div id="tool-list" class="pixel-tool-grid" role="radiogroup" aria-label="Drawing tools"></div>
+    </aside>
+
+    <main class="pixel-stage-shell">
+      <section class="pixel-stage" aria-label="Canvas2D Viewport">
+        <canvas id="pixel-canvas" width="512" height="512" aria-label="OwO Pixel Canvas2D viewport"></canvas>
+      </section>
+      <footer class="pixel-hud owo-mono">
+        <span id="hud-coords">X: — Y: —</span>
+        <span id="hud-canvas">64×64 · CLUT-16</span>
+        <span id="hud-dirty">Rev: 0 · Events: 0</span>
+      </footer>
+    </main>
+
+    <aside class="pixel-dock pixel-right-dock" aria-label="Layers and Palette docks">
+      <section id="layer-dock" class="pixel-panel" aria-label="Layer dock">
+        <div class="pixel-dock-header">
+          <h2>Layers</h2>
+          <button id="layer-add-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Add layer">+</button>
+        </div>
+        <ul id="layer-list" class="pixel-layer-list"></ul>
+      </section>
+
+      <section id="palette-dock" class="pixel-panel" aria-label="Palette dock">
+        <div class="pixel-dock-header">
+          <h2>Palette</h2>
+          <span id="palette-active-hex" class="owo-mono owo-muted">#C8A86B</span>
+        </div>
+        <div id="palette-grid" class="pixel-palette-grid" role="listbox" aria-label="Color palette"></div>
+      </section>
+    </aside>
+  </div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
