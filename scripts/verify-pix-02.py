@@ -24,10 +24,11 @@ NATIVE_HASH_RE = re.compile(r"NATIVE_PARITY_BLAKE3=([0-9a-f]{64})")
 
 def _env_with_cargo() -> dict[str, str]:
     env = dict(os.environ)
-    cargo_bin = str(Path.home() / ".cargo" / "bin")
-    path = env.get("PATH", "")
-    if cargo_bin not in path.split(os.pathsep):
-        env["PATH"] = f"{cargo_bin}{os.pathsep}{path}" if path else cargo_bin
+    cargo_bin_path = Path.home() / ".cargo" / "bin"
+    if (cargo_bin_path / "cargo").is_file():
+        cargo_bin = str(cargo_bin_path)
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != cargo_bin]
+        env["PATH"] = os.pathsep.join([cargo_bin, *parts])
     return env
 
 
@@ -112,9 +113,9 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
         repo_root,
     )
 
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(repo_root / "target")))
     wasm_path = (
-        repo_root
-        / "target"
+        target_dir
         / "wasm32-unknown-unknown"
         / "debug"
         / "examples"
@@ -132,13 +133,17 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
             "console.log(b.toString('hex'));"
             "});"
         )
-        node = _run(["node", "-e", js, str(wasm_path)], repo_root)
-        node_rc = node.returncode
-        node_stderr = node.stderr.strip()
-        if node.returncode == 0:
-            candidate = node.stdout.strip()
-            if re.fullmatch(r"[0-9a-f]{64}", candidate):
-                wasm_hash = candidate
+        try:
+            node = _run(["node", "-e", js, str(wasm_path)], repo_root)
+            node_rc = node.returncode
+            node_stderr = node.stderr.strip()
+            if node.returncode == 0:
+                candidate = node.stdout.strip()
+                if re.fullmatch(r"[0-9a-f]{64}", candidate):
+                    wasm_hash = candidate
+        except FileNotFoundError:
+            node_rc = 127
+            node_stderr = "node not found on PATH"
 
     ok = (
         native.returncode == 0
@@ -156,6 +161,7 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
         "parity_match": native_hash is not None and native_hash == wasm_hash,
         "native_rc": native.returncode,
         "wasm_build_rc": wasm_build.returncode,
+        "wasm_build_stderr_tail": wasm_build.stderr.strip().splitlines()[-5:],
         "node_rc": node_rc,
         "node_stderr": node_stderr,
     }

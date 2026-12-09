@@ -196,7 +196,7 @@ impl AnimationTag {
             TagDirection::Reverse => (self.from_frame..=self.to_frame).rev().collect(),
             TagDirection::PingPong => {
                 let mut seq: Vec<usize> = (self.from_frame..=self.to_frame).collect();
-                if self.to_frame > self.from_frame + 1 {
+                if self.to_frame.saturating_sub(self.from_frame) > 1 {
                     seq.extend(((self.from_frame + 1)..self.to_frame).rev());
                 }
                 seq
@@ -237,6 +237,12 @@ impl Document {
         color_mode: ColorMode,
         limits: DocumentLimits,
     ) -> Result<Self, CoreError> {
+        let limits = DocumentLimits::new(
+            limits.max_width,
+            limits.max_height,
+            limits.max_frames,
+            limits.max_layers,
+        )?;
         if size.width() > limits.max_width {
             return Err(CoreError::LimitExceeded {
                 kind: "canvas_width",
@@ -309,22 +315,7 @@ impl Document {
     }
 
     pub fn set_palette(&mut self, palette: Palette) -> Result<(), CoreError> {
-        if let Some(max_entries) = self.color_mode.max_palette_entries() {
-            if palette.entries().len() > max_entries {
-                return Err(CoreError::PaletteSizeExceeded {
-                    max_entries,
-                    len: palette.entries().len(),
-                });
-            }
-            if let Some(idx) = palette.transparent_index()
-                && usize::from(idx) >= max_entries
-            {
-                return Err(CoreError::InvalidPaletteIndex {
-                    index: idx,
-                    max_entries,
-                });
-            }
-        }
+        palette.validate_for_mode(self.color_mode)?;
         self.palette = palette;
         Ok(())
     }
@@ -579,22 +570,6 @@ impl Document {
         Ok(false)
     }
 
-    /// Returns `true` if the layer and all ancestor groups are visible.
-    pub fn is_layer_effectively_visible(&self, id: LayerId) -> Result<bool, CoreError> {
-        let mut cursor = Some(id);
-        while let Some(curr) = cursor {
-            let layer = self
-                .layers
-                .get(&curr)
-                .ok_or(CoreError::LayerNotFound(curr))?;
-            if !layer.visible {
-                return Ok(false);
-            }
-            cursor = layer.parent;
-        }
-        Ok(true)
-    }
-
     fn collect_subtree(&self, id: LayerId, out: &mut Vec<LayerId>) {
         out.push(id);
         if let Some(layer) = self.layers.get(&id) {
@@ -839,6 +814,20 @@ impl Document {
                 actual: buffer.color_mode(),
             });
         }
+        if buffer.width() > self.limits.max_width {
+            return Err(CoreError::LimitExceeded {
+                kind: "cel_width",
+                limit: usize::from(self.limits.max_width),
+                requested: usize::from(buffer.width()),
+            });
+        }
+        if buffer.height() > self.limits.max_height {
+            return Err(CoreError::LimitExceeded {
+                kind: "cel_height",
+                limit: usize::from(self.limits.max_height),
+                requested: usize::from(buffer.height()),
+            });
+        }
 
         let Some((min_x, min_y, rw, rh)) = buffer.non_empty_bounds(&self.palette) else {
             self.cels.remove(&(layer_id, frame_id));
@@ -851,6 +840,13 @@ impl Document {
             .ok_or(CoreError::AllocationOverflow)?;
         let trimmed_y = y
             .checked_add(i32::from(min_y))
+            .ok_or(CoreError::AllocationOverflow)?;
+        // Ensure right/bottom edge fits in i32 so subsequent trim/expand shifts cannot overflow.
+        trimmed_x
+            .checked_add(i32::from(rw) - 1)
+            .ok_or(CoreError::AllocationOverflow)?;
+        trimmed_y
+            .checked_add(i32::from(rh) - 1)
             .ok_or(CoreError::AllocationOverflow)?;
         let trimmed_buf =
             if min_x == 0 && min_y == 0 && rw == buffer.width() && rh == buffer.height() {
@@ -889,8 +885,7 @@ impl Document {
         self.ensure_frame_exists(frame_id)?;
         self.validate_pixel_value(value)?;
 
-        let px = self.resolve_coord_x(x)?;
-        let py = self.resolve_coord_y(y)?;
+        let (mut px, mut py) = self.resolve_coords(x, y)?;
         let is_empty = self.is_value_empty(value);
 
         let Some(existing_cel) = self.cels.get(&(layer_id, frame_id)).copied() else {
@@ -930,6 +925,29 @@ impl Document {
             .checked_add(i32::from(cur_h) - 1)
             .ok_or(CoreError::AllocationOverflow)?;
 
+        // If wrap is enabled and a cel has an off-canvas alias for `(px, py)`, reuse that slot
+        // instead of expanding past canvas bounds and double-compositing.
+        if self.wrap_x {
+            let cw = i32::from(self.size.width());
+            if px < cur_min_x || px > cur_max_x {
+                if px - cw >= cur_min_x && px - cw <= cur_max_x {
+                    px -= cw;
+                } else if px + cw >= cur_min_x && px + cw <= cur_max_x {
+                    px += cw;
+                }
+            }
+        }
+        if self.wrap_y {
+            let ch = i32::from(self.size.height());
+            if py < cur_min_y || py > cur_max_y {
+                if py - ch >= cur_min_y && py - ch <= cur_max_y {
+                    py -= ch;
+                } else if py + ch >= cur_min_y && py + ch <= cur_max_y {
+                    py += ch;
+                }
+            }
+        }
+
         let inside = px >= cur_min_x && px <= cur_max_x && py >= cur_min_y && py <= cur_max_y;
         if inside {
             let lx = (px - cur_min_x) as u16;
@@ -960,18 +978,30 @@ impl Document {
 
         if new_w_i32 <= 0
             || new_h_i32 <= 0
-            || new_w_i32 > i32::from(MAX_CANVAS_DIM)
-            || new_h_i32 > i32::from(MAX_CANVAS_DIM)
+            || new_w_i32 > i32::from(self.limits.max_width)
+            || new_h_i32 > i32::from(self.limits.max_height)
         {
             return Err(CoreError::LimitExceeded {
                 kind: "cel_dimension",
-                limit: usize::from(MAX_CANVAS_DIM),
+                limit: usize::from(self.limits.max_width.max(self.limits.max_height)),
                 requested: new_w_i32.max(new_h_i32).max(0) as usize,
             });
         }
 
         let off_x = (cur_min_x - new_min_x) as u16;
         let off_y = (cur_min_y - new_min_y) as u16;
+        let dx = i32::from(off_x);
+        let dy = i32::from(off_y);
+
+        // Pre-validate origin shifts on all linked cels before mutating cel_data.
+        if off_x != 0 || off_y != 0 {
+            for cel in self.cels.values() {
+                if cel.data_id == data_id {
+                    cel.x.checked_sub(dx).ok_or(CoreError::AllocationOverflow)?;
+                    cel.y.checked_sub(dy).ok_or(CoreError::AllocationOverflow)?;
+                }
+            }
+        }
 
         let expanded = {
             let buf = self.cel_data.get(&data_id).ok_or(CoreError::CelNotFound {
@@ -993,8 +1023,6 @@ impl Document {
 
         // Keep all cels linked to `data_id` aligned with the expanded origin.
         if off_x != 0 || off_y != 0 {
-            let dx = i32::from(off_x);
-            let dy = i32::from(off_y);
             for cel in self.cels.values_mut() {
                 if cel.data_id == data_id {
                     cel.x -= dx;
@@ -1038,12 +1066,20 @@ impl Document {
             min_x != 0 || min_y != 0 || rw != buf.width() || rh != buf.height()
         };
         if needs_trim {
+            let dx = i32::from(min_x);
+            let dy = i32::from(min_y);
+            if min_x != 0 || min_y != 0 {
+                for c in self.cels.values() {
+                    if c.data_id == data_id {
+                        c.x.checked_add(dx).ok_or(CoreError::AllocationOverflow)?;
+                        c.y.checked_add(dy).ok_or(CoreError::AllocationOverflow)?;
+                    }
+                }
+            }
             let trimmed =
                 self.cel_data[&data_id].extract_subrect(min_x, min_y, rw, rh, &self.palette)?;
             self.cel_data.insert(data_id, trimmed);
             if min_x != 0 || min_y != 0 {
-                let dx = i32::from(min_x);
-                let dy = i32::from(min_y);
                 for c in self.cels.values_mut() {
                     if c.data_id == data_id {
                         c.x += dx;
@@ -1206,6 +1242,9 @@ impl Document {
                     }
                 }
                 LayerKind::Group => {
+                    if layer.children.is_empty() {
+                        continue;
+                    }
                     let mut group_buf = Rgba32Buffer::new_filled(
                         self.size.width(),
                         self.size.height(),
@@ -1413,26 +1452,24 @@ impl Document {
         }
     }
 
-    fn resolve_coord_x(&self, x: i32) -> Result<i32, CoreError> {
+    fn resolve_coords(&self, x: i32, y: i32) -> Result<(i32, i32), CoreError> {
         let w = i32::from(self.size.width());
-        if self.wrap_x {
-            Ok(x.rem_euclid(w))
-        } else if x < 0 || x >= w {
-            Err(CoreError::OutOfBounds { x, y: 0 })
-        } else {
-            Ok(x)
-        }
-    }
-
-    fn resolve_coord_y(&self, y: i32) -> Result<i32, CoreError> {
         let h = i32::from(self.size.height());
-        if self.wrap_y {
-            Ok(y.rem_euclid(h))
-        } else if y < 0 || y >= h {
-            Err(CoreError::OutOfBounds { x: 0, y })
+        let rx = if self.wrap_x {
+            x.rem_euclid(w)
+        } else if x < 0 || x >= w {
+            return Err(CoreError::OutOfBounds { x, y });
         } else {
-            Ok(y)
-        }
+            x
+        };
+        let ry = if self.wrap_y {
+            y.rem_euclid(h)
+        } else if y < 0 || y >= h {
+            return Err(CoreError::OutOfBounds { x, y });
+        } else {
+            y
+        };
+        Ok((rx, ry))
     }
 
     fn alloc_cel_data(&mut self, buf: PixelBuffer) -> Result<CelDataId, CoreError> {

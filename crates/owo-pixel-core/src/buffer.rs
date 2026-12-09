@@ -40,10 +40,14 @@ impl Indexed4Buffer {
         let pixels = checked_pixel_count(width, height)?;
         let byte_len = pixels.div_ceil(2);
         let packed_fill = (fill_index & 0x0F) | ((fill_index & 0x0F) << 4);
+        let mut data = vec![packed_fill; byte_len];
+        if (pixels & 1) == 1 {
+            data[byte_len - 1] &= 0x0F;
+        }
         Ok(Self {
             width,
             height,
-            data: vec![packed_fill; byte_len],
+            data,
         })
     }
 
@@ -256,13 +260,13 @@ impl PixelBuffer {
     ) -> Result<Self, CoreError> {
         match mode {
             ColorMode::Indexed4 => {
-                let fill = palette.transparent_index().unwrap_or(0);
+                let fill = palette.empty_index(mode)?;
                 Ok(Self::Indexed4(Indexed4Buffer::new_filled(
                     width, height, fill,
                 )?))
             }
             ColorMode::Indexed8 => {
-                let fill = palette.transparent_index().unwrap_or(0);
+                let fill = palette.empty_index(mode)?;
                 Ok(Self::Indexed8(Indexed8Buffer::new_filled(
                     width, height, fill,
                 )?))
@@ -330,7 +334,12 @@ impl PixelBuffer {
         }
     }
 
-    pub fn is_empty_pixel(&self, x: u16, y: u16, palette: &Palette) -> Result<bool, CoreError> {
+    pub(crate) fn is_empty_pixel(
+        &self,
+        x: u16,
+        y: u16,
+        palette: &Palette,
+    ) -> Result<bool, CoreError> {
         match self {
             Self::Indexed4(b) => Ok(palette.is_transparent_index(b.get(x, y)?)),
             Self::Indexed8(b) => Ok(palette.is_transparent_index(b.get(x, y)?)),
@@ -374,7 +383,7 @@ impl PixelBuffer {
     }
 
     /// Copy a sub-rectangle `(rx, ry, rw, rh)` into a new tightly-sized `PixelBuffer`.
-    pub fn extract_subrect(
+    pub(crate) fn extract_subrect(
         &self,
         rx: u16,
         ry: u16,
@@ -382,6 +391,14 @@ impl PixelBuffer {
         rh: u16,
         palette: &Palette,
     ) -> Result<Self, CoreError> {
+        if u32::from(rx) + u32::from(rw) > u32::from(self.width())
+            || u32::from(ry) + u32::from(rh) > u32::from(self.height())
+        {
+            return Err(CoreError::OutOfBounds {
+                x: i32::from(rx),
+                y: i32::from(ry),
+            });
+        }
         let mut out = Self::new_empty(self.color_mode(), rw, rh, palette)?;
         for dy in 0..rh {
             for dx in 0..rw {
@@ -393,7 +410,7 @@ impl PixelBuffer {
     }
 
     /// Blit `self` into a newly allocated buffer of size `(new_w, new_h)` at offset `(off_x, off_y)`.
-    pub fn blit_into_expanded(
+    pub(crate) fn blit_into_expanded(
         &self,
         new_w: u16,
         new_h: u16,
@@ -401,6 +418,14 @@ impl PixelBuffer {
         off_y: u16,
         palette: &Palette,
     ) -> Result<Self, CoreError> {
+        if u32::from(off_x) + u32::from(self.width()) > u32::from(new_w)
+            || u32::from(off_y) + u32::from(self.height()) > u32::from(new_h)
+        {
+            return Err(CoreError::OutOfBounds {
+                x: i32::from(off_x),
+                y: i32::from(off_y),
+            });
+        }
         let mut out = Self::new_empty(self.color_mode(), new_w, new_h, palette)?;
         for y in 0..self.height() {
             for x in 0..self.width() {

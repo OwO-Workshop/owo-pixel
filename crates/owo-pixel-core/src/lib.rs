@@ -20,7 +20,8 @@ mod document;
 #[cfg(feature = "sim")]
 pub mod sim;
 
-pub use blend::{BlendMode, blend_channel, blend_pixel, div255};
+pub(crate) use blend::div255;
+pub use blend::{BlendMode, blend_channel, blend_pixel};
 pub use buffer::{Indexed4Buffer, Indexed8Buffer, PixelBuffer, PixelValue, Rgba32Buffer};
 pub use color::{ColorMode, Palette, Rgba8};
 pub use document::{
@@ -73,6 +74,7 @@ pub enum CoreError {
         max_entries: usize,
         len: usize,
     },
+    NoTransparentPaletteIndex,
     InvalidBufferDimensions {
         width: u16,
         height: u16,

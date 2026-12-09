@@ -75,14 +75,24 @@ impl Palette {
         entries: Vec<Rgba8>,
         transparent_index: Option<u8>,
     ) -> Result<Self, CoreError> {
+        let palette = Self {
+            entries,
+            transparent_index,
+        };
+        palette.validate_for_mode(mode)?;
+        Ok(palette)
+    }
+
+    /// Validate that palette length and transparent index satisfy `mode`'s CLUT bounds.
+    pub(crate) fn validate_for_mode(&self, mode: ColorMode) -> Result<(), CoreError> {
         if let Some(max_entries) = mode.max_palette_entries() {
-            if entries.len() > max_entries {
+            if self.entries.len() > max_entries {
                 return Err(CoreError::PaletteSizeExceeded {
                     max_entries,
-                    len: entries.len(),
+                    len: self.entries.len(),
                 });
             }
-            if let Some(idx) = transparent_index
+            if let Some(idx) = self.transparent_index
                 && usize::from(idx) >= max_entries
             {
                 return Err(CoreError::InvalidPaletteIndex {
@@ -91,10 +101,22 @@ impl Palette {
                 });
             }
         }
-        Ok(Self {
-            entries,
-            transparent_index,
-        })
+        Ok(())
+    }
+
+    /// Resolve an index that renders fully transparent for sparse cel padding, failing closed if none exists.
+    pub(crate) fn empty_index(&self, mode: ColorMode) -> Result<u8, CoreError> {
+        if let Some(idx) = self.transparent_index {
+            return Ok(idx);
+        }
+        let max_entries = mode.max_palette_entries().unwrap_or(MAX_PALETTE_INDEXED8);
+        for idx in 0..max_entries {
+            let idx_u8 = idx as u8;
+            if self.is_transparent_index(idx_u8) {
+                return Ok(idx_u8);
+            }
+        }
+        Err(CoreError::NoTransparentPaletteIndex)
     }
 
     /// Default deterministic palette for a given `ColorMode`.

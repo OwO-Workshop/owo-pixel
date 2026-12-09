@@ -1,7 +1,7 @@
 use owo_pixel_core::{
-    BlendMode, CanvasSize, ColorMode, CoreError, Document, DocumentLimits, Indexed4Buffer,
-    Indexed8Buffer, LayerKind, Palette, PixelBuffer, PixelValue, Rgba8, Rgba32Buffer, TagDirection,
-    blend_channel, blend_pixel, div255,
+    AnimationTag, BlendMode, CanvasSize, ColorMode, CoreError, Document, DocumentLimits,
+    Indexed4Buffer, Indexed8Buffer, LayerKind, Palette, PixelBuffer, PixelValue, Rgba8,
+    Rgba32Buffer, TagDirection, blend_channel, blend_pixel,
 };
 
 #[test]
@@ -92,10 +92,6 @@ fn indexed8_and_rgba32_buffers_and_palettes() {
 
 #[test]
 fn integer_blend_modes_and_opacity_math() {
-    assert_eq!(div255(0), 0);
-    assert_eq!(div255(255), 1);
-    assert_eq!(div255(255 * 255), 255);
-
     assert_eq!(blend_channel(BlendMode::Normal, 100, 200), 200);
     assert_eq!(blend_channel(BlendMode::Multiply, 255, 128), 128);
     assert_eq!(blend_channel(BlendMode::Multiply, 128, 128), 64);
@@ -308,4 +304,91 @@ fn fail_closed_bounds_locks_cycles_and_tags() {
         None
     );
     doc.validate_invariants().expect("invariants hold");
+}
+
+#[test]
+fn review_regressions_limits_palette_overflow_and_canonical_nibbles() {
+    // 1. Direct DocumentLimits struct literal with invalid fields is rejected fail-closed.
+    let bad_limits = DocumentLimits {
+        max_width: 2048,
+        max_height: 2048,
+        max_frames: 0,
+        max_layers: 1000,
+    };
+    assert!(matches!(
+        Document::new_with_limits(
+            CanvasSize::new(16, 16).expect("16x16"),
+            ColorMode::Rgba32,
+            bad_limits
+        ),
+        Err(CoreError::LimitExceeded {
+            kind: "max_frames",
+            ..
+        })
+    ));
+
+    // 2. Indexed4 odd-pixel-count buffers zero unused high nibble so PartialEq is canonical.
+    let mut a = Indexed4Buffer::new_filled(3, 3, 5).expect("3x3");
+    let b = Indexed4Buffer::new_filled(3, 3, 0).expect("3x3");
+    for y in 0..3 {
+        for x in 0..3 {
+            a.set(x, y, 0).expect("zero");
+        }
+    }
+    assert_eq!(a, b);
+    assert_eq!(a.as_packed_bytes(), b.as_packed_bytes());
+
+    // 3. Sparse cel expansion with transparent_index: None uses an actual transparent slot or fails closed.
+    let mut doc =
+        Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Indexed4).expect("idx4");
+    let pal = Palette::new(
+        ColorMode::Indexed4,
+        vec![Rgba8::BLACK, Rgba8::WHITE, Rgba8::TRANSPARENT],
+        None,
+    )
+    .expect("valid pal");
+    doc.set_palette(pal).expect("set pal");
+    let l0 = doc.root_layers()[0];
+    let f0 = doc.frame_id(0).expect("f0");
+    doc.set_pixel(l0, f0, 0, 0, PixelValue::Index(0))
+        .expect("p0");
+    doc.set_pixel(l0, f0, 3, 3, PixelValue::Index(1))
+        .expect("p1");
+    let comp = doc.composite_frame(0).expect("comp");
+    assert_eq!(comp.get(1, 1).expect("untouched"), Rgba8::TRANSPARENT);
+
+    // All 16 slots opaque -> fail closed with NoTransparentPaletteIndex.
+    let full_opaque =
+        Palette::new(ColorMode::Indexed4, vec![Rgba8::BLACK; 16], None).expect("full");
+    doc.set_palette(full_opaque).expect("set full");
+    assert_eq!(
+        doc.set_pixel(l0, f0, 5, 5, PixelValue::Index(1)),
+        Err(CoreError::NoTransparentPaletteIndex)
+    );
+
+    // 4. OutOfBounds preserves both actual (x, y) coordinates.
+    assert_eq!(
+        doc.set_pixel(l0, f0, -1, 5, PixelValue::Index(1)),
+        Err(CoreError::OutOfBounds { x: -1, y: 5 })
+    );
+
+    // 5. put_cel rejects extreme i32::MAX origin that would overflow on trim_cel.
+    let mut doc_rgba =
+        Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Rgba32).expect("rgba");
+    let rl0 = doc_rgba.root_layers()[0];
+    let rf0 = doc_rgba.frame_id(0).expect("f0");
+    let b2 = Rgba32Buffer::new_filled(2, 1, Rgba8::WHITE).expect("2x1");
+    assert_eq!(
+        doc_rgba.put_cel(rl0, rf0, i32::MAX, 0, PixelBuffer::Rgba32(b2)),
+        Err(CoreError::AllocationOverflow)
+    );
+
+    // 6. AnimationTag::frame_sequence does not overflow when from_frame == usize::MAX.
+    let extreme_tag = AnimationTag {
+        name: String::from("edge"),
+        from_frame: usize::MAX,
+        to_frame: usize::MAX,
+        direction: TagDirection::PingPong,
+    };
+    assert_eq!(extreme_tag.frame_sequence(), vec![usize::MAX]);
 }

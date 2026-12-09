@@ -12,9 +12,12 @@ pub enum BlendMode {
     Subtract,
 }
 
-/// Exact rounded division by 255 for `x` in `0..=65025` (`u8 * u8`), using pure integers.
+/// Exact rounded division by 255 for `x` in `0..=65025` (`u8 * u8`), clamped above `65025`.
 #[inline]
-pub const fn div255(x: u32) -> u8 {
+pub(crate) const fn div255(x: u32) -> u8 {
+    if x >= 65025 {
+        return 255;
+    }
     ((x + 127) / 255) as u8
 }
 
@@ -92,4 +95,17 @@ const fn composite_channel(
     let dst_term = da * inv_sa * (dst_c as u32);
     let out = (src_term + dst_term + out_a_255 / 2) / out_a_255;
     if out > 255 { 255 } else { out as u8 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::div255;
+
+    #[test]
+    fn div255_exact_and_clamped() {
+        assert_eq!(div255(0), 0);
+        assert_eq!(div255(255), 1);
+        assert_eq!(div255(255 * 255), 255);
+        assert_eq!(div255(u32::MAX), 255);
+    }
 }
