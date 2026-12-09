@@ -218,6 +218,11 @@ assert.equal(validateWorkspaceExportPath('../escape.png').ok, false);
 assert.equal(validateWorkspaceExportPath('a/../../etc/passwd').ok, false);
 assert.equal(validateWorkspaceExportPath('/etc/passwd').ok, false);
 assert.equal(validateWorkspaceExportPath('bad\0null.png').ok, false);
+assert.equal(validateWorkspaceExportPath('.').ok, false);
+assert.equal(validateWorkspaceExportPath('./').ok, false);
+assert.equal(validateWorkspaceExportPath('exports/').ok, false);
+assert.equal(validateWorkspaceExportPath('exports/.').ok, false);
+assert.equal(validateWorkspaceExportPath('exports/tab\tbad.png').ok, false);
 assert.equal(validateWorkspaceExportPath('').ok, false);
 
 const expReq = buildExportRequest({
@@ -233,7 +238,7 @@ assert.equal(expReq.rpc.params.format, 'png');
 assert.equal(expReq.rpc.params.preset, 'owo_engine_clut');
 assert.equal(expReq.rpc.params.clut_bits, 4);
 
-console.log(JSON.stringify({ ok: true, unit_assertions: 49 }));
+console.log(JSON.stringify({ ok: true, unit_assertions: 54 }));
 """
     proc = _run_node(js, repo_root)
     return {
@@ -345,15 +350,20 @@ const stream = new DirtyRectStreamClient({
   },
 });
 
+let previewCount = 0;
 const procgen = new ProcgenPanelController({
   docId: 'doc-integ-1',
   width: 64,
   height: 64,
-  stream,
+  onPreview: (dirtyRect, rgba) => {
+    previewCount += 1;
+    renderer.applyPatch(dirtyRect, rgba);
+    renderer.renderNow();
+  },
   transport: mockTransport,
 });
 
-// Live DirtyRect preview across all 8 biomes
+// Live DirtyRect preview across all 8 biomes (must NOT poison daemon stream.lastSeq)
 const digests = new Set();
 for (const biome of BIOME_PRESETS) {
   const res = procgen.preview({ preset: biome.id, seed: 101, clutBits: 4, dither: 'bayer4x4' });
@@ -364,15 +374,26 @@ for (const biome of BIOME_PRESETS) {
   // Sample first 16 bytes to confirm distinct biome outputs
   digests.add(Array.from(renderer.framebuffer.slice(0, 16)).join(','));
 }
-assert.equal(stream.eventsApplied, 8);
+assert.equal(previewCount, 8);
+assert.equal(stream.lastSeq, -1, 'local procgen previews must never advance daemon stream.lastSeq');
 assert.ok(digests.size >= 6, 'biomes should produce distinct textures');
 
-// Apply to daemon RPC
-const applyRes = await procgen.applyToDaemon();
+// Apply to daemon RPC (including error-handling check for rejected transport & structured errors)
+const applyRes = await procgen.applyToDaemon({ layerId: 1, frameId: 2 });
 assert.equal(applyRes.ok, true);
 assert.equal(rpcCalls.length, 1);
 assert.equal(rpcCalls[0].endpoint, '/api/pixel/rpc');
 assert.equal(rpcCalls[0].body.method, 'pixel.noise_generate');
+assert.equal(rpcCalls[0].body.params.layer_id, 1);
+assert.equal(rpcCalls[0].body.params.frame_id, 2);
+
+const failingProcgen = new ProcgenPanelController({
+  docId: 'doc-err',
+  transport: async () => ({ ok: false, error: 'human_takeover_active' }),
+});
+const errRes = await failingProcgen.applyToDaemon();
+assert.equal(errRes.ok, false);
+assert.equal(errRes.error, 'human_takeover_active');
 
 // End-to-end export triggers across all 4 export presets
 const exporter = new ExportDialogController({
@@ -554,11 +575,16 @@ const stream = new DirtyRectStreamClient({
   },
 });
 
+let previewApplied = 0;
 const procgen = new ProcgenPanelController({
   docId: 'doc-fuzz',
   width: 16,
   height: 16,
-  stream,
+  onPreview: (dirtyRect, rgba) => {
+    previewApplied += 1;
+    renderer.applyPatch(dirtyRect, rgba);
+    renderer.renderNow();
+  },
 });
 
 // Phase 1: 10,000 rapid seed scrubbing & biome switches
@@ -572,7 +598,8 @@ for (let i = 0; i < PROCGEN_OPS; i++) {
   assert.equal(res.ok, true);
 }
 assert.equal(smoothingViolations, 0);
-assert.equal(stream.eventsApplied, PROCGEN_OPS);
+assert.equal(previewApplied, PROCGEN_OPS);
+assert.equal(stream.lastSeq, -1, 'fuzz seed scrubbing must leave daemon stream.lastSeq untouched');
 
 // Phase 2: 8,000 bulk frame add/delete, linked-cel churn, tag edits & clock advances
 const TIMELINE_OPS = 8000;
@@ -632,7 +659,6 @@ const exporter = new ExportDialogController({
   },
 });
 
-const batches = [];
 for (let batch = 0; batch < EXPORT_OPS / 10; batch++) {
   const promises = [];
   for (let k = 0; k < 10; k++) {
@@ -645,8 +671,7 @@ for (let batch = 0; batch < EXPORT_OPS / 10; batch++) {
       })
     );
   }
-  const results = await Promise.all(promises);
-  batches.push(results);
+  await Promise.all(promises);
 }
 assert.equal(maxObservedConcurrent, 1, 'concurrent export clicks must never overlap transport writes');
 assert.equal(exporter.inFlight, false, 'inFlight lock must cleanly reset after bursts');

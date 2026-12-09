@@ -44,16 +44,19 @@ export function validateWorkspaceExportPath(rawPath) {
   if (!trimmed || trimmed.length > 256) {
     return { ok: false, error: "export path must be 1..256 characters" };
   }
-  if (/[\0\r\n]/.test(trimmed)) {
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     return { ok: false, error: "export path contains disallowed control or NUL characters" };
   }
   if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
     return { ok: false, error: "workspace export path must be relative to workspace root" };
   }
+  if (trimmed.endsWith("/") || trimmed.endsWith("\\")) {
+    return { ok: false, error: "export path must name a file, not a directory" };
+  }
   const segments = trimmed.split(/[\\/]+/);
   for (const seg of segments) {
-    if (seg === "..") {
-      return { ok: false, error: "export path must not contain '..' traversal segments" };
+    if (seg === ".." || seg === "." || seg === "") {
+      return { ok: false, error: "export path must not contain '.' or '..' traversal segments" };
     }
   }
   return { ok: true, path: trimmed };
@@ -127,7 +130,6 @@ export class ExportDialogController {
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
     this.inFlight = false;
-    this.lastResult = null;
   }
 
   async export(options) {
@@ -136,7 +138,6 @@ export class ExportDialogController {
     }
     const req = buildExportRequest({ docId: this.docId, ...options });
     if (!req.ok) {
-      this.lastResult = req;
       return req;
     }
 
@@ -144,18 +145,15 @@ export class ExportDialogController {
     try {
       const caller = this._resolveTransport();
       if (!caller) {
-        const localRes = { ok: true, mode: "local", rpc: req.rpc };
-        this.lastResult = localRes;
-        return localRes;
+        return { ok: true, mode: "local", rpc: req.rpc };
       }
       const response = await caller("/api/pixel/rpc", req.rpc);
-      const res = { ok: true, mode: "daemon", rpc: req.rpc, response };
-      this.lastResult = res;
-      return res;
+      if (response && (response.ok === false || typeof response.error === "string")) {
+        return { ok: false, error: response.error || "daemon rejected export_workspace", response };
+      }
+      return { ok: true, mode: "daemon", rpc: req.rpc, response };
     } catch (err) {
-      const fail = { ok: false, error: err instanceof Error ? err.message : String(err) };
-      this.lastResult = fail;
-      return fail;
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
       this.inFlight = false;
     }

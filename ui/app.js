@@ -308,6 +308,24 @@ function initEditorShell() {
     }
   }
 
+  function refreshTimelineView() {
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  }
+
+  function togglePlayback() {
+    if (timeline.state === "playing") {
+      timeline.pause();
+    } else {
+      timeline.play();
+      ensurePlaybackLoop();
+    }
+    renderTimeline();
+  }
+
+  let nextTagNum = 1;
+
   function renderTimeline() {
     if (timelinePlayBtn) {
       const playing = timeline.state === "playing";
@@ -359,9 +377,7 @@ function initEditorShell() {
         chip.textContent = `${tag.name} [${tag.from + 1}-${tag.to + 1}]`;
         chip.addEventListener("click", () => {
           timeline.setActiveTag(timeline.activeTag === tag.name ? null : tag.name);
-          renderTimeline();
-          compositeActiveFrameToCanvas();
-          updateViewportHud();
+          refreshTimelineView();
         });
         timelineTagBars.appendChild(chip);
       }
@@ -393,9 +409,7 @@ function initEditorShell() {
             state.activeLayerId = layer.id;
             timeline.selectCell(layer.id, fIdx);
             renderLayers();
-            renderTimeline();
-            compositeActiveFrameToCanvas();
-            updateViewportHud();
+            refreshTimelineView();
           });
           row.appendChild(btn);
         });
@@ -422,9 +436,7 @@ function initEditorShell() {
     lastPlaybackNow = nowInt;
     const tick = timeline.advanceMs(deltaMs);
     if (tick.frameChanged || timeline.state !== "playing") {
-      renderTimeline();
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+      refreshTimelineView();
     }
     if (timeline.state === "playing" && typeof globalThis.requestAnimationFrame === "function") {
       playbackRafId = globalThis.requestAnimationFrame(stepPlaybackLoop);
@@ -474,7 +486,10 @@ function initEditorShell() {
     docId: state.docId,
     width: renderer.canvasWidth,
     height: renderer.canvasHeight,
-    stream,
+    onPreview: (dirtyRect, rgba) => {
+      renderer.applyPatch(dirtyRect, rgba);
+      renderer.scheduleRender();
+    },
   });
 
   const exporter = new ExportDialogController({
@@ -534,32 +549,18 @@ function initEditorShell() {
   });
 
   // Timeline dock event listeners
-  timelinePlayBtn?.addEventListener("click", () => {
-    if (timeline.state === "playing") {
-      timeline.pause();
-    } else {
-      timeline.play();
-      ensurePlaybackLoop();
-    }
-    renderTimeline();
-  });
+  timelinePlayBtn?.addEventListener("click", togglePlayback);
   document.getElementById("timeline-stop-btn")?.addEventListener("click", () => {
     timeline.stop();
-    renderTimeline();
-    compositeActiveFrameToCanvas();
-    updateViewportHud();
+    refreshTimelineView();
   });
   document.getElementById("timeline-prev-btn")?.addEventListener("click", () => {
     timeline.stepPrev();
-    renderTimeline();
-    compositeActiveFrameToCanvas();
-    updateViewportHud();
+    refreshTimelineView();
   });
   document.getElementById("timeline-next-btn")?.addEventListener("click", () => {
     timeline.stepNext();
-    renderTimeline();
-    compositeActiveFrameToCanvas();
-    updateViewportHud();
+    refreshTimelineView();
   });
   timelineLoopBtn?.addEventListener("click", () => {
     timeline.setLooping(!timeline.looping);
@@ -568,29 +569,23 @@ function initEditorShell() {
   if (timelineDirSelect instanceof HTMLSelectElement) {
     timelineDirSelect.addEventListener("change", () => {
       timeline.setDirection(timelineDirSelect.value);
-      renderTimeline();
+      refreshTimelineView();
     });
   }
   document.getElementById("timeline-add-frame-btn")?.addEventListener("click", () => {
     timeline.addFrame(100);
     timeline.seekFrame(timeline.frames.length - 1);
-    renderTimeline();
-    compositeActiveFrameToCanvas();
-    updateViewportHud();
+    refreshTimelineView();
   });
   document.getElementById("timeline-dup-frame-btn")?.addEventListener("click", () => {
     const cur = timeline.frames[timeline.activeFrameIndex];
     timeline.addFrame(cur ? cur.durationMs : 100, timeline.activeFrameIndex);
     timeline.seekFrame(timeline.frames.length - 1);
-    renderTimeline();
-    compositeActiveFrameToCanvas();
-    updateViewportHud();
+    refreshTimelineView();
   });
   document.getElementById("timeline-del-frame-btn")?.addEventListener("click", () => {
     if (timeline.deleteFrame(timeline.activeFrameIndex)) {
-      renderTimeline();
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+      refreshTimelineView();
     }
   });
   timelineLinkBtn?.addEventListener("click", () => {
@@ -613,15 +608,14 @@ function initEditorShell() {
   if (timelineTagSelect instanceof HTMLSelectElement) {
     timelineTagSelect.addEventListener("change", () => {
       timeline.setActiveTag(timelineTagSelect.value || null);
-      renderTimeline();
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+      refreshTimelineView();
     });
   }
   document.getElementById("timeline-add-tag-btn")?.addEventListener("click", () => {
-    const idx = timeline.tags.length + 1;
+    const tagNum = nextTagNum;
+    nextTagNum += 1;
     timeline.addTag({
-      name: `tag_${idx}`,
+      name: `tag_${tagNum}`,
       from: 0,
       to: timeline.frames.length - 1,
       direction: timeline.direction,
@@ -692,7 +686,11 @@ function initEditorShell() {
       compositeActiveFrameToCanvas();
       updateViewportHud();
     }
-    const res = await procgen.applyToDaemon();
+    const activeFrame = timeline.frames[timeline.activeFrameIndex];
+    const res = await procgen.applyToDaemon({
+      layerId: state.activeLayerId,
+      frameId: activeFrame ? activeFrame.id : 1,
+    });
     if (procgenStatus) {
       procgenStatus.textContent = res.ok ? `Applied (${res.mode})` : `Err: ${res.error}`;
     }
@@ -837,6 +835,9 @@ function initEditorShell() {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) {
       return;
     }
+    if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
+      return;
+    }
     if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
       return;
     }
@@ -859,15 +860,9 @@ function initEditorShell() {
       renderer.setTileWrap(!renderer.tileWrap);
       updateViewportHud();
       renderer.scheduleRender();
-    } else if (ev.key === " ") {
+    } else if (ev.key === " " && !(ev.target instanceof HTMLButtonElement)) {
       ev.preventDefault();
-      if (timeline.state === "playing") {
-        timeline.pause();
-      } else {
-        timeline.play();
-        ensurePlaybackLoop();
-      }
-      renderTimeline();
+      togglePlayback();
     }
   });
 

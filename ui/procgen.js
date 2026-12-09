@@ -1,8 +1,6 @@
 // Seeded pure-integer toroidal noise & 8-biome CLUT generator panel controller.
 // Mirrors crates/owo-pixel-procgen/src/presets.rs (.rock .. .foliage) with live DirtyRect previews.
 
-import { TOPIC_DIRTY_RECT } from "./stream.js";
-
 export const BIOME_PRESETS = Object.freeze([
   {
     id: "rock",
@@ -153,13 +151,17 @@ export function serializeProcgenParams(input) {
   const seed = normalizeSeed(opts.seed);
   const clutBits = opts.clutBits === 8 || opts.clut_bits === 8 ? 8 : 4;
   const dither = opts.dither === "none" ? "none" : "bayer4x4";
-  const width = opts.width === 128 ? 128 : Number.isInteger(opts.width) && opts.width >= 8 && opts.width <= 2048 ? opts.width : 64;
-  const height = opts.height === 128 ? 128 : Number.isInteger(opts.height) && opts.height >= 8 && opts.height <= 2048 ? opts.height : 64;
+  const width = Number.isInteger(opts.width) && opts.width >= 8 && opts.width <= 2048 ? opts.width : 64;
+  const height = Number.isInteger(opts.height) && opts.height >= 8 && opts.height <= 2048 ? opts.height : 64;
   const docId = typeof opts.docId === "string" && opts.docId.trim() ? opts.docId.trim() : "doc-active";
+  const layerId = Number.isInteger(opts.layerId) && opts.layerId >= 1 ? opts.layerId : 1;
+  const frameId = Number.isInteger(opts.frameId) && opts.frameId >= 1 ? opts.frameId : 1;
 
   const params = {
     doc_id: docId,
     actor: "human",
+    layer_id: layerId,
+    frame_id: frameId,
     preset,
     seed,
     clut_bits: clutBits,
@@ -284,7 +286,7 @@ export class ProcgenPanelController {
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
     this.width = Math.max(8, Math.trunc(opts.width || 64));
     this.height = Math.max(8, Math.trunc(opts.height || 64));
-    this.stream = opts.stream || null;
+    this.onPreview = typeof opts.onPreview === "function" ? opts.onPreview : null;
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
 
     this.state = {
@@ -293,8 +295,7 @@ export class ProcgenPanelController {
       clutBits: 4,
       dither: "bayer4x4",
     };
-    this.lastPreview = null;
-    this._previewSeq = 0;
+    this.inFlight = false;
   }
 
   preview(partial) {
@@ -322,22 +323,11 @@ export class ProcgenPanelController {
       width: this.width,
       height: this.height,
     });
-    this.lastPreview = generated;
     const dirtyRect = { x: 0, y: 0, w: this.width, h: this.height };
 
-    if (this.stream && typeof this.stream.ingestEvent === "function") {
-      this._previewSeq = Math.max(this._previewSeq + 1, (this.stream.lastSeq ?? -1) + 1);
-      this.stream.ingestEvent({
-        topic: TOPIC_DIRTY_RECT,
-        seq: this._previewSeq,
-        doc_id: this.docId,
-        revision: this._previewSeq,
-        actor: "human",
-        dirty_rect: dirtyRect,
-        kind: "procgen_preview",
-        label: `preview:${this.state.preset}:${this.state.seed}`,
-        rgba: generated.rgba,
-      });
+    // Deliver local preview directly without advancing daemon DirtyRectStreamClient.lastSeq.
+    if (this.onPreview) {
+      this.onPreview(dirtyRect, generated.rgba, ser.params);
     }
 
     return {
@@ -348,22 +338,37 @@ export class ProcgenPanelController {
     };
   }
 
-  async applyToDaemon() {
+  async applyToDaemon(target = {}) {
+    if (this.inFlight) {
+      return { ok: false, busy: true, error: "noise generation already in progress" };
+    }
     const ser = serializeProcgenParams({
       docId: this.docId,
       width: this.width,
       height: this.height,
+      layerId: target.layerId,
+      frameId: target.frameId,
       ...this.state,
     });
     if (!ser.ok) {
       return { ok: false, error: ser.error };
     }
-    const caller = this._resolveTransport();
-    if (!caller) {
-      return { ok: true, mode: "local", rpc: ser.rpc };
+    this.inFlight = true;
+    try {
+      const caller = this._resolveTransport();
+      if (!caller) {
+        return { ok: true, mode: "local", rpc: ser.rpc };
+      }
+      const response = await caller("/api/pixel/rpc", ser.rpc);
+      if (response && (response.ok === false || typeof response.error === "string")) {
+        return { ok: false, error: response.error || "daemon rejected noise_generate", response };
+      }
+      return { ok: true, mode: "daemon", rpc: ser.rpc, response };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.inFlight = false;
     }
-    const response = await caller("/api/pixel/rpc", ser.rpc);
-    return { ok: true, mode: "daemon", rpc: ser.rpc, response };
   }
 
   _resolveTransport() {

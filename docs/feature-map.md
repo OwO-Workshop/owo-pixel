@@ -26,5 +26,5 @@
 ## `DirtyRect` Stream & State Pipeline (`ui/stream.js`, `ui/viewport.js`, `ui/timeline.js`, `ui/procgen.js`, `ui/export.js`)
 - Subscribes to `owo-pixeld` `PixelEventNotification` topics (`pixel.dirty_rect`, `pixel.doc.changed`, `pixel.lock.changed`).
 - Enforces monotonic `seq` ordering (stale/duplicate frames dropped fail-closed) and bounds-checked RGBA patch blitting (`applyDirtyPatch`).
-- Live procgen seed/biome scrubbing emits deterministic `DirtyRect` patches through `DirtyRectStreamClient` into `Canvas2DRenderer`.
+- Live procgen seed/biome scrubbing applies deterministic `DirtyRect` patches directly to `Canvas2DRenderer` without advancing the daemon `DirtyRectStreamClient` sequence counter.
 - Exposes `globalThis.__owoPixelShell` (`renderer`, `stream`, `state`, `timeline`, `procgen`, `exporter`) for `PIX-14` live-watchable agent painting and deterministic replay verification.

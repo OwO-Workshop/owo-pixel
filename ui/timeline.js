@@ -10,17 +10,7 @@ export const TAG_DIRECTIONS = Object.freeze(["forward", "reverse", "ping_pong"])
 
 /** Clamp a frame duration to an integer millisecond value in [1, 60000]. */
 export function clampFrameDurationMs(raw) {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
-    return DEFAULT_FRAME_DURATION_MS;
-  }
-  const n = Math.trunc(raw);
-  if (n < MIN_FRAME_DURATION_MS) {
-    return MIN_FRAME_DURATION_MS;
-  }
-  if (n > MAX_FRAME_DURATION_MS) {
-    return MAX_FRAME_DURATION_MS;
-  }
-  return n;
+  return clampInt(raw, MIN_FRAME_DURATION_MS, MAX_FRAME_DURATION_MS, DEFAULT_FRAME_DURATION_MS);
 }
 
 /** Validate an animation tag range against the current frame count. */
@@ -122,8 +112,6 @@ export class TimelineController {
     };
 
     this.addFrame(DEFAULT_FRAME_DURATION_MS);
-    this.activeFrameIndex = 0;
-    this.sequencePos = 0;
   }
 
   _allocCel(sourceRgba) {
@@ -314,13 +302,7 @@ export class TimelineController {
     }
     const { name, from, to, direction } = check.value;
     const existingIdx = this.tags.findIndex((t) => t.name === name);
-    const entry = {
-      name,
-      from,
-      to,
-      direction,
-      colorIndex: existingIdx >= 0 ? this.tags[existingIdx].colorIndex : this.tags.length % 6,
-    };
+    const entry = { name, from, to, direction };
     if (existingIdx >= 0) {
       this.tags[existingIdx] = entry;
     } else {
@@ -330,33 +312,16 @@ export class TimelineController {
     return { ok: true, tag: entry };
   }
 
-  removeTag(name) {
-    const idx = this.tags.findIndex((t) => t.name === name);
-    if (idx < 0) {
-      return false;
-    }
-    this.tags.splice(idx, 1);
-    if (this.activeTag === name) {
-      this.activeTag = null;
-      this.sync();
-    }
-    return true;
-  }
-
   setActiveTag(tagName) {
     if (tagName === null || tagName === "") {
       this.activeTag = null;
-      this.sequencePos = 0;
-      this.accumulatedMs = 0;
-      this.completedLoops = 0;
-      this.sync();
-      return true;
+    } else {
+      const found = this.tags.find((t) => t.name === tagName);
+      if (!found) {
+        return false;
+      }
+      this.activeTag = found.name;
     }
-    const found = this.tags.find((t) => t.name === tagName);
-    if (!found) {
-      return false;
-    }
-    this.activeTag = found.name;
     this.sequencePos = 0;
     this.accumulatedMs = 0;
     this.completedLoops = 0;
@@ -596,11 +561,15 @@ export class TimelineController {
           out[i + 2] = src[i + 2];
           out[i + 3] = sa;
         } else {
+          const da = out[i + 3];
           const inv = 255 - sa;
-          out[i] = ((src[i] * sa + out[i] * inv + 127) / 255) | 0;
-          out[i + 1] = ((src[i + 1] * sa + out[i + 1] * inv + 127) / 255) | 0;
-          out[i + 2] = ((src[i + 2] * sa + out[i + 2] * inv + 127) / 255) | 0;
-          out[i + 3] = Math.min(255, sa + (((out[i + 3] * inv + 127) / 255) | 0));
+          const outA = Math.min(255, sa + (((da * inv + 127) / 255) | 0));
+          const denom = outA * 255;
+          const half = denom >> 1;
+          out[i] = ((src[i] * sa * 255 + out[i] * da * inv + half) / denom) | 0;
+          out[i + 1] = ((src[i + 1] * sa * 255 + out[i + 1] * da * inv + half) / denom) | 0;
+          out[i + 2] = ((src[i + 2] * sa * 255 + out[i + 2] * da * inv + half) / denom) | 0;
+          out[i + 3] = outA;
         }
       }
     }
