@@ -1,0 +1,11 @@
+[package]
+name = "owo-pixel-core"
+description = "Zero-float deterministic document model and command bus for OwO Pixel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

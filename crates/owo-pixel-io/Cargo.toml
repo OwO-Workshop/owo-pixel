@@ -1,0 +1,14 @@
+[package]
+name = "owo-pixel-io"
+description = "Canonical .opix, PNG, GIF, JSON, CLUT, and .aseprite codecs for OwO Pixel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+owo-pixel-core = { path = "../owo-pixel-core" }
+
+[lints]
+workspace = true

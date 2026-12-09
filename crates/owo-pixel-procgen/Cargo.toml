@@ -1,0 +1,14 @@
+[package]
+name = "owo-pixel-procgen"
+description = "Pure-integer seeded toroidal procedural texture generator for OwO Pixel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+owo-pixel-core = { path = "../owo-pixel-core" }
+
+[lints]
+workspace = true
