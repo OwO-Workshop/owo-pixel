@@ -1,5 +1,6 @@
 //! File format codecs for OwO Pixel (`.opix`, PNG, GIF, JSON, CLUT, `.aseprite`).
 
+mod aseprite;
 mod clut;
 mod error;
 mod fs;
@@ -8,6 +9,15 @@ mod json;
 mod opix;
 mod png;
 mod spritesheet;
+
+pub use aseprite::{
+    ASEPRITE_FRAME_MAGIC, ASEPRITE_HEADER_MAGIC, AsepriteDecodeLimits, AsepriteDecodeOutput,
+    AsepriteEncodeOptions, AsepriteWarning, CHUNK_CEL, CHUNK_CEL_EXTRA, CHUNK_COLOR_PROFILE,
+    CHUNK_EXTERNAL_FILES, CHUNK_LAYER, CHUNK_MASK, CHUNK_OLD_PALETTE_0004, CHUNK_OLD_PALETTE_0011,
+    CHUNK_PALETTE, CHUNK_PATH, CHUNK_SLICE, CHUNK_TAGS, CHUNK_TILESET, CHUNK_USER_DATA,
+    DEFAULT_MAX_ASEPRITE_CHUNKS_PER_FRAME, DEFAULT_MAX_ASEPRITE_TOTAL_CHUNKS, decode_aseprite,
+    encode_aseprite, encode_aseprite_with_options, load_aseprite, save_aseprite_atomic,
+};
 
 pub use clut::{
     ClutExportOptions, ClutExportOutput, OWO_ENGINE_LUT_BYTES, encode_owo_engine_clut,

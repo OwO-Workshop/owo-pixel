@@ -226,6 +226,17 @@ pub fn load_opix(
     limits: &OpixDecodeLimits,
     confined_root: Option<&Path>,
 ) -> Result<OpixProject, IoError> {
+    let bytes = read_bounded(path, limits.max_file_bytes, confined_root)?;
+    decode_opix(&bytes, limits)
+}
+
+/// Read a regular file with optional root confinement, symlink rejection, TOCTOU fd re-validation,
+/// and a strict `max_file_bytes` cap before allocating.
+pub(crate) fn read_bounded(
+    path: &Path,
+    max_file_bytes: usize,
+    confined_root: Option<&Path>,
+) -> Result<Vec<u8>, IoError> {
     let target = resolve_target_path(path, confined_root)?;
     let meta = fs::symlink_metadata(&target)?;
     if meta.file_type().is_symlink() {
@@ -238,10 +249,10 @@ pub fn load_opix(
             reason: "target_not_regular_file",
         });
     }
-    if meta.len() > limits.max_file_bytes as u64 {
+    if meta.len() > max_file_bytes as u64 {
         return Err(IoError::LimitExceeded {
             kind: "file_bytes",
-            limit: limits.max_file_bytes,
+            limit: max_file_bytes,
             requested: usize::try_from(meta.len()).unwrap_or(usize::MAX),
         });
     }
@@ -254,28 +265,28 @@ pub fn load_opix(
             reason: "target_not_regular_file",
         });
     }
-    if opened_meta.len() > limits.max_file_bytes as u64 {
+    if opened_meta.len() > max_file_bytes as u64 {
         return Err(IoError::LimitExceeded {
             kind: "file_bytes",
-            limit: limits.max_file_bytes,
+            limit: max_file_bytes,
             requested: usize::try_from(opened_meta.len()).unwrap_or(usize::MAX),
         });
     }
     let cap = usize::try_from(opened_meta.len())
-        .unwrap_or(limits.max_file_bytes)
-        .min(limits.max_file_bytes);
+        .unwrap_or(max_file_bytes)
+        .min(max_file_bytes);
     let mut bytes = Vec::with_capacity(cap);
-    let read_cap = (limits.max_file_bytes as u64).saturating_add(1);
+    let read_cap = (max_file_bytes as u64).saturating_add(1);
     file.take(read_cap).read_to_end(&mut bytes)?;
-    if bytes.len() > limits.max_file_bytes {
+    if bytes.len() > max_file_bytes {
         return Err(IoError::LimitExceeded {
             kind: "file_bytes",
-            limit: limits.max_file_bytes,
+            limit: max_file_bytes,
             requested: bytes.len(),
         });
     }
 
-    decode_opix(&bytes, limits)
+    Ok(bytes)
 }
 
 fn resolve_target_path(path: &Path, confined_root: Option<&Path>) -> Result<PathBuf, IoError> {
