@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'">
+  <title>OwO Pixel</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="owo-pixel-shell">
+    <header class="owo-pixel-header">
+      <h1>OwO Pixel</h1>
+      <span id="status-badge" class="status-badge">Canvas2D · Strict CSP</span>
+    </header>
+    <section class="owo-pixel-stage">
+      <canvas id="pixel-canvas" width="64" height="64" aria-label="OwO Pixel Canvas2D viewport"></canvas>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

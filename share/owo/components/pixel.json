@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "service_id": "pixel",
+  "display_name": "OwO Pixel",
+  "binary_path": "libexec/owo-pixeld",
+  "direct_socket": "~/Library/Application Support/owo/pixel/control.sock",
+  "config_file": "pixel.toml",
+  "config_schema_path": "share/owo/schemas/v1/pixel.schema.json",
+  "ui_surface": {
+    "surface": "pixel",
+    "title": "OwO Pixel",
+    "description": "Local-first pixel art, animation, and deterministic PS1/N64 retro texture editor with Zero-WASM Canvas2D and live watchable agent painting.",
+    "bundle_dir": "share/owo/ui/pixel",
+    "icon": "owo-pixel"
+  },
+  "csp_opt_in": [],
+  "supports_mux_metal_stage": false,
+  "default_policy_tier": "read-only",
+  "purge_metadata": {
+    "runtime_dir": "pixel",
+    "bundle_id": "dev.constdecimalserrno.owo-pixel",
+    "keychain_service": "dev.constdecimalserrno.owo-pixel",
+    "tcc_reset": false
+  },
+  "cold_start": {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-pixeld"
+  }
+}

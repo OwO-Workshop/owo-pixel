@@ -1,0 +1,16 @@
+disallowed-types = [
+  { path = "f32", reason = "Floating-point is banned in owo-pixel-procgen; use integer or fixed-point math" },
+  { path = "f64", reason = "Floating-point is banned in owo-pixel-procgen; use integer or fixed-point math" },
+  { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use BTreeMap" },
+  { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BTreeSet" },
+  { path = "std::collections::hash_map::RandomState", reason = "OS-seeded hash state breaks determinism" },
+  { path = "std::time::SystemTime", reason = "Wall-clock is forbidden in owo-pixel-procgen" },
+  { path = "std::time::Instant", reason = "Monotonic host clock is forbidden in owo-pixel-procgen" },
+]
+
+disallowed-methods = [
+  { path = "rand::thread_rng", reason = "OS entropy is forbidden; use deterministic seeded RNG" },
+  { path = "rand::rng", reason = "OS entropy is forbidden; use deterministic seeded RNG" },
+  { path = "std::time::SystemTime::now", reason = "Wall-clock is forbidden in owo-pixel-procgen" },
+  { path = "std::time::Instant::now", reason = "Monotonic host clock is forbidden in owo-pixel-procgen" },
+]

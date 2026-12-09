@@ -1,0 +1,20 @@
+[package]
+name = "owo-pixeld"
+description = "Zone B1 zero-network local host daemon (libexec/owo-pixeld) for OwO Pixel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "owo-pixeld"
+path = "src/main.rs"
+
+[dependencies]
+owo-pixel-core = { path = "../owo-pixel-core" }
+owo-pixel-io = { path = "../owo-pixel-io" }
+owo-pixel-procgen = { path = "../owo-pixel-procgen" }
+
+[lints]
+workspace = true
