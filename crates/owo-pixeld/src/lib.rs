@@ -6,6 +6,8 @@
 )]
 
 pub mod abilities;
+pub mod approvals;
+pub mod cli;
 pub mod config;
 #[cfg(unix)]
 pub mod control;
@@ -13,7 +15,11 @@ pub mod control;
 pub mod ctl;
 pub mod engine;
 pub mod error;
+#[cfg(unix)]
+pub mod mcp;
+pub mod parity;
 pub mod paths;
 #[cfg(unix)]
 pub mod peer_auth;
+pub mod policy;
 pub mod takeover;

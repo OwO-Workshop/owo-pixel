@@ -13,6 +13,17 @@ pub enum DaemonError {
     HumanTakeoverActive { owner: String, engaged_at_ms: u64 },
     /// Agent attempted to engage, override, or release the Instant Human Takeover Lock.
     AgentLockReleaseDenied,
+    /// Fail-closed MCP policy or Pillar 5 security gate denied the action.
+    PolicyDenied {
+        reason: &'static str,
+        detail: String,
+    },
+    /// Privileged trust-boundary action staged a Pillar 5 Micro-Approval Card and requires human confirmation.
+    ApprovalRequired {
+        approval_id: String,
+        action: String,
+        card: Box<serde_json::Value>,
+    },
     /// Workspace or socket path violated confinement or syntax invariants.
     PathRejected { reason: &'static str },
     /// Configuration violated `schemas/v1/pixel.schema.json` fail-closed invariants.
@@ -57,6 +68,8 @@ impl DaemonError {
         match self {
             Self::HumanTakeoverActive { .. } => "HUMAN_TAKEOVER_ACTIVE",
             Self::AgentLockReleaseDenied => "AGENT_LOCK_RELEASE_DENIED",
+            Self::PolicyDenied { .. } => "POLICY_DENIED",
+            Self::ApprovalRequired { .. } => "APPROVAL_REQUIRED",
             Self::PathRejected { .. } => "PATH_REJECTED",
             Self::ConfigInvalid(_) => "CONFIG_INVALID",
             Self::DocumentNotFound(_) => "DOCUMENT_NOT_FOUND",
@@ -115,6 +128,35 @@ impl DaemonError {
                             .into(),
                     retryable: false,
                     approval_id: None,
+                    data: Some(data),
+                }
+            }
+            Self::PolicyDenied { reason, detail } => {
+                let mut data = Map::new();
+                data.insert("reason".into(), Value::String((*reason).into()));
+                ErrorObject {
+                    code: ErrorCode::PolicyDenied,
+                    message: detail.clone(),
+                    retryable: false,
+                    approval_id: None,
+                    data: Some(data),
+                }
+            }
+            Self::ApprovalRequired {
+                approval_id,
+                action,
+                card,
+            } => {
+                let mut data = Map::new();
+                data.insert("action".into(), Value::String(action.clone()));
+                data.insert("card".into(), (**card).clone());
+                ErrorObject {
+                    code: ErrorCode::ApprovalRequired,
+                    message: format!(
+                        "Pillar 5 Micro-Approval Card '{approval_id}' staged for '{action}'; human confirmation required"
+                    ),
+                    retryable: true,
+                    approval_id: Some(approval_id.clone()),
                     data: Some(data),
                 }
             }
@@ -184,6 +226,17 @@ impl fmt::Display for DaemonError {
                     "agent cannot engage, override, or release human takeover lock"
                 )
             }
+            Self::PolicyDenied { reason, detail } => {
+                write!(f, "policy denied ({reason}): {detail}")
+            }
+            Self::ApprovalRequired {
+                approval_id,
+                action,
+                ..
+            } => write!(
+                f,
+                "approval required ({approval_id}) for privileged action '{action}'"
+            ),
             Self::PathRejected { reason } => write!(f, "path rejected: {reason}"),
             Self::ConfigInvalid(msg) => write!(f, "invalid config: {msg}"),
             Self::DocumentNotFound(id) => write!(f, "document not found: {id}"),

@@ -16,10 +16,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::abilities::{TOPIC_DIRTY_RECT, TOPIC_DOC_CHANGED, TOPIC_LOCK_CHANGED};
+use crate::approvals::{ApprovalStore, write_atomic_0600};
 use crate::config::PixelConfig;
 use crate::error::DaemonError;
-use crate::paths::resolve_workspace_path;
+use crate::paths::{reject_traversal_or_control, resolve_workspace_path};
 use crate::takeover::HumanTakeoverLock;
+
+/// Maximum width or height permitted in a single `pixel.read_region` RPC call (`64x64`).
+pub const MAX_READ_REGION_DIM: u16 = 64;
 
 /// Hard upper bound on simultaneously open documents in a single daemon instance.
 pub const MAX_OPEN_DOCUMENTS: usize = 64;
@@ -113,9 +117,11 @@ pub struct ReplaySummary {
 #[derive(Debug)]
 pub struct PixelEngine {
     config: PixelConfig,
+    config_path: Option<PathBuf>,
     allowed_roots: Vec<PathBuf>,
     docs: BTreeMap<String, CommandBus>,
     takeover: HumanTakeoverLock,
+    approvals: ApprovalStore,
     next_doc_seq: u64,
     event_seq: u64,
 }
@@ -127,9 +133,33 @@ impl PixelEngine {
         let takeover = HumanTakeoverLock::new(config.takeover_lock.idle_release_secs);
         Ok(Self {
             config,
+            config_path: None,
             allowed_roots,
             docs: BTreeMap::new(),
             takeover,
+            approvals: ApprovalStore::in_memory(),
+            next_doc_seq: 1,
+            event_seq: 1,
+        })
+    }
+
+    /// Construct a new engine with disk-backed Pillar 5 approval storage and config file target.
+    pub fn with_state_and_config_path(
+        config: PixelConfig,
+        allowed_roots: Vec<PathBuf>,
+        state_dir: &Path,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, DaemonError> {
+        config.validate()?;
+        let takeover = HumanTakeoverLock::new(config.takeover_lock.idle_release_secs);
+        let approvals = ApprovalStore::with_state_dir(state_dir)?;
+        Ok(Self {
+            config,
+            config_path,
+            allowed_roots,
+            docs: BTreeMap::new(),
+            takeover,
+            approvals,
             next_doc_seq: 1,
             event_seq: 1,
         })
@@ -178,7 +208,15 @@ impl PixelEngine {
             "pixel.noise_generate" => self.cmd_noise_generate(args, now_ms),
             "pixel.undo" => self.cmd_undo_redo(args, now_ms, false),
             "pixel.redo" => self.cmd_undo_redo(args, now_ms, true),
+            "pixel.undo_redo" => self.cmd_undo_redo_dispatch(args, now_ms),
             "pixel.export_workspace" => self.cmd_export_workspace(args, now_ms),
+            "pixel.read_region" => self.cmd_read_region(args),
+            "pixel.baseline_overwrite" => self.cmd_baseline_overwrite(args, now_ms),
+            "pixel.export_outside_workspace" => self.cmd_export_outside_workspace(args, now_ms),
+            "pixel.config_write" => self.cmd_config_write(args, now_ms),
+            "pixel.approval_list" => self.cmd_approval_list(),
+            "pixel.approval_confirm" => self.cmd_approval_confirm(args, now_ms),
+            "pixel.approval_deny" => self.cmd_approval_deny(args, now_ms),
             other => Err(DaemonError::MethodNotFound(other.to_owned())),
         }
     }
@@ -942,6 +980,335 @@ impl PixelEngine {
         ))
     }
 
+    fn cmd_read_region(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let doc_id = req_str(args, "doc_id")?;
+        let bus = self.get_doc(doc_id)?;
+        let doc = bus.doc();
+        let layer_id = LayerId(req_u32_default(args, "layer_id", 1)?);
+        let frame_id = FrameId(req_u32_default(args, "frame_id", 1)?);
+        let x = req_u16(args, "x")?;
+        let y = req_u16(args, "y")?;
+        let w = req_u16(args, "w")?;
+        let h = req_u16(args, "h")?;
+
+        if w == 0 || h == 0 || w > MAX_READ_REGION_DIM || h > MAX_READ_REGION_DIM {
+            return Err(DaemonError::LimitExceeded {
+                kind: "read_region_dim",
+                limit: usize::from(MAX_READ_REGION_DIM),
+                requested: usize::from(w.max(h)),
+            });
+        }
+        let max_x = u32::from(x) + u32::from(w);
+        let max_y = u32::from(y) + u32::from(h);
+        if max_x > u32::from(doc.size().width()) || max_y > u32::from(doc.size().height()) {
+            return Err(DaemonError::InvalidParams(format!(
+                "region ({x},{y},{w},{h}) exceeds canvas {}x{}",
+                doc.size().width(),
+                doc.size().height()
+            )));
+        }
+
+        let mut pixels = Vec::with_capacity(usize::from(w) * usize::from(h));
+        let mut hasher = blake3::Hasher::new();
+        for dy in 0..h {
+            for dx in 0..w {
+                let px = i32::from(x) + i32::from(dx);
+                let py = i32::from(y) + i32::from(dy);
+                let val = doc.get_pixel(layer_id, frame_id, px, py)?;
+                match val {
+                    PixelValue::Index(idx) => {
+                        hasher.update(&[idx]);
+                        pixels.push(Value::from(idx));
+                    }
+                    PixelValue::Rgba(c) => {
+                        hasher.update(&[c.r, c.g, c.b, c.a]);
+                        pixels.push(json!([c.r, c.g, c.b, c.a]));
+                    }
+                }
+            }
+        }
+        let region_blake3 = hasher.finalize().to_hex().to_string();
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "layer_id": layer_id.0,
+                "frame_id": frame_id.0,
+                "color_mode": format_color_mode(doc.color_mode()),
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "pixels": pixels,
+                "region_blake3": region_blake3,
+            }),
+            Vec::new(),
+        ))
+    }
+
+    fn cmd_undo_redo_dispatch(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let op = req_str(args, "op")?;
+        match op {
+            "undo" => self.cmd_undo_redo(args, now_ms, false),
+            "redo" => self.cmd_undo_redo(args, now_ms, true),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid undo_redo op '{other}' (expected 'undo' or 'redo')"
+            ))),
+        }
+    }
+
+    fn cmd_baseline_overwrite(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        self.execute_approved_export("baseline_overwrite", args, now_ms)
+    }
+
+    fn cmd_export_outside_workspace(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        self.execute_approved_export("export_outside_workspace", args, now_ms)
+    }
+
+    fn execute_approved_export(
+        &mut self,
+        action: &'static str,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let raw_path = req_str(args, "path")?;
+        let format = args.get("format").and_then(Value::as_str).unwrap_or("opix");
+        let target = validate_privileged_target_path(Path::new(raw_path))?;
+
+        let (encoded, revision) = {
+            let bus = self.get_doc(&doc_id)?;
+            let doc = bus.doc();
+            let bytes = match format {
+                "opix" => encode_document(doc)?,
+                "png" => {
+                    if doc.frames().is_empty() {
+                        return Err(DaemonError::InvalidParams("document has no frames".into()));
+                    }
+                    encode_frame_png(doc, 0)?
+                }
+                other => {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "unsupported export format '{other}' (expected 'opix' or 'png')"
+                    )));
+                }
+            };
+            (bytes, bus.revision())
+        };
+
+        let after_blake3 = blake3::hash(&encoded).to_hex().to_string();
+        let before_blake3 = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::PathRejected {
+                        reason: "target_is_symlink",
+                    });
+                }
+                std::fs::read(&target)
+                    .ok()
+                    .map(|b| blake3::hash(&b).to_hex().to_string())
+            }
+            Err(_) => None,
+        };
+
+        let Some(token) = args.get("approval_token").and_then(Value::as_str) else {
+            let diff_preview = json!({
+                "doc_id": doc_id,
+                "path": target.to_string_lossy(),
+                "format": format,
+                "before_blake3": before_blake3,
+                "after_blake3": after_blake3,
+                "bytes": encoded.len(),
+            });
+            let card =
+                self.approvals
+                    .stage(action, args, diff_preview, &format_actor(&actor), now_ms)?;
+            let card_val = serde_json::to_value(&card)
+                .map_err(|err| DaemonError::InvalidParams(format!("serialize card: {err}")))?;
+            return Err(DaemonError::ApprovalRequired {
+                approval_id: card.approval_id,
+                action: action.to_owned(),
+                card: Box::new(card_val),
+            });
+        };
+
+        let card = self
+            .approvals
+            .verify_and_consume(action, args, token, now_ms)?;
+        write_privileged_file_atomic(&target, &encoded)?;
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: None,
+            layer_id: None,
+            frame_id: None,
+            kind: action.to_owned(),
+            label: Some(card.approval_id.clone()),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "action": action,
+                "format": format,
+                "path": target.to_string_lossy(),
+                "before_blake3": before_blake3,
+                "after_blake3": after_blake3,
+                "approval_id": card.approval_id,
+                "revision": revision,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_config_write(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let config_toml = req_str(args, "config_toml")?;
+        // Fail-closed: validate proposed config against schemas/v1/pixel.schema.json before staging or writing.
+        let parsed_cfg = PixelConfig::parse_toml(config_toml)?;
+
+        let target = match args.get("path").and_then(Value::as_str) {
+            Some(raw) => validate_privileged_target_path(Path::new(raw))?,
+            None => match &self.config_path {
+                Some(p) => validate_privileged_target_path(p)?,
+                None => {
+                    return Err(DaemonError::InvalidParams(
+                        "config_write requires 'path' or daemon config_path".into(),
+                    ));
+                }
+            },
+        };
+
+        let after_blake3 = blake3::hash(config_toml.as_bytes()).to_hex().to_string();
+        let before_blake3 = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::PathRejected {
+                        reason: "target_is_symlink",
+                    });
+                }
+                std::fs::read(&target)
+                    .ok()
+                    .map(|b| blake3::hash(&b).to_hex().to_string())
+            }
+            Err(_) => None,
+        };
+
+        let Some(token) = args.get("approval_token").and_then(Value::as_str) else {
+            let diff_preview = json!({
+                "path": target.to_string_lossy(),
+                "before_blake3": before_blake3,
+                "after_blake3": after_blake3,
+                "bytes": config_toml.len(),
+            });
+            let card = self.approvals.stage(
+                "config_write",
+                args,
+                diff_preview,
+                &format_actor(&actor),
+                now_ms,
+            )?;
+            let card_val = serde_json::to_value(&card)
+                .map_err(|err| DaemonError::InvalidParams(format!("serialize card: {err}")))?;
+            return Err(DaemonError::ApprovalRequired {
+                approval_id: card.approval_id,
+                action: "config_write".to_owned(),
+                card: Box::new(card_val),
+            });
+        };
+
+        let card = self
+            .approvals
+            .verify_and_consume("config_write", args, token, now_ms)?;
+        write_privileged_file_atomic(&target, config_toml.as_bytes())?;
+        self.config = parsed_cfg;
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: None,
+            revision: 0,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: None,
+            layer_id: None,
+            frame_id: None,
+            kind: "config_written".to_owned(),
+            label: Some(card.approval_id.clone()),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "action": "config_write",
+                "path": target.to_string_lossy(),
+                "before_blake3": before_blake3,
+                "after_blake3": after_blake3,
+                "approval_id": card.approval_id,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_approval_list(&self) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let cards = self.approvals.list();
+        Ok((json!({ "approvals": cards }), Vec::new()))
+    }
+
+    fn cmd_approval_confirm(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        let approval_id = req_str(args, "approval_id")?;
+        let card = self.approvals.confirm_human(approval_id, &actor, now_ms)?;
+        let val = serde_json::to_value(card)
+            .map_err(|err| DaemonError::InvalidParams(format!("serialize card: {err}")))?;
+        Ok((val, Vec::new()))
+    }
+
+    fn cmd_approval_deny(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        let approval_id = req_str(args, "approval_id")?;
+        let card = self.approvals.deny_human(approval_id, &actor, now_ms)?;
+        let val = serde_json::to_value(card)
+            .map_err(|err| DaemonError::InvalidParams(format!("serialize card: {err}")))?;
+        Ok((val, Vec::new()))
+    }
+
     fn build_event_notif(
         &mut self,
         doc_id: &str,
@@ -1143,4 +1510,67 @@ fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, DaemonError> {
     obj.get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| DaemonError::InvalidParams(format!("missing bool field '{key}'")))
+}
+
+/// Validate an absolute target path for Pillar 5 privileged writes (`baseline_overwrite`,
+/// `export_outside_workspace`, `config_write`), rejecting `..`, NUL/control chars, relative
+/// paths, missing parent directories, and symlinks.
+fn validate_privileged_target_path(raw: &Path) -> Result<PathBuf, DaemonError> {
+    reject_traversal_or_control(raw)?;
+    if !raw.is_absolute() {
+        return Err(DaemonError::PathRejected {
+            reason: "privileged_path_must_be_absolute",
+        });
+    }
+    let file_name = raw.file_name().ok_or(DaemonError::PathRejected {
+        reason: "missing_file_name",
+    })?;
+    let parent = raw.parent().ok_or(DaemonError::PathRejected {
+        reason: "missing_parent_dir",
+    })?;
+
+    // Reject symlinks on target or any non-system ancestor.
+    for anc in raw.ancestors() {
+        if anc == Path::new("/")
+            || anc == Path::new("/tmp")
+            || anc == Path::new("/var")
+            || anc == Path::new("/etc")
+        {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DaemonError::PathRejected {
+                reason: "symlink_not_allowed",
+            });
+        }
+    }
+
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|_| DaemonError::PathRejected {
+        reason: "parent_dir_not_found",
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(DaemonError::PathRejected {
+            reason: "parent_not_real_directory",
+        });
+    }
+    let canon_parent = std::fs::canonicalize(parent)?;
+    Ok(canon_parent.join(file_name))
+}
+
+fn write_privileged_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    let parent = target.parent().ok_or(DaemonError::PathRejected {
+        reason: "missing_parent_dir",
+    })?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(DaemonError::PathRejected {
+            reason: "invalid_file_name",
+        })?;
+    let pid = std::process::id();
+    let digest = blake3::hash(bytes).to_hex();
+    let tmp = parent.join(format!(".{name}.{pid}.{}.tmp", &digest[..8]));
+    write_atomic_0600(&tmp, target, bytes)
 }

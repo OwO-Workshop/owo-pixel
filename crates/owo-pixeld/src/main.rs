@@ -20,6 +20,12 @@ enum Command {
     Version,
     Help,
     ValidateConfig(Option<PathBuf>),
+    Cli(Vec<String>),
+    Mcp {
+        socket_override: Option<PathBuf>,
+        policy_path: Option<PathBuf>,
+        profile: Option<String>,
+    },
     Serve {
         config_path: Option<PathBuf>,
         socket_override: Option<PathBuf>,
@@ -60,6 +66,36 @@ where
                 "unexpected extra argument '{extra}' after '{first}'"
             )),
         };
+    }
+    if first == "cli" {
+        return Ok(Command::Cli(args.collect()));
+    }
+    if first == "mcp" {
+        let mut mcp_socket = None;
+        let mut policy_path = None;
+        let mut profile = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--socket" => {
+                    let val = args.next().ok_or("--socket requires a path argument")?;
+                    mcp_socket = Some(PathBuf::from(val));
+                }
+                "--policy" => {
+                    let val = args.next().ok_or("--policy requires a path argument")?;
+                    policy_path = Some(PathBuf::from(val));
+                }
+                "--profile" => {
+                    let val = args.next().ok_or("--profile requires a profile name")?;
+                    profile = Some(val);
+                }
+                other => return Err(format!("unknown mcp argument: {other}")),
+            }
+        }
+        return Ok(Command::Mcp {
+            socket_override: mcp_socket,
+            policy_path,
+            profile,
+        });
     }
 
     let mut pending = Some(first);
@@ -114,8 +150,11 @@ where
 fn usage() {
     println!(
         "owo-pixeld {} (opix v{})\n\
-         Usage: owo-pixeld [--serve] [--config <path>] [--socket <path>] [--owod-socket <path>] \
-         [--state-dir <path>] [--standalone] [--validate-config] [--version | --help]",
+         Usage:\n  \
+           owo-pixeld [--serve] [--config <path>] [--socket <path>] [--owod-socket <path>] [--state-dir <path>] [--standalone]\n  \
+           owo-pixeld cli [--socket <path>] [--actor <actor>] <subcommand> [flags...]\n  \
+           owo-pixeld mcp [--socket <path>] [--policy <path>] [--profile <name>]\n  \
+           owo-pixeld --validate-config [--config <path>] | --version | --help",
         env!("CARGO_PKG_VERSION"),
         OPIX_FORMAT_VERSION
     );
@@ -196,6 +235,12 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::Cli(cli_args)) => run_cli_command(&cli_args),
+        Ok(Command::Mcp {
+            socket_override,
+            policy_path,
+            profile,
+        }) => run_mcp_command(socket_override, policy_path, profile),
         Ok(Command::Serve {
             config_path,
             socket_override,
@@ -214,6 +259,103 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+#[cfg(unix)]
+fn run_cli_command(cli_args: &[String]) -> ExitCode {
+    use owo_pixeld::cli::{execute_cli, parse_cli_invocation};
+
+    let inv = match parse_cli_invocation(cli_args) {
+        Ok(inv) => inv,
+        Err(err) => {
+            eprintln!("owo-pixeld cli [{}]: {err}", err.code());
+            return ExitCode::from(2);
+        }
+    };
+    match execute_cli(&inv) {
+        Ok(val) => match serde_json::to_string(&val) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("owo-pixeld cli [INTERNAL_ERROR]: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            let err_obj = err.to_error_object();
+            if let Ok(s) = serde_json::to_string(&err_obj) {
+                eprintln!("{s}");
+            } else {
+                eprintln!("owo-pixeld cli [{}]: {err}", err.code());
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_cli_command(_cli_args: &[String]) -> ExitCode {
+    eprintln!("owo-pixeld cli: AF_UNIX host daemon requires a Unix platform");
+    ExitCode::FAILURE
+}
+
+#[cfg(unix)]
+fn run_mcp_command(
+    socket_override: Option<PathBuf>,
+    policy_path: Option<PathBuf>,
+    profile: Option<String>,
+) -> ExitCode {
+    use owo_pixeld::mcp::McpServer;
+    use owo_pixeld::policy::McpPolicy;
+
+    let socket = match socket_override {
+        Some(p) => {
+            if let Err(err) = reject_traversal_or_control(&p) {
+                eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+                return ExitCode::FAILURE;
+            }
+            p
+        }
+        None => match default_control_socket_path() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let policy = match policy_path {
+        Some(p) => {
+            if let Err(err) = reject_traversal_or_control(&p) {
+                eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+                return ExitCode::FAILURE;
+            }
+            McpPolicy::load_fail_closed(&p)
+        }
+        None => McpPolicy::default_pixel_read_only(),
+    };
+    let server = McpServer::new(socket, policy, profile);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match server.serve_io(stdin.lock(), stdout.lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_mcp_command(
+    _socket_override: Option<PathBuf>,
+    _policy_path: Option<PathBuf>,
+    _profile: Option<String>,
+) -> ExitCode {
+    eprintln!("owo-pixeld mcp: AF_UNIX host daemon requires a Unix platform");
+    ExitCode::FAILURE
 }
 
 #[cfg(unix)]

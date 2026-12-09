@@ -303,6 +303,118 @@ pub fn pixel_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 false,
             ),
+            cmd(
+                "pixel.read_region",
+                "Read a bounded rectangular pixel region and deterministic BLAKE3 digest.",
+                obj_schema(
+                    json!({
+                        "doc_id": { "type": "string" },
+                        "layer_id": { "type": "integer", "minimum": 1 },
+                        "frame_id": { "type": "integer", "minimum": 1 },
+                        "x": { "type": "integer", "minimum": 0 },
+                        "y": { "type": "integer", "minimum": 0 },
+                        "w": { "type": "integer", "minimum": 1, "maximum": 64 },
+                        "h": { "type": "integer", "minimum": 1, "maximum": 64 }
+                    }),
+                    &["doc_id", "x", "y", "w", "h"],
+                ),
+                RiskTier::ReadOnly,
+                false,
+            ),
+            cmd(
+                "pixel.undo_redo",
+                "Undo or redo the latest atomic batch on a document.",
+                obj_schema(
+                    json!({
+                        "doc_id": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "op": { "type": "string", "enum": ["undo", "redo"] }
+                    }),
+                    &["doc_id", "op"],
+                ),
+                RiskTier::Write,
+                false,
+            ),
+            cmd(
+                "pixel.baseline_overwrite",
+                "Overwrite a golden sprite/texture baseline (requires Pillar 5 Micro-Approval Card).",
+                obj_schema(
+                    json!({
+                        "doc_id": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "path": { "type": "string" },
+                        "format": { "type": "string", "enum": ["opix", "png"] },
+                        "approval_token": { "type": "string" }
+                    }),
+                    &["doc_id", "path"],
+                ),
+                RiskTier::Privileged,
+                true,
+            ),
+            cmd(
+                "pixel.export_outside_workspace",
+                "Export a document outside configured workspace roots (requires Pillar 5 Micro-Approval Card).",
+                obj_schema(
+                    json!({
+                        "doc_id": { "type": "string" },
+                        "actor": { "type": "string" },
+                        "path": { "type": "string" },
+                        "format": { "type": "string", "enum": ["opix", "png"] },
+                        "approval_token": { "type": "string" }
+                    }),
+                    &["doc_id", "path"],
+                ),
+                RiskTier::Privileged,
+                true,
+            ),
+            cmd(
+                "pixel.config_write",
+                "Write validated ~/.config/owo/pixel.toml configuration (requires Pillar 5 Micro-Approval Card).",
+                obj_schema(
+                    json!({
+                        "actor": { "type": "string" },
+                        "config_toml": { "type": "string" },
+                        "path": { "type": "string" },
+                        "approval_token": { "type": "string" }
+                    }),
+                    &["config_toml"],
+                ),
+                RiskTier::Privileged,
+                true,
+            ),
+            cmd(
+                "pixel.approval_list",
+                "List staged Pillar 5 Micro-Approval Cards (tokens redacted).",
+                empty_obj_schema(),
+                RiskTier::ReadOnly,
+                false,
+            ),
+            cmd(
+                "pixel.approval_confirm",
+                "Confirm a pending Pillar 5 Micro-Approval Card (human actor only).",
+                obj_schema(
+                    json!({
+                        "approval_id": { "type": "string" },
+                        "actor": { "type": "string" }
+                    }),
+                    &["approval_id"],
+                ),
+                RiskTier::Privileged,
+                false,
+            ),
+            cmd(
+                "pixel.approval_deny",
+                "Deny a pending Pillar 5 Micro-Approval Card (human actor only).",
+                obj_schema(
+                    json!({
+                        "approval_id": { "type": "string" },
+                        "actor": { "type": "string" }
+                    }),
+                    &["approval_id"],
+                ),
+                RiskTier::Privileged,
+                false,
+            ),
         ],
         events: vec![
             EventSpec {

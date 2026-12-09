@@ -265,7 +265,12 @@ impl DaemonServer {
                 .map(|raw| expand_tilde(raw))
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        let engine = PixelEngine::new(options.config, allowed_roots)?;
+        let engine = PixelEngine::with_state_and_config_path(
+            options.config,
+            allowed_roots,
+            &state_dir,
+            None,
+        )?;
 
         let listener = bind_secure_unix_listener(&options.control_socket_path)?;
         listener.set_nonblocking(true)?;
