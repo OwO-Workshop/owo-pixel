@@ -11,16 +11,118 @@
     clippy::float_cmp_const
 )]
 
+extern crate alloc;
+
+mod blend;
+mod buffer;
+mod color;
+mod document;
+#[cfg(feature = "sim")]
+pub mod sim;
+
+pub use blend::{BlendMode, blend_channel, blend_pixel, div255};
+pub use buffer::{Indexed4Buffer, Indexed8Buffer, PixelBuffer, PixelValue, Rgba32Buffer};
+pub use color::{ColorMode, Palette, Rgba8};
+pub use document::{
+    AnimationTag, Cel, CelDataId, Document, DocumentLimits, Frame, FrameId, Layer, LayerId,
+    LayerKind, TagDirection,
+};
+
 /// Minimum logical canvas dimension permitted by `schemas/v1/pixel.schema.json`.
 pub const MIN_CANVAS_DIM: u16 = 8;
 /// Maximum logical canvas dimension permitted by `schemas/v1/pixel.schema.json`.
 pub const MAX_CANVAS_DIM: u16 = 2048;
+/// Default maximum logical canvas dimension from `schemas/v1/pixel.schema.json`.
+pub const DEFAULT_MAX_CANVAS_DIM: u16 = 1024;
+/// Hard ceiling on animation frames per document from `schemas/v1/pixel.schema.json`.
+pub const MAX_FRAMES: usize = 1024;
+/// Default maximum animation frames per document from `schemas/v1/pixel.schema.json`.
+pub const DEFAULT_MAX_FRAMES: usize = 256;
+/// Hard ceiling on layers per document from `schemas/v1/pixel.schema.json`.
+pub const MAX_LAYERS: usize = 128;
+/// Default maximum layers per document from `schemas/v1/pixel.schema.json`.
+pub const DEFAULT_MAX_LAYERS: usize = 64;
+/// Maximum palette entries for `ColorMode::Indexed4`.
+pub const MAX_PALETTE_INDEXED4: usize = 16;
+/// Maximum palette entries for `ColorMode::Indexed8`.
+pub const MAX_PALETTE_INDEXED8: usize = 256;
+/// Hard ceiling on named animation tags per document.
+pub const MAX_TAGS: usize = 256;
 
 /// Validation error for bounded canvas dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasError {
     /// Width or height is outside `[MIN_CANVAS_DIM, MAX_CANVAS_DIM]`.
     DimensionOutOfBounds { width: u16, height: u16 },
+}
+
+/// Fail-closed error type for all `owo-pixel-core` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreError {
+    Canvas(CanvasError),
+    LimitExceeded {
+        kind: &'static str,
+        limit: usize,
+        requested: usize,
+    },
+    InvalidPaletteIndex {
+        index: u8,
+        max_entries: usize,
+    },
+    PaletteSizeExceeded {
+        max_entries: usize,
+        len: usize,
+    },
+    InvalidBufferDimensions {
+        width: u16,
+        height: u16,
+    },
+    BufferLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ColorModeMismatch {
+        expected: ColorMode,
+        actual: ColorMode,
+    },
+    OutOfBounds {
+        x: i32,
+        y: i32,
+    },
+    LayerNotFound(LayerId),
+    NotAGroup(LayerId),
+    CannotHaveCelOnGroup(LayerId),
+    LayerLocked(LayerId),
+    CycleDetected {
+        layer: LayerId,
+        new_parent: LayerId,
+    },
+    InvalidIndex {
+        index: usize,
+        len: usize,
+    },
+    FrameNotFound(FrameId),
+    CannotDeleteLastFrame,
+    InvalidFrameDuration,
+    CelNotFound {
+        layer: LayerId,
+        frame: FrameId,
+    },
+    InvalidTagName,
+    DuplicateTagName,
+    TagNotFound,
+    InvalidTagRange {
+        from_frame: usize,
+        to_frame: usize,
+        frame_count: usize,
+    },
+    AllocationOverflow,
+}
+
+impl From<CanvasError> for CoreError {
+    fn from(value: CanvasError) -> Self {
+        Self::Canvas(value)
+    }
 }
 
 /// Validated logical pixel canvas dimensions.
