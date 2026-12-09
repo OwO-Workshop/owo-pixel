@@ -32,6 +32,7 @@
       </div>
 
       <div class="owo-topbar-actions">
+        <button id="export-open-btn" type="button" class="owo-btn">Export…</button>
         <span id="lock-badge" class="owo-pill">Lock: Ready</span>
         <label class="pixel-theme-label" for="theme-select">Theme</label>
         <select id="theme-select" class="pixel-select" aria-label="OwO Theme">
@@ -62,11 +63,12 @@
       <footer class="pixel-hud owo-mono">
         <span id="hud-coords">X: — Y: —</span>
         <span id="hud-canvas">64×64 · CLUT-16</span>
+        <span id="hud-frame">Frame 1/1 · 100ms</span>
         <span id="hud-dirty">Rev: 0 · Events: 0</span>
       </footer>
     </main>
 
-    <aside class="pixel-dock pixel-right-dock" aria-label="Layers and Palette docks">
+    <aside class="pixel-dock pixel-right-dock" aria-label="Layers, Palette, and Generator docks">
       <section id="layer-dock" class="pixel-panel" aria-label="Layer dock">
         <div class="pixel-dock-header">
           <h2>Layers</h2>
@@ -82,8 +84,144 @@
         </div>
         <div id="palette-grid" class="pixel-palette-grid" role="listbox" aria-label="Color palette"></div>
       </section>
+
+      <section id="procgen-dock" class="pixel-panel" aria-label="Noise and CLUT generator panel">
+        <div class="pixel-dock-header">
+          <h2>Noise &amp; CLUT</h2>
+          <span id="procgen-status" class="owo-mono owo-muted">64×64 · 4-bit</span>
+        </div>
+        <div class="pixel-form-grid">
+          <label class="pixel-field-label" for="procgen-biome-select">Biome</label>
+          <select id="procgen-biome-select" class="pixel-select" aria-label="Biome preset">
+            <option value="rock">.rock · Red-Rock Canyon</option>
+            <option value="sand">.sand · Desert Dunes</option>
+            <option value="mud">.mud · Alpine Mud</option>
+            <option value="snow">.snow · Glacier Snow</option>
+            <option value="ice">.ice · Glacial Ice</option>
+            <option value="wood">.wood · Weathered Wood</option>
+            <option value="brick">.brick · Masonry Brick</option>
+            <option value="foliage">.foliage · Retro Foliage</option>
+          </select>
+
+          <label class="pixel-field-label" for="procgen-seed-input">Seed</label>
+          <div class="pixel-inline-row">
+            <input id="procgen-seed-input" type="number" class="pixel-input owo-mono" min="0" max="4294967295" value="1337" aria-label="Noise seed">
+            <button id="procgen-seed-step-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Next seed">+1</button>
+          </div>
+
+          <label class="pixel-field-label" for="procgen-seed-slider">Scrub</label>
+          <input id="procgen-seed-slider" type="range" class="pixel-range" min="0" max="4096" value="1337" aria-label="Scrub noise seed">
+
+          <label class="pixel-field-label" for="procgen-clut-select">CLUT</label>
+          <select id="procgen-clut-select" class="pixel-select" aria-label="CLUT bit depth">
+            <option value="4">4-bit (16 colors)</option>
+            <option value="8">8-bit (256 colors)</option>
+          </select>
+
+          <label class="pixel-field-label" for="procgen-dither-select">Dither</label>
+          <select id="procgen-dither-select" class="pixel-select" aria-label="Dither mode">
+            <option value="bayer4x4">4×4 Bayer</option>
+            <option value="none">None</option>
+          </select>
+        </div>
+        <div class="pixel-inline-row">
+          <button id="procgen-preview-btn" type="button" class="owo-btn pixel-btn-sm">Preview</button>
+          <button id="procgen-apply-btn" type="button" class="owo-btn pixel-btn-sm">Apply to Cel</button>
+        </div>
+      </section>
     </aside>
+
+    <section id="timeline-dock" class="pixel-timeline-dock" aria-label="Animation timeline dock">
+      <div class="pixel-timeline-toolbar" role="toolbar" aria-label="Timeline playback and controls">
+        <div class="pixel-inline-row">
+          <button id="timeline-prev-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Previous frame">⏮</button>
+          <button id="timeline-play-btn" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Play</button>
+          <button id="timeline-stop-btn" type="button" class="owo-btn pixel-btn-sm">Stop</button>
+          <button id="timeline-next-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Next frame">⏭</button>
+          <button id="timeline-loop-btn" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true">Loop</button>
+          <select id="timeline-dir-select" class="pixel-select" aria-label="Playback direction">
+            <option value="forward">Forward</option>
+            <option value="reverse">Reverse</option>
+            <option value="ping_pong">Ping-Pong</option>
+          </select>
+        </div>
+
+        <div class="pixel-inline-row">
+          <button id="timeline-add-frame-btn" type="button" class="owo-btn pixel-btn-sm">+ Frame</button>
+          <button id="timeline-dup-frame-btn" type="button" class="owo-btn pixel-btn-sm">Dup</button>
+          <button id="timeline-del-frame-btn" type="button" class="owo-btn pixel-btn-sm">− Frame</button>
+          <button id="timeline-link-cel-btn" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Link Cel</button>
+          <label class="pixel-field-label" for="timeline-duration-input">ms</label>
+          <input id="timeline-duration-input" type="number" class="pixel-input pixel-input-xs owo-mono" min="1" max="60000" value="100" aria-label="Frame duration ms">
+        </div>
+
+        <div class="pixel-inline-row">
+          <label class="pixel-field-label" for="timeline-tag-select">Tag</label>
+          <select id="timeline-tag-select" class="pixel-select" aria-label="Active animation tag">
+            <option value="">All Frames</option>
+          </select>
+          <button id="timeline-add-tag-btn" type="button" class="owo-btn pixel-btn-sm">+ Tag</button>
+        </div>
+
+        <div class="pixel-inline-row">
+          <button id="onion-skin-toggle" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Onion Skin</button>
+          <label class="pixel-field-label" for="onion-prev-input">Prev</label>
+          <input id="onion-prev-input" type="number" class="pixel-input pixel-input-xxs owo-mono" min="0" max="16" value="1" aria-label="Onion skin previous frames">
+          <label class="pixel-field-label" for="onion-next-input">Next</label>
+          <input id="onion-next-input" type="number" class="pixel-input pixel-input-xxs owo-mono" min="0" max="16" value="1" aria-label="Onion skin next frames">
+        </div>
+      </div>
+
+      <div id="timeline-tag-bars" class="pixel-tag-bars" aria-label="Animation tag bars"></div>
+      <div id="timeline-grid" class="pixel-timeline-grid" role="grid" aria-label="Timeline cel grid"></div>
+    </section>
   </div>
+
+  <dialog id="export-dialog" class="pixel-dialog" aria-labelledby="export-dialog-title">
+    <div class="pixel-dialog-header">
+      <h2 id="export-dialog-title">Export Asset</h2>
+      <button id="export-close-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Close export dialog">✕</button>
+    </div>
+    <div class="pixel-dialog-body">
+      <div class="pixel-form-grid">
+        <label class="pixel-field-label" for="export-preset-select">Preset</label>
+        <select id="export-preset-select" class="pixel-select" aria-label="Export preset">
+          <option value="owo_engine_clut">OwO Engine CLUT (64×64 / 128×128)</option>
+          <option value="owo_buddy">16×16 OwO Spec Buddy (2-color)</option>
+          <option value="sprite_sheet">Sprite Sheet (PNG / GIF / JSON)</option>
+          <option value="aseprite">Aseprite (.aseprite)</option>
+        </select>
+
+        <label class="pixel-field-label" for="export-size-select">Size</label>
+        <select id="export-size-select" class="pixel-select" aria-label="Export texture size">
+          <option value="64">64×64</option>
+          <option value="128">128×128</option>
+        </select>
+
+        <label class="pixel-field-label" for="export-clut-select">CLUT</label>
+        <select id="export-clut-select" class="pixel-select" aria-label="Export CLUT bits">
+          <option value="4">4-bit (16-color)</option>
+          <option value="8">8-bit (256-color)</option>
+        </select>
+
+        <label class="pixel-field-label" for="export-format-select">Format</label>
+        <select id="export-format-select" class="pixel-select" aria-label="Sprite sheet format">
+          <option value="png">PNG</option>
+          <option value="gif">GIF</option>
+          <option value="json">JSON Atlas</option>
+        </select>
+
+        <label class="pixel-field-label" for="export-path-input">Path</label>
+        <input id="export-path-input" type="text" class="pixel-input owo-mono" value="exports/owo_engine_64.png" aria-label="Workspace relative export path">
+      </div>
+      <p id="export-status" class="pixel-export-status owo-mono" role="status">Ready · confined to workspace root</p>
+    </div>
+    <div class="pixel-dialog-footer">
+      <button id="export-cancel-btn" type="button" class="owo-btn">Cancel</button>
+      <button id="export-run-btn" type="button" class="owo-btn pixel-btn-active">Export Now</button>
+    </div>
+  </dialog>
+
   <script type="module" src="./app.js"></script>
 </body>
 </html>

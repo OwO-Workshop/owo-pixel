@@ -7,6 +7,9 @@ import {
   stepZoom,
 } from "./viewport.js";
 import { DirtyRectStreamClient } from "./stream.js";
+import { TimelineController } from "./timeline.js";
+import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
+import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -61,6 +64,7 @@ function initEditorShell() {
   }
 
   const state = {
+    docId: "doc-active",
     activeTool: "pencil",
     activeColorIndex: 4, // OwO Brass
     palette: DEFAULT_PALETTE.map((c) => c.slice()),
@@ -86,14 +90,36 @@ function initEditorShell() {
     tileWrap: false,
   });
 
+  const timeline = new TimelineController({
+    width: renderer.canvasWidth,
+    height: renderer.canvasHeight,
+    layerIds: state.layers.map((l) => l.id),
+  });
+
+  function visibleLayerSet() {
+    return new Set(state.layers.filter((l) => l.visible).map((l) => l.id));
+  }
+
+  function writeCelPixel(layerId, frameIndex, x, y, rgba) {
+    const cel = timeline.getCel(layerId, frameIndex);
+    if (!cel || x < 0 || y < 0 || x >= renderer.canvasWidth || y >= renderer.canvasHeight) {
+      return;
+    }
+    const off = (y * renderer.canvasWidth + x) * 4;
+    cel.rgba[off] = rgba[0] & 255;
+    cel.rgba[off + 1] = rgba[1] & 255;
+    cel.rgba[off + 2] = rgba[2] & 255;
+    cel.rgba[off + 3] = rgba[3] & 255;
+  }
+
   // Seed a clean 4x4 OwO Brass corner registration mark on first boot
   const brass = state.palette[4];
   const starlight = state.palette[6];
   for (let i = 0; i < 4; i += 1) {
-    renderer.setPixel(2 + i, 2, brass);
-    renderer.setPixel(2, 2 + i, brass);
-    renderer.setPixel(61 - i, 61, starlight);
-    renderer.setPixel(61, 61 - i, starlight);
+    writeCelPixel(1, 0, 2 + i, 2, brass);
+    writeCelPixel(1, 0, 2, 2 + i, brass);
+    writeCelPixel(1, 0, 61 - i, 61, starlight);
+    writeCelPixel(1, 0, 61, 61 - i, starlight);
   }
 
   const zoomReadout = document.getElementById("zoom-readout");
@@ -102,12 +128,54 @@ function initEditorShell() {
   const lockBadge = document.getElementById("lock-badge");
   const streamBadge = document.getElementById("stream-badge");
   const hudCoords = document.getElementById("hud-coords");
+  const hudFrame = document.getElementById("hud-frame");
   const hudDirty = document.getElementById("hud-dirty");
   const themeSelect = document.getElementById("theme-select");
   const toolList = document.getElementById("tool-list");
   const layerList = document.getElementById("layer-list");
   const paletteGrid = document.getElementById("palette-grid");
   const paletteActiveHex = document.getElementById("palette-active-hex");
+
+  // Timeline dock DOM elements
+  const timelinePlayBtn = document.getElementById("timeline-play-btn");
+  const timelineLoopBtn = document.getElementById("timeline-loop-btn");
+  const timelineDirSelect = document.getElementById("timeline-dir-select");
+  const timelineLinkBtn = document.getElementById("timeline-link-cel-btn");
+  const timelineDurationInput = document.getElementById("timeline-duration-input");
+  const timelineTagSelect = document.getElementById("timeline-tag-select");
+  const timelineTagBars = document.getElementById("timeline-tag-bars");
+  const timelineGrid = document.getElementById("timeline-grid");
+  const onionToggle = document.getElementById("onion-skin-toggle");
+  const onionPrevInput = document.getElementById("onion-prev-input");
+  const onionNextInput = document.getElementById("onion-next-input");
+
+  // Procgen panel DOM elements
+  const procgenBiomeSelect = document.getElementById("procgen-biome-select");
+  const procgenSeedInput = document.getElementById("procgen-seed-input");
+  const procgenSeedSlider = document.getElementById("procgen-seed-slider");
+  const procgenClutSelect = document.getElementById("procgen-clut-select");
+  const procgenDitherSelect = document.getElementById("procgen-dither-select");
+  const procgenStatus = document.getElementById("procgen-status");
+
+  // Export dialog DOM elements
+  const exportDialog = document.getElementById("export-dialog");
+  const exportPresetSelect = document.getElementById("export-preset-select");
+  const exportSizeSelect = document.getElementById("export-size-select");
+  const exportClutSelect = document.getElementById("export-clut-select");
+  const exportFormatSelect = document.getElementById("export-format-select");
+  const exportPathInput = document.getElementById("export-path-input");
+  const exportStatus = document.getElementById("export-status");
+
+  function compositeActiveFrameToCanvas() {
+    const vis = visibleLayerSet();
+    const composite = timeline.compositeFrame(timeline.activeFrameIndex, vis);
+    renderer.applyPatch(
+      { x: 0, y: 0, w: renderer.canvasWidth, h: renderer.canvasHeight },
+      composite
+    );
+    renderer.setOnionOverlays(timeline.getOnionSkinGhosts(vis));
+    renderer.scheduleRender();
+  }
 
   function syncCanvasSize() {
     const rect = canvas.getBoundingClientRect();
@@ -133,6 +201,10 @@ function initEditorShell() {
     if (tileToggle) {
       tileToggle.setAttribute("aria-pressed", String(renderer.tileWrap));
       tileToggle.classList.toggle("pixel-btn-active", renderer.tileWrap);
+    }
+    if (hudFrame) {
+      const cur = timeline.frames[timeline.activeFrameIndex];
+      hudFrame.textContent = `Frame ${timeline.activeFrameIndex + 1}/${timeline.frames.length} · ${cur ? cur.durationMs : 100}ms`;
     }
     if (hudDirty) {
       hudDirty.textContent = `Rev: ${state.revision} · Events: ${stream.eventsApplied}`;
@@ -187,11 +259,14 @@ function initEditorShell() {
         ev.stopPropagation();
         layer.visible = !layer.visible;
         renderLayers();
+        compositeActiveFrameToCanvas();
       });
 
       li.addEventListener("click", () => {
         state.activeLayerId = layer.id;
+        timeline.selectCell(layer.id, timeline.activeFrameIndex);
         renderLayers();
+        renderTimeline();
       });
       li.append(nameSpan, visBtn);
       layerList.appendChild(li);
@@ -233,6 +308,139 @@ function initEditorShell() {
     }
   }
 
+  function renderTimeline() {
+    if (timelinePlayBtn) {
+      const playing = timeline.state === "playing";
+      timelinePlayBtn.textContent = playing ? "Pause" : "Play";
+      timelinePlayBtn.setAttribute("aria-pressed", String(playing));
+      timelinePlayBtn.classList.toggle("pixel-btn-active", playing);
+    }
+    if (timelineLoopBtn) {
+      timelineLoopBtn.setAttribute("aria-pressed", String(timeline.looping));
+      timelineLoopBtn.classList.toggle("pixel-btn-active", timeline.looping);
+    }
+    if (timelineDurationInput instanceof HTMLInputElement) {
+      const frame = timeline.frames[timeline.activeFrameIndex];
+      if (frame) {
+        timelineDurationInput.value = String(frame.durationMs);
+      }
+    }
+    if (timelineLinkBtn) {
+      const linked = timeline.isLinkedCel(state.activeLayerId, timeline.activeFrameIndex);
+      timelineLinkBtn.textContent = linked ? "Unlink Cel" : "Link Cel";
+      timelineLinkBtn.setAttribute("aria-pressed", String(linked));
+      timelineLinkBtn.classList.toggle("pixel-btn-active", linked);
+    }
+    if (onionToggle) {
+      onionToggle.setAttribute("aria-pressed", String(timeline.onionSkin.enabled));
+      onionToggle.classList.toggle("pixel-btn-active", timeline.onionSkin.enabled);
+    }
+    if (timelineTagSelect instanceof HTMLSelectElement) {
+      timelineTagSelect.replaceChildren();
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All Frames";
+      timelineTagSelect.appendChild(allOpt);
+      for (const tag of timeline.tags) {
+        const opt = document.createElement("option");
+        opt.value = tag.name;
+        opt.textContent = `${tag.name} (${tag.from + 1}..${tag.to + 1} · ${tag.direction})`;
+        timelineTagSelect.appendChild(opt);
+      }
+      timelineTagSelect.value = timeline.activeTag ?? "";
+    }
+    if (timelineTagBars) {
+      timelineTagBars.replaceChildren();
+      for (const tag of timeline.tags) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "pixel-tag-chip owo-mono";
+        chip.dataset.active = String(timeline.activeTag === tag.name);
+        chip.textContent = `${tag.name} [${tag.from + 1}-${tag.to + 1}]`;
+        chip.addEventListener("click", () => {
+          timeline.setActiveTag(timeline.activeTag === tag.name ? null : tag.name);
+          renderTimeline();
+          compositeActiveFrameToCanvas();
+          updateViewportHud();
+        });
+        timelineTagBars.appendChild(chip);
+      }
+    }
+    if (timelineGrid) {
+      timelineGrid.replaceChildren();
+      for (const layer of state.layers) {
+        const row = document.createElement("div");
+        row.className = "pixel-timeline-row";
+        row.setAttribute("role", "row");
+
+        const label = document.createElement("span");
+        label.className = "pixel-timeline-row-label";
+        label.textContent = layer.name;
+        row.appendChild(label);
+
+        timeline.frames.forEach((frame, fIdx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pixel-cel-cell owo-mono";
+          btn.setAttribute("role", "gridcell");
+          const isActive = layer.id === state.activeLayerId && fIdx === timeline.activeFrameIndex;
+          const isLinked = timeline.isLinkedCel(layer.id, fIdx);
+          btn.dataset.active = String(isActive);
+          btn.dataset.linked = String(isLinked);
+          btn.textContent = isLinked ? `F${fIdx + 1}∞` : `F${fIdx + 1}`;
+          btn.title = `Frame ${fIdx + 1} (${frame.durationMs}ms)${isLinked ? " · Linked cel" : ""}`;
+          btn.addEventListener("click", () => {
+            state.activeLayerId = layer.id;
+            timeline.selectCell(layer.id, fIdx);
+            renderLayers();
+            renderTimeline();
+            compositeActiveFrameToCanvas();
+            updateViewportHud();
+          });
+          row.appendChild(btn);
+        });
+        timelineGrid.appendChild(row);
+      }
+    }
+  }
+
+  // Deterministic integer-millisecond playback rAF loop
+  let playbackRafId = null;
+  let lastPlaybackNow = null;
+
+  function stepPlaybackLoop(now) {
+    if (timeline.state !== "playing") {
+      playbackRafId = null;
+      lastPlaybackNow = null;
+      return;
+    }
+    const nowInt = Math.trunc(now);
+    if (lastPlaybackNow === null) {
+      lastPlaybackNow = nowInt;
+    }
+    const deltaMs = Math.max(0, nowInt - lastPlaybackNow);
+    lastPlaybackNow = nowInt;
+    const tick = timeline.advanceMs(deltaMs);
+    if (tick.frameChanged || timeline.state !== "playing") {
+      renderTimeline();
+      compositeActiveFrameToCanvas();
+      updateViewportHud();
+    }
+    if (timeline.state === "playing" && typeof globalThis.requestAnimationFrame === "function") {
+      playbackRafId = globalThis.requestAnimationFrame(stepPlaybackLoop);
+    } else {
+      playbackRafId = null;
+      lastPlaybackNow = null;
+    }
+  }
+
+  function ensurePlaybackLoop() {
+    if (timeline.state === "playing" && playbackRafId === null && typeof globalThis.requestAnimationFrame === "function") {
+      lastPlaybackNow = null;
+      playbackRafId = globalThis.requestAnimationFrame(stepPlaybackLoop);
+    }
+  }
+
   // DirtyRect stream subscription to owo-pixeld
   const stream = new DirtyRectStreamClient({
     onDirtyRect: (ev) => {
@@ -261,6 +469,29 @@ function initEditorShell() {
       }
     },
   });
+
+  const procgen = new ProcgenPanelController({
+    docId: state.docId,
+    width: renderer.canvasWidth,
+    height: renderer.canvasHeight,
+    stream,
+  });
+
+  const exporter = new ExportDialogController({
+    docId: state.docId,
+  });
+
+  function runProcgenPreview() {
+    const preset = procgenBiomeSelect instanceof HTMLSelectElement ? procgenBiomeSelect.value : "rock";
+    const seed = normalizeSeed(procgenSeedInput instanceof HTMLInputElement ? procgenSeedInput.value : 1337);
+    const clutBits = procgenClutSelect instanceof HTMLSelectElement && procgenClutSelect.value === "8" ? 8 : 4;
+    const dither = procgenDitherSelect instanceof HTMLSelectElement ? procgenDitherSelect.value : "bayer4x4";
+    const res = procgen.preview({ preset, seed, clutBits, dither });
+    if (res.ok && procgenStatus) {
+      procgenStatus.textContent = `.${res.params.preset} #${res.params.seed} · ${res.params.clut_bits}b`;
+    }
+    return res;
+  }
 
   // Theme switcher across all 9 OwO themes
   if (themeSelect instanceof HTMLSelectElement) {
@@ -296,8 +527,224 @@ function initEditorShell() {
   document.getElementById("layer-add-btn")?.addEventListener("click", () => {
     const nextId = state.layers.length + 1;
     state.layers.unshift({ id: nextId, name: `Layer ${nextId}`, visible: true });
+    timeline.addLayer(nextId);
     state.activeLayerId = nextId;
     renderLayers();
+    renderTimeline();
+  });
+
+  // Timeline dock event listeners
+  timelinePlayBtn?.addEventListener("click", () => {
+    if (timeline.state === "playing") {
+      timeline.pause();
+    } else {
+      timeline.play();
+      ensurePlaybackLoop();
+    }
+    renderTimeline();
+  });
+  document.getElementById("timeline-stop-btn")?.addEventListener("click", () => {
+    timeline.stop();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  });
+  document.getElementById("timeline-prev-btn")?.addEventListener("click", () => {
+    timeline.stepPrev();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  });
+  document.getElementById("timeline-next-btn")?.addEventListener("click", () => {
+    timeline.stepNext();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  });
+  timelineLoopBtn?.addEventListener("click", () => {
+    timeline.setLooping(!timeline.looping);
+    renderTimeline();
+  });
+  if (timelineDirSelect instanceof HTMLSelectElement) {
+    timelineDirSelect.addEventListener("change", () => {
+      timeline.setDirection(timelineDirSelect.value);
+      renderTimeline();
+    });
+  }
+  document.getElementById("timeline-add-frame-btn")?.addEventListener("click", () => {
+    timeline.addFrame(100);
+    timeline.seekFrame(timeline.frames.length - 1);
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  });
+  document.getElementById("timeline-dup-frame-btn")?.addEventListener("click", () => {
+    const cur = timeline.frames[timeline.activeFrameIndex];
+    timeline.addFrame(cur ? cur.durationMs : 100, timeline.activeFrameIndex);
+    timeline.seekFrame(timeline.frames.length - 1);
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+  });
+  document.getElementById("timeline-del-frame-btn")?.addEventListener("click", () => {
+    if (timeline.deleteFrame(timeline.activeFrameIndex)) {
+      renderTimeline();
+      compositeActiveFrameToCanvas();
+      updateViewportHud();
+    }
+  });
+  timelineLinkBtn?.addEventListener("click", () => {
+    const fIdx = timeline.activeFrameIndex;
+    if (timeline.isLinkedCel(state.activeLayerId, fIdx)) {
+      timeline.unlinkCel(state.activeLayerId, fIdx);
+    } else if (fIdx > 0) {
+      timeline.linkCel(state.activeLayerId, fIdx, fIdx - 1);
+    }
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+  });
+  if (timelineDurationInput instanceof HTMLInputElement) {
+    timelineDurationInput.addEventListener("change", () => {
+      timeline.setFrameDuration(timeline.activeFrameIndex, Number(timelineDurationInput.value));
+      renderTimeline();
+      updateViewportHud();
+    });
+  }
+  if (timelineTagSelect instanceof HTMLSelectElement) {
+    timelineTagSelect.addEventListener("change", () => {
+      timeline.setActiveTag(timelineTagSelect.value || null);
+      renderTimeline();
+      compositeActiveFrameToCanvas();
+      updateViewportHud();
+    });
+  }
+  document.getElementById("timeline-add-tag-btn")?.addEventListener("click", () => {
+    const idx = timeline.tags.length + 1;
+    timeline.addTag({
+      name: `tag_${idx}`,
+      from: 0,
+      to: timeline.frames.length - 1,
+      direction: timeline.direction,
+    });
+    renderTimeline();
+  });
+  onionToggle?.addEventListener("click", () => {
+    timeline.setOnionSkin({ enabled: !timeline.onionSkin.enabled });
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+  });
+  if (onionPrevInput instanceof HTMLInputElement) {
+    onionPrevInput.addEventListener("change", () => {
+      timeline.setOnionSkin({ prevFrames: Number(onionPrevInput.value) });
+      onionPrevInput.value = String(timeline.onionSkin.prevFrames);
+      compositeActiveFrameToCanvas();
+    });
+  }
+  if (onionNextInput instanceof HTMLInputElement) {
+    onionNextInput.addEventListener("change", () => {
+      timeline.setOnionSkin({ nextFrames: Number(onionNextInput.value) });
+      onionNextInput.value = String(timeline.onionSkin.nextFrames);
+      compositeActiveFrameToCanvas();
+    });
+  }
+
+  // Procgen panel event listeners
+  procgenBiomeSelect?.addEventListener("change", runProcgenPreview);
+  procgenClutSelect?.addEventListener("change", runProcgenPreview);
+  procgenDitherSelect?.addEventListener("change", runProcgenPreview);
+  if (procgenSeedInput instanceof HTMLInputElement) {
+    procgenSeedInput.addEventListener("input", () => {
+      const s = normalizeSeed(procgenSeedInput.value);
+      if (procgenSeedSlider instanceof HTMLInputElement) {
+        procgenSeedSlider.value = String(Math.min(4096, s));
+      }
+      runProcgenPreview();
+    });
+  }
+  if (procgenSeedSlider instanceof HTMLInputElement) {
+    procgenSeedSlider.addEventListener("input", () => {
+      if (procgenSeedInput instanceof HTMLInputElement) {
+        procgenSeedInput.value = procgenSeedSlider.value;
+      }
+      runProcgenPreview();
+    });
+  }
+  document.getElementById("procgen-seed-step-btn")?.addEventListener("click", () => {
+    const next = normalizeSeed(procgen.state.seed + 1);
+    if (procgenSeedInput instanceof HTMLInputElement) {
+      procgenSeedInput.value = String(next);
+    }
+    if (procgenSeedSlider instanceof HTMLInputElement) {
+      procgenSeedSlider.value = String(Math.min(4096, next));
+    }
+    runProcgenPreview();
+  });
+  document.getElementById("procgen-preview-btn")?.addEventListener("click", runProcgenPreview);
+  document.getElementById("procgen-apply-btn")?.addEventListener("click", async () => {
+    const previewRes = runProcgenPreview();
+    if (!previewRes.ok) {
+      return;
+    }
+    const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
+    if (cel && cel.rgba.length === previewRes.rgba.length) {
+      cel.rgba.set(previewRes.rgba);
+      state.revision += 1;
+      compositeActiveFrameToCanvas();
+      updateViewportHud();
+    }
+    const res = await procgen.applyToDaemon();
+    if (procgenStatus) {
+      procgenStatus.textContent = res.ok ? `Applied (${res.mode})` : `Err: ${res.error}`;
+    }
+  });
+
+  // Export dialog wiring
+  function syncExportPresetDefaults() {
+    if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportPathInput instanceof HTMLInputElement)) {
+      return;
+    }
+    const preset = EXPORT_PRESETS[exportPresetSelect.value];
+    if (preset) {
+      exportPathInput.value = preset.defaultPath;
+    }
+  }
+
+  document.getElementById("export-open-btn")?.addEventListener("click", () => {
+    if (exportDialog instanceof HTMLDialogElement && typeof exportDialog.showModal === "function") {
+      exportDialog.showModal();
+    }
+  });
+  const closeExportDialog = () => {
+    if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
+      exportDialog.close();
+    }
+  };
+  document.getElementById("export-close-btn")?.addEventListener("click", closeExportDialog);
+  document.getElementById("export-cancel-btn")?.addEventListener("click", closeExportDialog);
+  exportPresetSelect?.addEventListener("change", syncExportPresetDefaults);
+  document.getElementById("export-run-btn")?.addEventListener("click", async () => {
+    const presetId = exportPresetSelect instanceof HTMLSelectElement ? exportPresetSelect.value : "owo_engine_clut";
+    const size = exportSizeSelect instanceof HTMLSelectElement && exportSizeSelect.value === "128" ? 128 : 64;
+    const clutBits = exportClutSelect instanceof HTMLSelectElement && exportClutSelect.value === "8" ? 8 : 4;
+    const format = exportFormatSelect instanceof HTMLSelectElement ? exportFormatSelect.value : "png";
+    const path = exportPathInput instanceof HTMLInputElement ? exportPathInput.value : "";
+
+    if (exportStatus) {
+      exportStatus.textContent = "Exporting…";
+    }
+    const res = await exporter.export({
+      presetId,
+      size,
+      clutBits,
+      format,
+      path,
+      tag: timeline.activeTag ?? undefined,
+    });
+    if (exportStatus) {
+      exportStatus.textContent = res.ok
+        ? `Exported (${res.mode}): ${res.rpc.params.path}`
+        : `Rejected: ${res.error}`;
+    }
   });
 
   function applyPointerToolAt(pt) {
@@ -308,9 +755,9 @@ function initEditorShell() {
       return;
     }
     if (state.activeTool === "eraser") {
-      renderer.setPixel(pt.x, pt.y, [0, 0, 0, 0]);
+      writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, pt.x, pt.y, [0, 0, 0, 0]);
       state.revision += 1;
-      renderer.scheduleRender();
+      compositeActiveFrameToCanvas();
       updateViewportHud();
     } else if (state.activeTool === "eyedropper") {
       const px = renderer.getPixel(pt.x, pt.y);
@@ -319,9 +766,15 @@ function initEditorShell() {
         renderPalette();
       }
     } else if (state.activeTool === "pencil") {
-      renderer.setPixel(pt.x, pt.y, state.palette[state.activeColorIndex]);
+      writeCelPixel(
+        state.activeLayerId,
+        timeline.activeFrameIndex,
+        pt.x,
+        pt.y,
+        state.palette[state.activeColorIndex]
+      );
       state.revision += 1;
-      renderer.scheduleRender();
+      compositeActiveFrameToCanvas();
       updateViewportHud();
     }
   }
@@ -406,6 +859,15 @@ function initEditorShell() {
       renderer.setTileWrap(!renderer.tileWrap);
       updateViewportHud();
       renderer.scheduleRender();
+    } else if (ev.key === " ") {
+      ev.preventDefault();
+      if (timeline.state === "playing") {
+        timeline.pause();
+      } else {
+        timeline.play();
+        ensurePlaybackLoop();
+      }
+      renderTimeline();
     }
   });
 
@@ -418,12 +880,21 @@ function initEditorShell() {
   renderTools();
   renderLayers();
   renderPalette();
+  renderTimeline();
+  compositeActiveFrameToCanvas();
   syncCanvasSize();
   updateViewportHud();
   stream.connect();
 
   // Expose shell handle for PIX-14 live-watchable agent painting hooks and verification
-  globalThis.__owoPixelShell = Object.freeze({ renderer, stream, state });
+  globalThis.__owoPixelShell = Object.freeze({
+    renderer,
+    stream,
+    state,
+    timeline,
+    procgen,
+    exporter,
+  });
 }
 
 if (typeof document !== "undefined") {
