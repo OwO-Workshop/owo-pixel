@@ -991,21 +991,25 @@ const fn decode_tag_direction(raw: u8) -> Result<TagDirection, IoError> {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn read_bytes(&mut self, len: usize, context: &'static str) -> Result<&'a [u8], IoError> {
+    pub(crate) fn read_bytes(
+        &mut self,
+        len: usize,
+        context: &'static str,
+    ) -> Result<&'a [u8], IoError> {
         let end = self
             .pos
             .checked_add(len)
@@ -1018,21 +1022,26 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self, context: &'static str) -> Result<u8, IoError> {
+    pub(crate) fn read_u8(&mut self, context: &'static str) -> Result<u8, IoError> {
         Ok(self.read_bytes(1, context)?[0])
     }
 
-    fn read_u16(&mut self, context: &'static str) -> Result<u16, IoError> {
+    pub(crate) fn read_u16(&mut self, context: &'static str) -> Result<u16, IoError> {
         let b = self.read_bytes(2, context)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn read_u32(&mut self, context: &'static str) -> Result<u32, IoError> {
+    pub(crate) fn read_i16(&mut self, context: &'static str) -> Result<i16, IoError> {
+        let b = self.read_bytes(2, context)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    pub(crate) fn read_u32(&mut self, context: &'static str) -> Result<u32, IoError> {
         let b = self.read_bytes(4, context)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_i32(&mut self, context: &'static str) -> Result<i32, IoError> {
+    pub(crate) fn read_i32(&mut self, context: &'static str) -> Result<i32, IoError> {
         let b = self.read_bytes(4, context)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
