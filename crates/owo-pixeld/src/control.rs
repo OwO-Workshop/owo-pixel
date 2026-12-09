@@ -1,0 +1,848 @@
+//! `libexec/owo-pixeld` `owo-ctl/v1` control plane:
+//! - Standalone `0600` `AF_UNIX` `control.sock` listener (`getpeereid()` + `LOCAL_PEERTOKEN`).
+//! - Opportunistic `owod.sock` product registration bridge with exponential backoff fallback.
+//! - Live-watchable `PixelEvent` / `DirtyRect` fan-out to subscribed `owo ui pixel` clients.
+//! - Fail-closed `256 KiB` frame cap, `4 KiB` event cap, `64`-depth JSON cap, and bounded concurrency.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value, json};
+
+use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest};
+use crate::config::PixelConfig;
+use crate::ctl::{
+    ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
+    HelloResult, HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RESERVED_HEALTH_SLOTS,
+    WRITE_TIMEOUT_MS, is_valid_topic_pattern, read_frame, write_frame,
+};
+use crate::engine::{PixelEngine, PixelEventNotification};
+use crate::error::DaemonError;
+use crate::paths::{ensure_state_dir, expand_tilde};
+use crate::peer_auth::{VerifiedPeer, bind_secure_unix_listener, set_nosigpipe, verify_peer};
+
+/// Daemon version reported in `hello`, `register`, and `health.get`.
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Bounded per-subscriber notification queue capacity (`SPEC.md` §8: 64 frames).
+pub const SUBSCRIBER_QUEUE_CAP: usize = 64;
+
+/// Startup options for [`DaemonServer`].
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub config: PixelConfig,
+    pub state_dir: PathBuf,
+    pub control_socket_path: PathBuf,
+    pub owod_socket_path: Option<PathBuf>,
+    /// Optional explicit workspace roots overriding `config.export.allowed_roots`.
+    pub allowed_roots_override: Option<Vec<PathBuf>>,
+}
+
+#[derive(Debug)]
+struct SubscriberEntry {
+    topics: BTreeSet<String>,
+    tx: SyncSender<Envelope>,
+}
+
+/// Bounded live fan-out hub delivering `PixelEvent` notifications to subscribed clients.
+#[derive(Debug, Default)]
+pub struct EventHub {
+    subscribers: Mutex<BTreeMap<u64, SubscriberEntry>>,
+    dropped_total: AtomicU64,
+}
+
+impl EventHub {
+    /// Register or update a subscriber's topic patterns, returning its active topic list.
+    pub fn subscribe(
+        &self,
+        sub_id: u64,
+        topics: &[String],
+        tx: SyncSender<Envelope>,
+    ) -> Result<Vec<String>, DaemonError> {
+        for pat in topics {
+            if !is_valid_topic_pattern(pat) {
+                return Err(DaemonError::InvalidParams(format!(
+                    "invalid topic pattern '{pat}'"
+                )));
+            }
+        }
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(sub_id).or_insert_with(|| SubscriberEntry {
+            topics: BTreeSet::new(),
+            tx,
+        });
+        for pat in topics {
+            entry.topics.insert(pat.clone());
+        }
+        Ok(entry.topics.iter().cloned().collect())
+    }
+
+    /// Remove specific topic patterns for a subscriber, returning remaining topics.
+    pub fn unsubscribe(&self, sub_id: u64, topics: &[String]) -> Vec<String> {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(&sub_id) {
+            for pat in topics {
+                entry.topics.remove(pat);
+            }
+            let remaining: Vec<String> = entry.topics.iter().cloned().collect();
+            if entry.topics.is_empty() {
+                guard.remove(&sub_id);
+            }
+            remaining
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Unconditionally remove a subscriber on disconnect.
+    pub fn remove(&self, sub_id: u64) {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&sub_id);
+    }
+
+    /// Current active subscriber count.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Total notifications dropped due to slow or disconnected subscribers.
+    #[must_use]
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking fan-out of a [`PixelEventNotification`] to all matching subscribers.
+    pub fn publish(&self, notif: &PixelEventNotification) -> Result<usize, DaemonError> {
+        let payload = notif.to_payload_map()?;
+        let mut params_map = Map::new();
+        params_map.insert("topic".into(), Value::String(notif.topic.clone()));
+        params_map.insert(
+            "source_service".into(),
+            Value::String(PIXEL_SERVICE_ID.to_owned()),
+        );
+        params_map.insert("payload".into(), Value::Object(payload));
+
+        let env = Envelope::Notify {
+            method: "event.emit".to_owned(),
+            params: params_map,
+            seq: Some(notif.seq),
+            ts_ms: Some(now_epoch_ms()),
+        };
+
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut evict = Vec::new();
+        let mut delivered = 0usize;
+
+        for (&sub_id, entry) in guard.iter() {
+            if !entry
+                .topics
+                .iter()
+                .any(|pat| topic_matches(&notif.topic, pat))
+            {
+                continue;
+            }
+            match entry.tx.try_send(env.clone()) {
+                Ok(()) => delivered += 1,
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    evict.push(sub_id);
+                }
+            }
+        }
+        for id in evict {
+            guard.remove(&id);
+        }
+        Ok(delivered)
+    }
+}
+
+/// Match a concrete dot-delimited topic against an exact topic or `<prefix>.*` wildcard.
+#[must_use]
+pub fn topic_matches(topic: &str, pattern: &str) -> bool {
+    if pattern == topic {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*")
+        && let Some(rest) = topic.strip_prefix(prefix)
+    {
+        return rest.starts_with('.');
+    }
+    false
+}
+
+/// Shared daemon state across `control.sock` worker threads and `owod.sock` bridge.
+#[derive(Debug)]
+pub struct DaemonState {
+    pub state_dir: PathBuf,
+    pub control_socket_path: PathBuf,
+    pub started_at: Instant,
+    pub shutdown: Arc<AtomicBool>,
+    pub active_connections: Arc<AtomicUsize>,
+    pub owod_connected: Arc<AtomicBool>,
+    pub engine: Mutex<PixelEngine>,
+    pub hub: EventHub,
+    next_session_seq: AtomicU64,
+}
+
+impl DaemonState {
+    fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    fn next_session_seq(&self) -> u64 {
+        self.next_session_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn next_session_id(&self, pid: i32, seq: u64) -> String {
+        format!("ses_{:08x}{:08x}", pid as u32, seq as u32)
+    }
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct SubscriberGuard {
+    state: Arc<DaemonState>,
+    sub_id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.state.hub.remove(self.sub_id);
+    }
+}
+
+/// Live `libexec/owo-pixeld` Zone B1 control-plane server.
+pub struct DaemonServer {
+    listener: UnixListener,
+    state: Arc<DaemonState>,
+    owod_socket_path: Option<PathBuf>,
+}
+
+impl DaemonServer {
+    /// Validate config, ensure `0700` state dir, and bind `0600` `AF_UNIX` `control.sock`.
+    pub fn bind(options: DaemonOptions) -> Result<Self, DaemonError> {
+        options.config.validate()?;
+        let state_dir = ensure_state_dir(&options.state_dir)?;
+        let allowed_roots = match options.allowed_roots_override {
+            Some(roots) => roots,
+            None => options
+                .config
+                .export
+                .allowed_roots
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|raw| expand_tilde(raw))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let engine = PixelEngine::new(options.config, allowed_roots)?;
+
+        let listener = bind_secure_unix_listener(&options.control_socket_path)?;
+        listener.set_nonblocking(true)?;
+
+        let state = Arc::new(DaemonState {
+            state_dir,
+            control_socket_path: options.control_socket_path,
+            started_at: Instant::now(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            owod_connected: Arc::new(AtomicBool::new(false)),
+            engine: Mutex::new(engine),
+            hub: EventHub::default(),
+            next_session_seq: AtomicU64::new(0),
+        });
+
+        Ok(Self {
+            listener,
+            state,
+            owod_socket_path: options.owod_socket_path,
+        })
+    }
+
+    /// Shared handle to daemon state (for graceful shutdown or inspection in tests).
+    #[must_use]
+    pub fn state(&self) -> Arc<DaemonState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Run the synchronous `control.sock` accept loop (plus opportunistic `owod.sock` bridge)
+    /// until `shutdown` is signalled.
+    pub fn serve(self) -> Result<(), DaemonError> {
+        let owod_handle = self.spawn_owod_bridge();
+
+        while !self.state.shutdown.load(Ordering::SeqCst) {
+            match self.listener.accept() {
+                Ok((stream, _addr)) => {
+                    let _ = set_nosigpipe(&stream);
+                    let Ok(peer) = verify_peer(&stream) else {
+                        drop(stream);
+                        continue;
+                    };
+                    let max_total = MAX_CONNECTIONS + RESERVED_HEALTH_SLOTS;
+                    let prev = self.state.active_connections.fetch_add(1, Ordering::SeqCst);
+                    if prev >= max_total {
+                        self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                    // Construct RAII guard before spawn so failed spawns never leak a slot.
+                    let guard = ConnectionGuard(Arc::clone(&self.state.active_connections));
+                    let state = Arc::clone(&self.state);
+                    let _ =
+                        thread::Builder::new()
+                            .name("owo-pixeld-conn".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_connection(stream, peer, state);
+                            });
+                }
+                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+
+        if let Some(handle) = owod_handle {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
+    fn spawn_owod_bridge(&self) -> Option<JoinHandle<()>> {
+        let owod_path = self.owod_socket_path.clone()?;
+        let state = Arc::clone(&self.state);
+        thread::Builder::new()
+            .name("owo-pixeld-owod".into())
+            .spawn(move || {
+                run_owod_bridge(owod_path, state);
+            })
+            .ok()
+    }
+}
+
+fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
+    let mut delay_ms: u64 = 50;
+    while !state.shutdown.load(Ordering::SeqCst) {
+        if let Ok(mut client) = CtlClient::connect(&owod_path, Duration::from_millis(500)) {
+            let hello = HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_version: PROTOCOL_VERSION,
+                role: PeerRole::Product,
+                client: ClientIdentity {
+                    service_id: Some(PIXEL_SERVICE_ID.to_owned()),
+                    version: DAEMON_VERSION.to_owned(),
+                    pid: std::process::id(),
+                    instance_id: format!("pixeld_{}", std::process::id()),
+                },
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                capabilities: vec!["events".into(), "commands".into()],
+            };
+            if client.handshake(&hello).is_ok() {
+                let reg_val = json!({
+                    "service_id": PIXEL_SERVICE_ID,
+                    "version": DAEMON_VERSION,
+                    "pid": std::process::id(),
+                    "capabilities": ["events", "commands"],
+                    "direct_socket_path": state.control_socket_path.to_string_lossy(),
+                    "abilities": pixel_ability_manifest(),
+                });
+                if let Value::Object(reg_map) = reg_val
+                    && client.call("register", reg_map).is_ok()
+                {
+                    delay_ms = 50;
+                    state.owod_connected.store(true, Ordering::SeqCst);
+                    let _ = send_health_report(&mut client, &state);
+                    let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+
+                    let mut last_hb = Instant::now();
+                    while !state.shutdown.load(Ordering::SeqCst) {
+                        match client.recv_envelope() {
+                            Ok(Envelope::Ping { ts_ms }) => {
+                                if client.send_envelope(&Envelope::Pong { ts_ms }).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Envelope::Req { id, method, params }) => {
+                                let (dummy_tx, _dummy_rx) = mpsc::sync_channel(1);
+                                let reply =
+                                    match handle_request(&method, params, 0, &dummy_tx, &state) {
+                                        Ok((result, events)) => {
+                                            for ev in &events {
+                                                let _ = state.hub.publish(ev);
+                                            }
+                                            Envelope::ResOk { id, result }
+                                        }
+                                        Err(err) => Envelope::ResErr {
+                                            id,
+                                            error: err.to_error_object(),
+                                        },
+                                    };
+                                if client.send_envelope(&reply).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(DaemonError::Io(ref err))
+                                if err.kind() == ErrorKind::WouldBlock
+                                    || err.kind() == ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
+                        if last_hb.elapsed() >= Duration::from_millis(PING_INTERVAL_MS) {
+                            if send_health_report(&mut client, &state).is_err() {
+                                break;
+                            }
+                            last_hb = Instant::now();
+                        }
+                    }
+                    state.owod_connected.store(false, Ordering::SeqCst);
+                }
+            }
+        } else {
+            state.owod_connected.store(false, Ordering::SeqCst);
+        }
+
+        if state.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        delay_ms = (delay_ms.saturating_mul(2)).min(250);
+        while Instant::now() < deadline && !state.shutdown.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    state.owod_connected.store(false, Ordering::SeqCst);
+}
+
+fn send_health_report(client: &mut CtlClient, state: &DaemonState) -> Result<(), DaemonError> {
+    let val = json!({
+        "service_id": PIXEL_SERVICE_ID,
+        "status": "healthy",
+        "version": DAEMON_VERSION,
+        "uptime_secs": state.uptime_secs(),
+        "subsystems": build_subsystems(state),
+        "heartbeat_age_ms": 0,
+        "ui_hang_count": 0,
+    });
+    let Value::Object(map) = val else {
+        return Err(DaemonError::InvalidParams(
+            "health.report not object".into(),
+        ));
+    };
+    client.send_notify("health.report", None, Some(now_epoch_ms()), map)
+}
+
+fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<DaemonState>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(HANDSHAKE_TIMEOUT_MS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(WRITE_TIMEOUT_MS)));
+
+    let seq = state.next_session_seq();
+    let session_id = state.next_session_id(peer.pid, seq);
+
+    // Mandatory frame #1 `hello` handshake.
+    let Ok(first_env) = read_frame(&mut stream, MAX_FRAME_BYTES) else {
+        return;
+    };
+    let max_frame_bytes = match first_env {
+        Envelope::Req { id, method, params } if method == "hello" => {
+            let parsed: Result<HelloParams, _> = serde_json::from_value(Value::Object(params));
+            match parsed {
+                Ok(hello)
+                    if hello.protocol == PROTOCOL_NAME
+                        && hello.min_version <= PROTOCOL_VERSION
+                        && hello.protocol_version >= PROTOCOL_VERSION =>
+                {
+                    let negotiated = (hello.max_frame_bytes as usize).clamp(4_096, MAX_FRAME_BYTES);
+                    let res = HelloResult {
+                        protocol: PROTOCOL_NAME.to_owned(),
+                        negotiated_version: PROTOCOL_VERSION,
+                        daemon_version: DAEMON_VERSION.to_owned(),
+                        session_id,
+                        max_frame_bytes: negotiated as u32,
+                        ping_interval_ms: PING_INTERVAL_MS,
+                        idle_timeout_ms: LIVENESS_TIMEOUT_MS,
+                        capabilities: vec!["events".into(), "commands".into(), "health".into()],
+                        snapshot: HelloSnapshot {
+                            theme_preset: "owo_brass".to_owned(),
+                            config_rev: 1,
+                        },
+                    };
+                    let Ok(Value::Object(res_map)) = serde_json::to_value(&res) else {
+                        return;
+                    };
+                    if write_frame(
+                        &mut stream,
+                        &Envelope::ResOk {
+                            id,
+                            result: res_map,
+                        },
+                        negotiated,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    negotiated
+                }
+                Ok(_) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        &Envelope::ResErr {
+                            id,
+                            error: ErrorObject::new(
+                                ErrorCode::UnsupportedVersion,
+                                "unsupported owo-ctl protocol version",
+                            ),
+                        },
+                        MAX_FRAME_BYTES,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        &Envelope::ResErr {
+                            id,
+                            error: ErrorObject::new(
+                                ErrorCode::InvalidParams,
+                                format!("invalid hello params: {err}"),
+                            ),
+                        },
+                        MAX_FRAME_BYTES,
+                    );
+                    return;
+                }
+            }
+        }
+        Envelope::Req { id, .. } => {
+            let _ = write_frame(
+                &mut stream,
+                &Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(ErrorCode::HandshakeRequired, "frame #1 must be hello"),
+                },
+                MAX_FRAME_BYTES,
+            );
+            return;
+        }
+        _ => return,
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(WRITE_TIMEOUT_MS)));
+
+    let Ok(write_stream_clone) = stream.try_clone() else {
+        return;
+    };
+    let write_lock = Arc::new(Mutex::new(write_stream_clone));
+
+    let (tx, rx) = mpsc::sync_channel::<Envelope>(SUBSCRIBER_QUEUE_CAP);
+    let writer_stream = Arc::clone(&write_lock);
+    let Ok(writer_handle) = thread::Builder::new()
+        .name("owo-pixeld-ev".into())
+        .spawn(move || {
+            while let Ok(env) = rx.recv() {
+                let mut guard = writer_stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if write_frame(&mut *guard, &env, max_frame_bytes).is_err() {
+                    break;
+                }
+            }
+        })
+    else {
+        return;
+    };
+
+    let _sub_guard = SubscriberGuard {
+        state: Arc::clone(&state),
+        sub_id: seq,
+    };
+
+    while !state.shutdown.load(Ordering::SeqCst) {
+        match read_frame(&mut stream, max_frame_bytes) {
+            Ok(env) => {
+                if !dispatch_envelope(env, seq, &tx, &write_lock, max_frame_bytes, &state) {
+                    break;
+                }
+            }
+            Err(DaemonError::Io(ref err))
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+
+    state.hub.remove(seq);
+    drop(tx);
+    let _ = writer_handle.join();
+}
+
+fn dispatch_envelope(
+    env: Envelope,
+    sub_id: u64,
+    tx: &SyncSender<Envelope>,
+    write_lock: &Arc<Mutex<UnixStream>>,
+    max_frame_bytes: usize,
+    state: &Arc<DaemonState>,
+) -> bool {
+    match env {
+        Envelope::Ping { ts_ms } => {
+            write_env(write_lock, &Envelope::Pong { ts_ms }, max_frame_bytes).is_ok()
+        }
+        Envelope::Req { id, method, params } => {
+            match handle_request(&method, params, sub_id, tx, state) {
+                Ok((result_map, events)) => {
+                    let ok = write_env(
+                        write_lock,
+                        &Envelope::ResOk {
+                            id,
+                            result: result_map,
+                        },
+                        max_frame_bytes,
+                    )
+                    .is_ok();
+                    for ev in &events {
+                        let _ = state.hub.publish(ev);
+                    }
+                    ok
+                }
+                Err(err) => write_env(
+                    write_lock,
+                    &Envelope::ResErr {
+                        id,
+                        error: err.to_error_object(),
+                    },
+                    max_frame_bytes,
+                )
+                .is_ok(),
+            }
+        }
+        Envelope::Pong { .. }
+        | Envelope::Notify { .. }
+        | Envelope::ResOk { .. }
+        | Envelope::ResErr { .. } => true,
+    }
+}
+
+fn handle_request(
+    method: &str,
+    params: Map<String, Value>,
+    sub_id: u64,
+    tx: &SyncSender<Envelope>,
+    state: &Arc<DaemonState>,
+) -> Result<(Map<String, Value>, Vec<PixelEventNotification>), DaemonError> {
+    match method {
+        "health.get" => {
+            let filter = params.get("service_id").and_then(Value::as_str);
+            let services = if filter.is_none() || filter == Some(PIXEL_SERVICE_ID) {
+                json!([{
+                    "service_id": PIXEL_SERVICE_ID,
+                    "status": "healthy",
+                    "version": DAEMON_VERSION,
+                    "uptime_secs": state.uptime_secs(),
+                    "heartbeat_age_ms": 0,
+                    "ui_hang_count": 0,
+                    "subsystems": build_subsystems(state),
+                }])
+            } else {
+                json!([])
+            };
+            let val = json!({
+                "daemon_status": "healthy",
+                "daemon_uptime_secs": state.uptime_secs(),
+                "services": services,
+            });
+            Ok((expect_obj(val)?, Vec::new()))
+        }
+        "abilities.get" => {
+            let filter = params.get("service_id").and_then(Value::as_str);
+            let products = if filter.is_none() || filter == Some(PIXEL_SERVICE_ID) {
+                json!([{
+                    "service_id": PIXEL_SERVICE_ID,
+                    "online": true,
+                    "version": DAEMON_VERSION,
+                    "pid": std::process::id(),
+                    "capabilities": ["events", "commands", "health"],
+                    "abilities": pixel_ability_manifest(),
+                }])
+            } else {
+                json!([])
+            };
+            Ok((expect_obj(json!({ "products": products }))?, Vec::new()))
+        }
+        "event.subscribe" => {
+            let topics = extract_topics(&params)?;
+            let subscribed = state.hub.subscribe(sub_id, &topics, tx.clone())?;
+            Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
+        }
+        "event.unsubscribe" => {
+            let topics = extract_topics(&params)?;
+            let subscribed = state.hub.unsubscribe(sub_id, &topics);
+            Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
+        }
+        "command.invoke" => {
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DaemonError::InvalidParams("missing command".into()))?
+                .to_owned();
+            let arguments = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    DaemonError::InvalidParams("arguments must be a JSON object".into())
+                })?
+                .clone();
+            let started = Instant::now();
+            let (value, events) = {
+                let mut eng = state
+                    .engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                eng.dispatch_command(&command, &arguments, now_epoch_ms())?
+            };
+            let output = match value {
+                Value::Object(map) => map,
+                other => {
+                    let mut map = Map::new();
+                    map.insert("value".into(), other);
+                    map
+                }
+            };
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let res = json!({
+                "command": command,
+                "service_id": PIXEL_SERVICE_ID,
+                "duration_ms": duration_ms,
+                "output": output,
+            });
+            Ok((expect_obj(res)?, events))
+        }
+        other => Err(DaemonError::MethodNotFound(other.to_owned())),
+    }
+}
+
+fn extract_topics(params: &Map<String, Value>) -> Result<Vec<String>, DaemonError> {
+    let arr = params
+        .get("topics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| DaemonError::InvalidParams("topics must be an array of strings".into()))?;
+    if arr.is_empty() || arr.len() > 32 {
+        return Err(DaemonError::InvalidParams(
+            "topics must contain 1..=32 entries".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| DaemonError::InvalidParams("topic must be a string".into()))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn build_subsystems(state: &DaemonState) -> Value {
+    let (doc_count, lock_active) = {
+        let eng = state
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (eng.document_count(), eng.takeover_snapshot().active)
+    };
+    json!([
+        {
+            "name": "documents",
+            "status": "healthy",
+            "detail": format!("open={doc_count}"),
+        },
+        {
+            "name": "takeover_lock",
+            "status": "healthy",
+            "detail": if lock_active { "active" } else { "idle" },
+        },
+        {
+            "name": "event_hub",
+            "status": "healthy",
+            "detail": format!("subscribers={} dropped={}", state.hub.subscriber_count(), state.hub.dropped_total()),
+        },
+        {
+            "name": "owod_bridge",
+            "status": "healthy",
+            "detail": if state.owod_connected.load(Ordering::Relaxed) { "connected" } else { "standalone" },
+        }
+    ])
+}
+
+fn expect_obj(val: Value) -> Result<Map<String, Value>, DaemonError> {
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(DaemonError::InvalidParams("expected JSON object".into())),
+    }
+}
+
+fn write_env(
+    write_lock: &Arc<Mutex<UnixStream>>,
+    env: &Envelope,
+    max_frame_bytes: usize,
+) -> Result<(), DaemonError> {
+    let mut guard = write_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write_frame(&mut *guard, env, max_frame_bytes)
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Write a raw length-prefixed frame (used by tests and CLI probes).
+pub fn write_raw_frame<W: Write>(
+    writer: &mut W,
+    len_header: u32,
+    body: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(&len_header.to_be_bytes())?;
+    writer.write_all(body)?;
+    writer.flush()
+}
