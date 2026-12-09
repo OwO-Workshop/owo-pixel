@@ -825,7 +825,7 @@ impl Document {
             return Err(CoreError::CannotHaveCelOnGroup(layer_id));
         }
         self.ensure_frame_exists(frame_id)?;
-        let (mut sx, mut sy) = self.resolve_coords(x, y)?;
+        let (sx, sy) = self.resolve_coords(x, y)?;
 
         let Some(cel) = self.cels.get(&(layer_id, frame_id)) else {
             return self.empty_pixel_value();
@@ -843,27 +843,186 @@ impl Document {
             .checked_add(i32::from(buf.height()) - 1)
             .ok_or(CoreError::AllocationOverflow)?;
 
-        if self.wrap_x && (sx < min_x || sx > max_x) {
+        let lx_i32 = if self.wrap_x {
             let cw = i32::from(self.size.width());
-            if sx - cw >= min_x && sx - cw <= max_x {
-                sx -= cw;
-            } else if sx + cw >= min_x && sx + cw <= max_x {
-                sx += cw;
+            let rel = (sx - min_x).rem_euclid(cw);
+            if rel < i32::from(buf.width()) {
+                rel
+            } else {
+                return self.empty_pixel_value();
             }
-        }
-        if self.wrap_y && (sy < min_y || sy > max_y) {
+        } else if sx >= min_x && sx <= max_x {
+            sx - min_x
+        } else {
+            return self.empty_pixel_value();
+        };
+
+        let ly_i32 = if self.wrap_y {
             let ch = i32::from(self.size.height());
-            if sy - ch >= min_y && sy - ch <= max_y {
-                sy -= ch;
-            } else if sy + ch >= min_y && sy + ch <= max_y {
-                sy += ch;
+            let rel = (sy - min_y).rem_euclid(ch);
+            if rel < i32::from(buf.height()) {
+                rel
+            } else {
+                return self.empty_pixel_value();
+            }
+        } else if sy >= min_y && sy <= max_y {
+            sy - min_y
+        } else {
+            return self.empty_pixel_value();
+        };
+
+        buf.get_pixel(lx_i32 as u16, ly_i32 as u16)
+    }
+
+    /// Resolve a signed coordinate respecting `wrap_x`/`wrap_y`, returning canvas `(u16, u16)`.
+    pub(crate) fn resolve_canvas_point(&self, x: i64, y: i64) -> Result<(u16, u16), CoreError> {
+        let cw = i64::from(self.size.width());
+        let ch = i64::from(self.size.height());
+        let rx = if self.wrap_x {
+            x.rem_euclid(cw)
+        } else if x >= 0 && x < cw {
+            x
+        } else {
+            return Err(CoreError::OutOfBounds {
+                x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y: y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            });
+        };
+        let ry = if self.wrap_y {
+            y.rem_euclid(ch)
+        } else if y >= 0 && y < ch {
+            y
+        } else {
+            return Err(CoreError::OutOfBounds {
+                x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y: y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            });
+        };
+        Ok((rx as u16, ry as u16))
+    }
+
+    /// Pre-allocate or expand a cel's backing buffer once to cover `[min_x..=max_x, min_y..=max_y]`,
+    /// avoiding repeated per-pixel reallocations during bulk shape/fill/transform writes.
+    pub(crate) fn ensure_cel_bounds(
+        &mut self,
+        layer_id: LayerId,
+        frame_id: FrameId,
+        min_x: u16,
+        min_y: u16,
+        max_x: u16,
+        max_y: u16,
+    ) -> Result<(), CoreError> {
+        if min_x > max_x
+            || min_y > max_y
+            || max_x >= self.size.width()
+            || max_y >= self.size.height()
+        {
+            return Ok(());
+        }
+        let target_min_x = i32::from(min_x);
+        let target_min_y = i32::from(min_y);
+        let target_max_x = i32::from(max_x);
+        let target_max_y = i32::from(max_y);
+
+        let Some(existing_cel) = self.cels.get(&(layer_id, frame_id)).copied() else {
+            let w = max_x - min_x + 1;
+            let h = max_y - min_y + 1;
+            let buf = PixelBuffer::new_empty(self.color_mode, w, h, &self.palette)?;
+            let data_id = self.alloc_cel_data(buf)?;
+            self.cels.insert(
+                (layer_id, frame_id),
+                Cel {
+                    x: target_min_x,
+                    y: target_min_y,
+                    opacity: 255,
+                    data_id,
+                },
+            );
+            return Ok(());
+        };
+
+        let data_id = existing_cel.data_id;
+        let (cur_w, cur_h) = match self.cel_data.get(&data_id) {
+            Some(buf) => (buf.width(), buf.height()),
+            None => return Ok(()),
+        };
+        let cur_min_x = existing_cel.x;
+        let cur_min_y = existing_cel.y;
+        let Some(cur_max_x) = cur_min_x.checked_add(i32::from(cur_w) - 1) else {
+            return Ok(());
+        };
+        let Some(cur_max_y) = cur_min_y.checked_add(i32::from(cur_h) - 1) else {
+            return Ok(());
+        };
+
+        let new_min_x = cur_min_x.min(target_min_x);
+        let new_min_y = cur_min_y.min(target_min_y);
+        let new_max_x = cur_max_x.max(target_max_x);
+        let new_max_y = cur_max_y.max(target_max_y);
+        if new_min_x == cur_min_x
+            && new_min_y == cur_min_y
+            && new_max_x == cur_max_x
+            && new_max_y == cur_max_y
+        {
+            return Ok(());
+        }
+
+        let Some(new_w_i32) = new_max_x
+            .checked_sub(new_min_x)
+            .and_then(|d| d.checked_add(1))
+        else {
+            return Ok(());
+        };
+        let Some(new_h_i32) = new_max_y
+            .checked_sub(new_min_y)
+            .and_then(|d| d.checked_add(1))
+        else {
+            return Ok(());
+        };
+        if new_w_i32 <= 0
+            || new_h_i32 <= 0
+            || new_w_i32 > i32::from(self.limits.max_width)
+            || new_h_i32 > i32::from(self.limits.max_height)
+        {
+            return Ok(());
+        }
+
+        let off_x = (cur_min_x - new_min_x) as u16;
+        let off_y = (cur_min_y - new_min_y) as u16;
+        let dx = i32::from(off_x);
+        let dy = i32::from(off_y);
+        if off_x != 0 || off_y != 0 {
+            for cel in self.cels.values() {
+                if cel.data_id == data_id
+                    && (cel.x.checked_sub(dx).is_none() || cel.y.checked_sub(dy).is_none())
+                {
+                    return Ok(());
+                }
             }
         }
 
-        if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
-            return self.empty_pixel_value();
+        let expanded = {
+            let Some(buf) = self.cel_data.get(&data_id) else {
+                return Ok(());
+            };
+            buf.blit_into_expanded(
+                new_w_i32 as u16,
+                new_h_i32 as u16,
+                off_x,
+                off_y,
+                &self.palette,
+            )?
+        };
+        self.cel_data.insert(data_id, expanded);
+        if off_x != 0 || off_y != 0 {
+            for cel in self.cels.values_mut() {
+                if cel.data_id == data_id {
+                    cel.x -= dx;
+                    cel.y -= dy;
+                }
+            }
         }
-        buf.get_pixel((sx - min_x) as u16, (sy - min_y) as u16)
+        Ok(())
     }
 
     pub(crate) fn validate_writable_cel(
@@ -873,10 +1032,6 @@ impl Document {
     ) -> Result<(), CoreError> {
         self.ensure_writable_image_layer(layer_id)?;
         self.ensure_frame_exists(frame_id)
-    }
-
-    pub(crate) fn validate_pixel_value_pub(&self, value: PixelValue) -> Result<(), CoreError> {
-        self.validate_pixel_value(value)
     }
 
     pub(crate) fn cel_data_entries_mut(
@@ -1519,7 +1674,7 @@ impl Document {
         }
     }
 
-    fn validate_pixel_value(&self, value: PixelValue) -> Result<(), CoreError> {
+    pub(crate) fn validate_pixel_value(&self, value: PixelValue) -> Result<(), CoreError> {
         match (self.color_mode, value) {
             (ColorMode::Indexed4, PixelValue::Index(idx)) => {
                 if usize::from(idx) >= crate::MAX_PALETTE_INDEXED4 {

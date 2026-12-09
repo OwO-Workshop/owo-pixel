@@ -566,7 +566,7 @@ fn palette_swap_remap_quantize_and_command_bus_undo() {
         .expect("near blue");
 
     let mut bus = CommandBus::new(rgba_doc, HistoryLimits::default()).expect("bus");
-    let before_q = bus.state_hash().expect("before q");
+    let before_q = bus.doc().composite_frame_hash(0).expect("before q");
     let target_pal = Palette::new(
         ColorMode::Indexed4,
         vec![
@@ -598,10 +598,9 @@ fn palette_swap_remap_quantize_and_command_bus_undo() {
 
     bus.undo(ActorId::Human).expect("undo quantize");
     assert_eq!(
-        eyedropper_cel(bus.doc(), rl, rf, 0, 0).expect("restored"),
-        rgba(240, 10, 10)
+        bus.doc().composite_frame_hash(0).expect("after undo"),
+        before_q
     );
-    let _ = before_q;
     // Also test direct palette_quantize on Indexed8.
     let mut idx_doc =
         Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Indexed8).expect("doc");
@@ -627,5 +626,153 @@ fn palette_swap_remap_quantize_and_command_bus_undo() {
     assert_eq!(
         eyedropper_cel(&idx_doc, il, if0, 0, 0).expect("q idx"),
         PixelValue::Index(2)
+    );
+}
+
+#[test]
+fn review_regressions_lasso_ellipse_mirror_flood_clip_and_palette_bounds() {
+    let size = CanvasSize::new(16, 16).expect("16x16");
+
+    // 1. Lasso exact column alignment and CW == CCW winding invariance.
+    let box_cw = [(2, 2), (6, 2), (6, 6), (2, 6)];
+    let box_ccw = [(2, 2), (2, 6), (6, 6), (6, 2)];
+    let m_cw = SelectionMask::from_lasso(size, &box_cw, false, false);
+    let m_ccw = SelectionMask::from_lasso(size, &box_ccw, false, false);
+    assert_eq!(m_cw, m_ccw);
+    assert_eq!(m_cw.selected_count(), 16);
+    assert!(!m_cw.contains(1, 2));
+    assert!(m_cw.contains(2, 2));
+    assert!(m_cw.contains(5, 5));
+    assert!(!m_cw.contains(6, 2));
+
+    let tri_cw = [(1, 1), (9, 3), (3, 11)];
+    let tri_ccw = [(1, 1), (3, 11), (9, 3)];
+    assert_eq!(
+        SelectionMask::from_lasso(size, &tri_cw, false, false),
+        SelectionMask::from_lasso(size, &tri_ccw, false, false)
+    );
+
+    // 2. Tall narrow ellipse includes both top (y=0) and bottom (y=10) tip rows.
+    let mut doc = Document::new(size, ColorMode::Rgba32).expect("doc");
+    let layer = doc.root_layers()[0];
+    let frame = doc.frame_id(0).expect("f0");
+    let white = rgba(255, 255, 255);
+    draw_ellipse(
+        &mut doc,
+        layer,
+        frame,
+        2,
+        0,
+        3,
+        10,
+        ShapeFillMode::Outline,
+        &BrushFill::Solid(white),
+        &ToolOptions::default(),
+    )
+    .expect("tall ellipse");
+    assert_eq!(
+        eyedropper_cel(&doc, layer, frame, 2, 0).expect("top"),
+        white
+    );
+    assert_eq!(
+        eyedropper_cel(&doc, layer, frame, 2, 10).expect("bottom"),
+        white
+    );
+
+    // 3. Flood fill clipped to 1-bit selection mask never paints outside the mask.
+    let mut fdoc = Document::new(size, ColorMode::Rgba32).expect("fdoc");
+    let fl = fdoc.root_layers()[0];
+    let ff = fdoc.frame_id(0).expect("f0");
+    let clip = SelectionMask::from_rect(size, 2, 2, 3, 3, false, false);
+    flood_fill(
+        &mut fdoc,
+        fl,
+        ff,
+        3,
+        3,
+        Connectivity::Four,
+        0,
+        &BrushFill::Solid(rgba(10, 200, 30)),
+        &ToolOptions {
+            mirror: MirrorMode::None,
+            selection: Some(clip),
+        },
+    )
+    .expect("clipped fill");
+    assert_eq!(
+        eyedropper_cel(&fdoc, fl, ff, 2, 2).expect("in"),
+        rgba(10, 200, 30)
+    );
+    assert_eq!(
+        eyedropper_cel(&fdoc, fl, ff, 1, 2).expect("out"),
+        PixelValue::Rgba(Rgba8::TRANSPARENT)
+    );
+
+    // 4. Mirror Horizontal, Vertical, and custom axis_x/axis_y.
+    let mut mdoc = Document::new(size, ColorMode::Rgba32).expect("mdoc");
+    let ml = mdoc.root_layers()[0];
+    let mf = mdoc.frame_id(0).expect("f0");
+    let cyan = rgba(0, 255, 255);
+    draw_pencil(
+        &mut mdoc,
+        ml,
+        mf,
+        &[(2, 3)],
+        false,
+        &BrushFill::Solid(cyan),
+        &ToolOptions {
+            mirror: MirrorMode::Horizontal { axis_x: Some(5) },
+            selection: None,
+        },
+    )
+    .expect("mirror h custom");
+    assert_eq!(eyedropper_cel(&mdoc, ml, mf, 2, 3).expect("orig"), cyan);
+    assert_eq!(
+        eyedropper_cel(&mdoc, ml, mf, 8, 3).expect("reflected"),
+        cyan
+    );
+
+    draw_pencil(
+        &mut mdoc,
+        ml,
+        mf,
+        &[(1, 2)],
+        false,
+        &BrushFill::Solid(cyan),
+        &ToolOptions {
+            mirror: MirrorMode::Vertical { axis_y: Some(6) },
+            selection: None,
+        },
+    )
+    .expect("mirror v custom");
+    assert_eq!(
+        eyedropper_cel(&mdoc, ml, mf, 1, 10).expect("reflected v"),
+        cyan
+    );
+
+    // 5. palette_swap with transparent_index and remap_pixels = false preserves opaque color.
+    let mut pdoc = Document::new(size, ColorMode::Indexed4).expect("pdoc");
+    pdoc.set_palette_entry(1, Rgba8::new(0, 0, 255, 255))
+        .expect("blue");
+    palette_swap(&mut pdoc, 0, 1, false).expect("swap 0<->1 no remap");
+    assert_eq!(pdoc.palette().transparent_index(), Some(1));
+    assert_eq!(pdoc.palette().resolve(0), Rgba8::new(0, 0, 255, 255));
+    assert_eq!(pdoc.palette().resolve(1), Rgba8::TRANSPARENT);
+
+    // 6. palette_quantize fails closed on >256 Rgba32 palette and all-transparent palette.
+    let mut qdoc = Document::new(size, ColorMode::Rgba32).expect("qdoc");
+    let huge_pal = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None).expect("huge");
+    assert!(matches!(
+        palette_quantize(&mut qdoc, huge_pal, None),
+        Err(CoreError::PaletteSizeExceeded {
+            max_entries: 256,
+            len: 257
+        })
+    ));
+    let all_trans =
+        Palette::new(ColorMode::Rgba32, vec![Rgba8::TRANSPARENT], Some(0)).expect("trans");
+    assert_eq!(
+        palette_quantize(&mut qdoc, all_trans, None),
+        Err(CoreError::InvalidPaletteRemap)
     );
 }

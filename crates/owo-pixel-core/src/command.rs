@@ -1019,27 +1019,6 @@ impl CommandBus {
     }
 }
 
-/// Resolve a pixel coordinate respecting `wrap_x`/`wrap_y`, returning canvas `(u16, u16)`.
-fn resolve_canvas_point(doc: &Document, x: i32, y: i32) -> Result<(u16, u16), CoreError> {
-    let cw = i32::from(doc.size().width());
-    let ch = i32::from(doc.size().height());
-    let rx = if doc.wrap_x() {
-        x.rem_euclid(cw)
-    } else if x >= 0 && x < cw {
-        x
-    } else {
-        return Err(CoreError::OutOfBounds { x, y });
-    };
-    let ry = if doc.wrap_y() {
-        y.rem_euclid(ch)
-    } else if y >= 0 && y < ch {
-        y
-    } else {
-        return Err(CoreError::OutOfBounds { x, y });
-    };
-    Ok((rx as u16, ry as u16))
-}
-
 /// Read the current stored pixel value at canvas `(px, py)` inside `(layer_id, frame_id)`, if any.
 fn read_cel_pixel(
     doc: &Document,
@@ -1128,7 +1107,7 @@ fn apply_single_pixel(
     y: i32,
     value: PixelValue,
 ) -> Result<Option<DirtyRect>, CoreError> {
-    let (px, py) = resolve_canvas_point(doc, x, y)?;
+    let (px, py) = doc.resolve_canvas_point(i64::from(x), i64::from(y))?;
     let before = read_cel_pixel(doc, layer_id, frame_id, px, py);
     doc.set_pixel(layer_id, frame_id, x, y, value)?;
     let after = read_cel_pixel(doc, layer_id, frame_id, px, py);

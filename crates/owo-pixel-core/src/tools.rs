@@ -1,13 +1,12 @@
 //! Deterministic Aseprite-mirrored drawing, fill, transform, and palette toolset
 //! for `owo-pixel-core` (`no_std`, zero floats).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::selection::pixels_within_tolerance;
 use crate::{
     CanvasSize, ColorMode, Connectivity, CoreError, DirtyRect, Document, FrameId, LayerId,
-    MAX_CANVAS_DIM, Palette, PixelBuffer, PixelValue, Rgba8, SelectionMask,
+    MAX_CANVAS_DIM, MAX_PALETTE_INDEXED8, Palette, PixelBuffer, PixelValue, Rgba8, SelectionMask,
 };
 
 /// Upper bound on primitive coordinate span before failing closed against DoS loops.
@@ -37,15 +36,6 @@ const BAYER_8X8: [[u8; 8]; 8] = [
 ];
 
 impl BayerMatrix {
-    /// Matrix tile dimension (`2`, `4`, or `8`).
-    pub const fn dim(self) -> u16 {
-        match self {
-            Self::Bayer2x2 => 2,
-            Self::Bayer4x4 => 4,
-            Self::Bayer8x8 => 8,
-        }
-    }
-
     /// Total discrete threshold levels (`4`, `16`, or `64`).
     pub const fn levels(self) -> u16 {
         match self {
@@ -99,19 +89,19 @@ impl BrushFill {
     /// Validate all pixel values against `doc` before mutating.
     pub(crate) fn validate_for_doc(&self, doc: &Document) -> Result<(), CoreError> {
         match self {
-            Self::Solid(v) => doc.validate_pixel_value_pub(*v),
+            Self::Solid(v) => doc.validate_pixel_value(*v),
             Self::BayerDither {
                 primary, secondary, ..
             } => {
-                doc.validate_pixel_value_pub(*primary)?;
-                doc.validate_pixel_value_pub(*secondary)
+                doc.validate_pixel_value(*primary)?;
+                doc.validate_pixel_value(*secondary)
             }
             Self::BayerRamp { ramp, .. } => {
                 if ramp.is_empty() {
                     return Err(CoreError::EmptyRamp);
                 }
                 for &v in ramp {
-                    doc.validate_pixel_value_pub(v)?;
+                    doc.validate_pixel_value(v)?;
                 }
                 Ok(())
             }
@@ -214,15 +204,7 @@ pub struct ToolOptions {
 
 impl ToolOptions {
     pub(crate) fn validate_for_canvas(&self, size: CanvasSize) -> Result<(), CoreError> {
-        if let Some(mask) = &self.selection
-            && mask.size() != size
-        {
-            return Err(CoreError::InvalidBufferDimensions {
-                width: mask.size().width(),
-                height: mask.size().height(),
-            });
-        }
-        Ok(())
+        validate_selection(self.selection.as_ref(), size)
     }
 }
 
@@ -285,22 +267,25 @@ pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
     out
 }
 
-/// Expand a polyline via Bresenham interpolation and apply Aseprite pixel-perfect L-corner removal.
-pub fn pixel_perfect_stroke(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+fn expand_polyline(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     if points.is_empty() {
         return Vec::new();
     }
-    let mut dense: Vec<(i32, i32)> = Vec::new();
+    let mut dense = Vec::new();
     dense.push(points[0]);
     for pair in points.windows(2) {
-        let seg = bresenham_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
-        for pt in seg {
+        for pt in bresenham_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1) {
             if dense.last().copied() != Some(pt) {
                 dense.push(pt);
             }
         }
     }
+    dense
+}
 
+/// Expand a polyline via Bresenham interpolation and apply Aseprite pixel-perfect L-corner removal.
+pub fn pixel_perfect_stroke(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let dense = expand_polyline(points);
     if dense.len() < 3 {
         return dense;
     }
@@ -350,19 +335,10 @@ pub fn draw_pencil(
         check_span(pair[0].0, pair[0].1, pair[1].0, pair[1].1)?;
     }
 
-    let stroke: Vec<(i32, i32)> = if pixel_perfect {
+    let stroke = if pixel_perfect {
         pixel_perfect_stroke(points)
     } else {
-        let mut dense = Vec::new();
-        dense.push(points[0]);
-        for pair in points.windows(2) {
-            for pt in bresenham_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1) {
-                if dense.last().copied() != Some(pt) {
-                    dense.push(pt);
-                }
-            }
-        }
-        dense
+        expand_polyline(points)
     };
 
     let mut dirty = None;
@@ -414,7 +390,7 @@ pub fn eyedropper_composite(
     x: i32,
     y: i32,
 ) -> Result<Rgba8, CoreError> {
-    let (px, py) = resolve_canvas_u16(doc, x, y)?;
+    let (px, py) = doc.resolve_canvas_point(i64::from(x), i64::from(y))?;
     let frame = doc.composite_frame(frame_index)?;
     frame.get(px, py)
 }
@@ -484,6 +460,20 @@ pub fn draw_rect(
     let max_x = i64::from(x0.max(x1));
     let min_y = i64::from(y0.min(y1));
     let max_y = i64::from(y0.max(y1));
+
+    if !doc.wrap_x() && !doc.wrap_y() && matches!(options.mirror, MirrorMode::None) {
+        let cw = i64::from(doc.size().width());
+        let ch = i64::from(doc.size().height());
+        let bx0 = min_x.max(0);
+        let by0 = min_y.max(0);
+        let bx1 = max_x.min(cw - 1);
+        let by1 = max_y.min(ch - 1);
+        if bx0 <= bx1 && by0 <= by1 {
+            doc.ensure_cel_bounds(
+                layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
+            )?;
+        }
+    }
 
     let mut dirty = None;
     match mode {
@@ -588,6 +578,20 @@ pub fn draw_ellipse(
     let mut ya = i64::from(y0.min(y1));
     let mut yb = i64::from(y0.max(y1));
 
+    if !doc.wrap_x() && !doc.wrap_y() && matches!(options.mirror, MirrorMode::None) {
+        let cw = i64::from(doc.size().width());
+        let ch = i64::from(doc.size().height());
+        let bx0 = xa.max(0);
+        let by0 = ya.max(0);
+        let bx1 = xb.min(cw - 1);
+        let by1 = yb.min(ch - 1);
+        if bx0 <= bx1 && by0 <= by1 {
+            doc.ensure_cel_bounds(
+                layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
+            )?;
+        }
+    }
+
     let mut dirty = None;
     let mut plot = |doc: &mut Document, px: i64, py: i64| -> Result<(), CoreError> {
         dirty = DirtyRect::union_opt(
@@ -654,7 +658,7 @@ pub fn draw_ellipse(
         }
     }
 
-    while ya - yb < b {
+    while ya - yb <= b {
         plot(doc, xa - 1, ya)?;
         plot(doc, xb + 1, ya)?;
         ya += 1;
@@ -684,7 +688,7 @@ pub fn flood_fill(
     options.validate_for_canvas(doc.size())?;
 
     let size = doc.size();
-    let (start_x, start_y) = match resolve_canvas_u16(doc, seed_x, seed_y) {
+    let (start_x, start_y) = match doc.resolve_canvas_point(i64::from(seed_x), i64::from(seed_y)) {
         Ok(pt) => pt,
         Err(CoreError::OutOfBounds { .. }) => return Ok(None),
         Err(e) => return Err(e),
@@ -759,6 +763,17 @@ pub fn flood_fill(
         }
     }
 
+    if !to_paint.is_empty() && matches!(options.mirror, MirrorMode::None) {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u16::MAX, u16::MAX, 0u16, 0u16);
+        for &(x, y) in &to_paint {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        doc.ensure_cel_bounds(layer_id, frame_id, min_x, min_y, max_x, max_y)?;
+    }
+
     let mut dirty = None;
     for (x, y) in to_paint {
         dirty = DirtyRect::union_opt(
@@ -788,6 +803,9 @@ pub fn flip_cel(
     doc.validate_writable_cel(layer_id, frame_id)?;
     let size = doc.size();
     validate_selection(selection, size)?;
+    if doc.cel(layer_id, frame_id).is_none() {
+        return Ok(None);
+    }
 
     let bounds = match selection {
         Some(mask) => match mask.bounds() {
@@ -853,6 +871,9 @@ pub fn rotate_cel_90(
     doc.validate_writable_cel(layer_id, frame_id)?;
     let size = doc.size();
     validate_selection(selection, size)?;
+    if doc.cel(layer_id, frame_id).is_none() {
+        return Ok(None);
+    }
 
     let bounds = match selection {
         Some(mask) => match mask.bounds() {
@@ -905,7 +926,7 @@ pub fn rotate_cel_90(
     }
 
     for (dx, dy, val) in lifted {
-        if let Ok((rx, ry)) = resolve_canvas_u16(doc, dx, dy) {
+        if let Ok((rx, ry)) = doc.resolve_canvas_point(i64::from(dx), i64::from(dy)) {
             dirty = DirtyRect::union_opt(
                 dirty,
                 write_pixel_if_changed(doc, layer_id, frame_id, rx, ry, val)?,
@@ -929,6 +950,9 @@ pub fn tile_offset_cel(
     doc.validate_writable_cel(layer_id, frame_id)?;
     let size = doc.size();
     validate_selection(selection, size)?;
+    if doc.cel(layer_id, frame_id).is_none() {
+        return Ok(None);
+    }
 
     let bounds = match selection {
         Some(mask) => match mask.bounds() {
@@ -1023,15 +1047,16 @@ pub fn palette_swap(
     doc.set_palette_entry(index_a, col_b)?;
     doc.set_palette_entry(index_b, col_a)?;
 
-    if remap_pixels {
-        let old_trans = doc.palette().transparent_index();
-        let new_trans = match old_trans {
-            Some(t) if t == index_a => Some(index_b),
-            Some(t) if t == index_b => Some(index_a),
-            other => other,
-        };
-        doc.palette_mut().set_transparent_index(mode, new_trans)?;
+    // Always follow the swapped entry if either index was marked transparent so opaque colors are preserved.
+    let old_trans = doc.palette().transparent_index();
+    let new_trans = match old_trans {
+        Some(t) if t == index_a => Some(index_b),
+        Some(t) if t == index_b => Some(index_a),
+        other => other,
+    };
+    doc.palette_mut().set_transparent_index(mode, new_trans)?;
 
+    if remap_pixels {
         for (_, buf) in doc.cel_data_entries_mut() {
             remap_buffer_indices(buf, |idx| {
                 if idx == index_a {
@@ -1094,6 +1119,16 @@ pub fn palette_quantize(
     let mode = doc.color_mode();
     if mode != ColorMode::Rgba32 {
         target_palette.validate_for_mode(mode)?;
+    } else if target_palette.entries().len() > MAX_PALETTE_INDEXED8 {
+        return Err(CoreError::PaletteSizeExceeded {
+            max_entries: MAX_PALETTE_INDEXED8,
+            len: target_palette.entries().len(),
+        });
+    }
+    let has_opaque =
+        (0..target_palette.entries().len()).any(|i| !target_palette.is_transparent_index(i as u8));
+    if !has_opaque {
+        return Err(CoreError::InvalidPaletteRemap);
     }
 
     let src_palette = doc.palette().clone();
@@ -1176,74 +1211,54 @@ fn validate_selection(
     Ok(())
 }
 
-fn resolve_canvas_u16(doc: &Document, x: i32, y: i32) -> Result<(u16, u16), CoreError> {
-    let cw = i32::from(doc.size().width());
-    let ch = i32::from(doc.size().height());
-    let rx = if doc.wrap_x() {
-        x.rem_euclid(cw)
-    } else if x >= 0 && x < cw {
-        x
-    } else {
-        return Err(CoreError::OutOfBounds { x, y });
-    };
-    let ry = if doc.wrap_y() {
-        y.rem_euclid(ch)
-    } else if y >= 0 && y < ch {
-        y
-    } else {
-        return Err(CoreError::OutOfBounds { x, y });
-    };
-    Ok((rx as u16, ry as u16))
-}
-
-fn mirror_points(x: i32, y: i32, size: CanvasSize, mirror: MirrorMode) -> Vec<(i32, i32)> {
+fn mirror_points(x: i32, y: i32, size: CanvasSize, mirror: MirrorMode) -> ([(i64, i64); 4], usize) {
     let cw = i64::from(size.width());
     let ch = i64::from(size.height());
-    let reflect_x = |px: i32, axis_x: Option<i32>| -> i32 {
-        let mirrored = match axis_x {
-            Some(ax) => 2 * i64::from(ax) - i64::from(px),
-            None => (cw - 1) - i64::from(px),
-        };
-        mirrored.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    let x64 = i64::from(x);
+    let y64 = i64::from(y);
+    let reflect_x = |px: i64, axis_x: Option<i32>| -> i64 {
+        match axis_x {
+            Some(ax) => 2 * i64::from(ax) - px,
+            None => (cw - 1) - px,
+        }
     };
-    let reflect_y = |py: i32, axis_y: Option<i32>| -> i32 {
-        let mirrored = match axis_y {
-            Some(ay) => 2 * i64::from(ay) - i64::from(py),
-            None => (ch - 1) - i64::from(py),
-        };
-        mirrored.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    let reflect_y = |py: i64, axis_y: Option<i32>| -> i64 {
+        match axis_y {
+            Some(ay) => 2 * i64::from(ay) - py,
+            None => (ch - 1) - py,
+        }
     };
 
+    let mut pts = [(x64, y64); 4];
+    let mut len = 1usize;
     match mirror {
-        MirrorMode::None => vec![(x, y)],
+        MirrorMode::None => {}
         MirrorMode::Horizontal { axis_x } => {
-            let mx = reflect_x(x, axis_x);
-            if mx == x {
-                vec![(x, y)]
-            } else {
-                vec![(x, y), (mx, y)]
+            let mx = reflect_x(x64, axis_x);
+            if mx != x64 {
+                pts[len] = (mx, y64);
+                len += 1;
             }
         }
         MirrorMode::Vertical { axis_y } => {
-            let my = reflect_y(y, axis_y);
-            if my == y {
-                vec![(x, y)]
-            } else {
-                vec![(x, y), (x, my)]
+            let my = reflect_y(y64, axis_y);
+            if my != y64 {
+                pts[len] = (x64, my);
+                len += 1;
             }
         }
         MirrorMode::Quad { axis_x, axis_y } => {
-            let mx = reflect_x(x, axis_x);
-            let my = reflect_y(y, axis_y);
-            let mut pts = vec![(x, y)];
-            for cand in [(mx, y), (x, my), (mx, my)] {
-                if !pts.contains(&cand) {
-                    pts.push(cand);
+            let mx = reflect_x(x64, axis_x);
+            let my = reflect_y(y64, axis_y);
+            for cand in [(mx, y64), (x64, my), (mx, my)] {
+                if !pts[..len].contains(&cand) {
+                    pts[len] = cand;
+                    len += 1;
                 }
             }
-            pts
         }
     }
+    (pts, len)
 }
 
 fn plot_with_mirror_and_mask(
@@ -1257,8 +1272,9 @@ fn plot_with_mirror_and_mask(
 ) -> Result<Option<DirtyRect>, CoreError> {
     let size = doc.size();
     let mut dirty = None;
-    for (px, py) in mirror_points(x, y, size, options.mirror) {
-        let (rx, ry) = match resolve_canvas_u16(doc, px, py) {
+    let (pts, len) = mirror_points(x, y, size, options.mirror);
+    for &(px, py) in &pts[..len] {
+        let (rx, ry) = match doc.resolve_canvas_point(px, py) {
             Ok(pt) => pt,
             Err(CoreError::OutOfBounds { .. }) => continue,
             Err(e) => return Err(e),

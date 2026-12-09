@@ -178,51 +178,20 @@ impl SelectionMask {
         wrap_x: bool,
         wrap_y: bool,
     ) -> Self {
-        let mut mask = Self::new_empty(size);
         if width <= 0 || height <= 0 {
-            return mask;
+            return Self::new_empty(size);
         }
-        let cw = i64::from(size.width());
-        let ch = i64::from(size.height());
         let x0 = i64::from(x);
         let y0 = i64::from(y);
-        let x1 = x0 + i64::from(width);
-        let y1 = y0 + i64::from(height);
-
-        let xs: Vec<u16> = if wrap_x {
-            let count = (x1 - x0).min(cw);
-            (0..count)
-                .map(|dx| (x0 + dx).rem_euclid(cw) as u16)
-                .collect()
-        } else {
-            let start = x0.max(0);
-            let end = x1.min(cw);
-            if start >= end {
-                return mask;
-            }
-            (start..end).map(|px| px as u16).collect()
-        };
-
-        let ys: Vec<u16> = if wrap_y {
-            let count = (y1 - y0).min(ch);
-            (0..count)
-                .map(|dy| (y0 + dy).rem_euclid(ch) as u16)
-                .collect()
-        } else {
-            let start = y0.max(0);
-            let end = y1.min(ch);
-            if start >= end {
-                return mask;
-            }
-            (start..end).map(|py| py as u16).collect()
-        };
-
-        for &py in &ys {
-            for &px in &xs {
-                mask.set(px, py, true);
-            }
-        }
-        mask
+        Self::from_rect_i64(
+            size,
+            x0,
+            y0,
+            x0 + i64::from(width),
+            y0 + i64::from(height),
+            wrap_x,
+            wrap_y,
+        )
     }
 
     /// Build an inclusive rectangular marquee mask from two arbitrary corners `(x0, y0)`..=`(x1, y1)`.
@@ -235,44 +204,66 @@ impl SelectionMask {
         wrap_x: bool,
         wrap_y: bool,
     ) -> Self {
-        let min_x = i64::from(x0.min(x1));
-        let max_x = i64::from(x0.max(x1));
-        let min_y = i64::from(y0.min(y1));
-        let max_y = i64::from(y0.max(y1));
+        Self::from_rect_i64(
+            size,
+            i64::from(x0.min(x1)),
+            i64::from(y0.min(y1)),
+            i64::from(x0.max(x1)) + 1,
+            i64::from(y0.max(y1)) + 1,
+            wrap_x,
+            wrap_y,
+        )
+    }
+
+    fn from_rect_i64(
+        size: CanvasSize,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        wrap_x: bool,
+        wrap_y: bool,
+    ) -> Self {
+        let mut mask = Self::new_empty(size);
+        if x0 >= x1 || y0 >= y1 {
+            return mask;
+        }
         let cw = i64::from(size.width());
         let ch = i64::from(size.height());
 
-        let mut mask = Self::new_empty(size);
-        let xs: Vec<u16> = if wrap_x {
-            let count = (max_x - min_x + 1).min(cw);
-            (0..count)
-                .map(|dx| (min_x + dx).rem_euclid(cw) as u16)
-                .collect()
+        let (x_start, x_count) = if wrap_x {
+            (x0, (x1 - x0).min(cw))
         } else {
-            let start = min_x.max(0);
-            let end = (max_x + 1).min(cw);
-            if start >= end {
+            let s = x0.max(0);
+            let e = x1.min(cw);
+            if s >= e {
                 return mask;
             }
-            (start..end).map(|px| px as u16).collect()
+            (s, e - s)
         };
-
-        let ys: Vec<u16> = if wrap_y {
-            let count = (max_y - min_y + 1).min(ch);
-            (0..count)
-                .map(|dy| (min_y + dy).rem_euclid(ch) as u16)
-                .collect()
+        let (y_start, y_count) = if wrap_y {
+            (y0, (y1 - y0).min(ch))
         } else {
-            let start = min_y.max(0);
-            let end = (max_y + 1).min(ch);
-            if start >= end {
+            let s = y0.max(0);
+            let e = y1.min(ch);
+            if s >= e {
                 return mask;
             }
-            (start..end).map(|py| py as u16).collect()
+            (s, e - s)
         };
 
-        for &py in &ys {
-            for &px in &xs {
+        for dy in 0..y_count {
+            let py = if wrap_y {
+                (y_start + dy).rem_euclid(ch) as u16
+            } else {
+                (y_start + dy) as u16
+            };
+            for dx in 0..x_count {
+                let px = if wrap_x {
+                    (x_start + dx).rem_euclid(cw) as u16
+                } else {
+                    (x_start + dx) as u16
+                };
                 mask.set(px, py, true);
             }
         }
@@ -331,19 +322,20 @@ impl SelectionMask {
             // Sample at pixel center `(x + 0.5, y + 0.5)` scaled by 2 => `2*sy + 1`.
             let py2 = i128::from(sy) * 2 + 1;
             for i in 0..n {
-                let (ax, ay) = vertices[i];
-                let (bx, by) = vertices[(i + 1) % n];
+                let p0 = vertices[i];
+                let p1 = vertices[(i + 1) % n];
+                // Order edge endpoints by ascending Y so `den > 0` and CW/CCW windings match identically.
+                let ((ax, ay), (bx, by)) = if p0.1 <= p1.1 { (p0, p1) } else { (p1, p0) };
                 let ay2 = i128::from(ay) * 2;
                 let by2 = i128::from(by) * 2;
-                if (ay2 <= py2 && by2 > py2) || (by2 <= py2 && ay2 > py2) {
+                if ay2 <= py2 && by2 > py2 {
                     let ax2 = i128::from(ax) * 2;
                     let bx2 = i128::from(bx) * 2;
-                    // Exact integer x-intercept in 2x coordinate space.
                     let num = (py2 - ay2) * (bx2 - ax2);
                     let den = by2 - ay2;
                     let ix2 = ax2 + num.div_euclid(den);
-                    // Convert back to pixel column where `2*x + 1 >= ix2` -> `x = ceil((ix2 - 1) / 2)`.
-                    let col = (ix2 - 1).div_euclid(2);
+                    // Smallest pixel column `x` with `2*x + 1 >= ix2` is `ceil((ix2 - 1) / 2) == floor(ix2 / 2)`.
+                    let col = ix2.div_euclid(2);
                     let clamped =
                         col.clamp(i128::from(i64::MIN / 2), i128::from(i64::MAX / 2)) as i64;
                     intersections.push(clamped);
@@ -417,16 +409,7 @@ impl SelectionMask {
             return Ok(mask);
         }
 
-        let start_x = if doc.wrap_x() {
-            seed_x.rem_euclid(i32::from(w)) as u16
-        } else {
-            seed_x as u16
-        };
-        let start_y = if doc.wrap_y() {
-            seed_y.rem_euclid(i32::from(h)) as u16
-        } else {
-            seed_y as u16
-        };
+        let (start_x, start_y) = doc.resolve_canvas_point(i64::from(seed_x), i64::from(seed_y))?;
 
         let mut visited = Self::new_empty(size);
         let mut stack: Vec<(u16, u16)> = Vec::new();
