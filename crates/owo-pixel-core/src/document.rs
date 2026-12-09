@@ -324,6 +324,20 @@ impl Document {
         self.palette.set_entry(self.color_mode, index, color)
     }
 
+    pub(crate) fn palette_mut(&mut self) -> &mut Palette {
+        &mut self.palette
+    }
+
+    /// Return the mode-appropriate fully transparent pixel value for this document.
+    pub fn empty_pixel_value(&self) -> Result<PixelValue, CoreError> {
+        match self.color_mode {
+            ColorMode::Indexed4 | ColorMode::Indexed8 => Ok(PixelValue::Index(
+                self.palette.empty_index(self.color_mode)?,
+            )),
+            ColorMode::Rgba32 => Ok(PixelValue::Rgba(Rgba8::TRANSPARENT)),
+        }
+    }
+
     pub const fn wrap_x(&self) -> bool {
         self.wrap_x
     }
@@ -792,6 +806,91 @@ impl Document {
 
     pub fn cel_ref_count(&self, data_id: CelDataId) -> usize {
         self.cels.values().filter(|c| c.data_id == data_id).count()
+    }
+
+    /// Read the pixel at canvas coordinates `(x, y)` on `(layer_id, frame_id)`, respecting
+    /// `wrap_x`/`wrap_y`. Empty cel regions return the mode-appropriate transparent pixel.
+    pub fn get_pixel(
+        &self,
+        layer_id: LayerId,
+        frame_id: FrameId,
+        x: i32,
+        y: i32,
+    ) -> Result<PixelValue, CoreError> {
+        let layer = self
+            .layers
+            .get(&layer_id)
+            .ok_or(CoreError::LayerNotFound(layer_id))?;
+        if layer.kind != LayerKind::Image {
+            return Err(CoreError::CannotHaveCelOnGroup(layer_id));
+        }
+        self.ensure_frame_exists(frame_id)?;
+        let (mut sx, mut sy) = self.resolve_coords(x, y)?;
+
+        let Some(cel) = self.cels.get(&(layer_id, frame_id)) else {
+            return self.empty_pixel_value();
+        };
+        let Some(buf) = self.cel_data.get(&cel.data_id) else {
+            return self.empty_pixel_value();
+        };
+
+        let min_x = cel.x;
+        let min_y = cel.y;
+        let max_x = min_x
+            .checked_add(i32::from(buf.width()) - 1)
+            .ok_or(CoreError::AllocationOverflow)?;
+        let max_y = min_y
+            .checked_add(i32::from(buf.height()) - 1)
+            .ok_or(CoreError::AllocationOverflow)?;
+
+        if self.wrap_x && (sx < min_x || sx > max_x) {
+            let cw = i32::from(self.size.width());
+            if sx - cw >= min_x && sx - cw <= max_x {
+                sx -= cw;
+            } else if sx + cw >= min_x && sx + cw <= max_x {
+                sx += cw;
+            }
+        }
+        if self.wrap_y && (sy < min_y || sy > max_y) {
+            let ch = i32::from(self.size.height());
+            if sy - ch >= min_y && sy - ch <= max_y {
+                sy -= ch;
+            } else if sy + ch >= min_y && sy + ch <= max_y {
+                sy += ch;
+            }
+        }
+
+        if sx < min_x || sx > max_x || sy < min_y || sy > max_y {
+            return self.empty_pixel_value();
+        }
+        buf.get_pixel((sx - min_x) as u16, (sy - min_y) as u16)
+    }
+
+    pub(crate) fn validate_writable_cel(
+        &self,
+        layer_id: LayerId,
+        frame_id: FrameId,
+    ) -> Result<(), CoreError> {
+        self.ensure_writable_image_layer(layer_id)?;
+        self.ensure_frame_exists(frame_id)
+    }
+
+    pub(crate) fn validate_pixel_value_pub(&self, value: PixelValue) -> Result<(), CoreError> {
+        self.validate_pixel_value(value)
+    }
+
+    pub(crate) fn cel_data_entries_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&CelDataId, &mut PixelBuffer)> {
+        self.cel_data.iter_mut()
+    }
+
+    pub(crate) fn cel_origins(&self) -> BTreeMap<CelDataId, (i32, i32)> {
+        let mut origins = BTreeMap::new();
+        for cel in self.cels.values() {
+            origins.entry(cel.data_id).or_insert((cel.x, cel.y));
+        }
+        origins
     }
 
     /// Replace or insert a cel, automatically trimming it to its minimal non-empty bounding box.

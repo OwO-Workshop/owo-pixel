@@ -18,8 +18,10 @@ mod buffer;
 mod color;
 mod command;
 mod document;
+mod selection;
 #[cfg(feature = "sim")]
 pub mod sim;
+mod tools;
 
 pub(crate) use blend::div255;
 pub use blend::{BlendMode, blend_channel, blend_pixel};
@@ -32,6 +34,13 @@ pub use command::{
 pub use document::{
     AnimationTag, Cel, CelDataId, Document, DocumentLimits, Frame, FrameId, Layer, LayerId,
     LayerKind, TagDirection,
+};
+pub use selection::{Connectivity, SelectionMask, SelectionOp};
+pub use tools::{
+    BayerMatrix, BrushFill, FlipAxis, MirrorMode, RampAxis, Rotate90, ShapeFillMode, ToolOptions,
+    bresenham_line, draw_ellipse, draw_eraser, draw_line, draw_pencil, draw_rect, eyedropper_cel,
+    eyedropper_composite, flip_cel, flood_fill, palette_quantize, palette_remap, palette_swap,
+    pixel_perfect_stroke, rotate_cel_90, tile_offset_cel,
 };
 
 /// Minimum logical canvas dimension permitted by `schemas/v1/pixel.schema.json`.
@@ -144,6 +153,9 @@ pub enum CoreError {
     NothingToUndo,
     NothingToRedo,
     InvalidEventReplay,
+    EmptyRamp,
+    InvalidPaletteRemap,
+    UnsupportedColorMode,
 }
 
 impl From<CanvasError> for CoreError {

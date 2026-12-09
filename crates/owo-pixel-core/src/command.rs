@@ -7,9 +7,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::{
-    BlendMode, CanvasSize, CoreError, DEFAULT_MAX_UNDO_BATCHES, Document, FrameId, LayerId,
-    LayerKind, MAX_ACTOR_SESSION_ID_LEN, MAX_BATCH_LABEL_LEN, MAX_UNDO_BATCHES, MIN_UNDO_BATCHES,
-    Palette, PixelBuffer, PixelValue, Rgba8, TagDirection,
+    BayerMatrix, BlendMode, BrushFill, CanvasSize, Connectivity, CoreError,
+    DEFAULT_MAX_UNDO_BATCHES, Document, FlipAxis, FrameId, LayerId, LayerKind,
+    MAX_ACTOR_SESSION_ID_LEN, MAX_BATCH_LABEL_LEN, MAX_UNDO_BATCHES, MIN_UNDO_BATCHES, Palette,
+    PixelBuffer, PixelValue, Rgba8, Rotate90, SelectionMask, ShapeFillMode, TagDirection,
+    ToolOptions, draw_ellipse, draw_eraser, draw_line, draw_pencil, draw_rect, flip_cel,
+    flood_fill, palette_quantize, palette_remap, palette_swap, rotate_cel_90, tile_offset_cel,
 };
 
 /// Minimal non-empty canvas-clamped dirty rectangle (`w > 0 && h > 0`).
@@ -320,6 +323,94 @@ pub enum PixelCommand {
         wrap_x: bool,
         wrap_y: bool,
     },
+    DrawPencil {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        points: Vec<(i32, i32)>,
+        pixel_perfect: bool,
+        fill: BrushFill,
+        options: ToolOptions,
+    },
+    DrawEraser {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        points: Vec<(i32, i32)>,
+        pixel_perfect: bool,
+        options: ToolOptions,
+    },
+    DrawLine {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        fill: BrushFill,
+        options: ToolOptions,
+    },
+    DrawRect {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        mode: ShapeFillMode,
+        fill: BrushFill,
+        options: ToolOptions,
+    },
+    DrawEllipse {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        mode: ShapeFillMode,
+        fill: BrushFill,
+        options: ToolOptions,
+    },
+    FloodFill {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        x: i32,
+        y: i32,
+        connectivity: Connectivity,
+        tolerance: u8,
+        fill: BrushFill,
+        options: ToolOptions,
+    },
+    FlipCel {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        axis: FlipAxis,
+        selection: Option<SelectionMask>,
+    },
+    RotateCel90 {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        rotation: Rotate90,
+        selection: Option<SelectionMask>,
+    },
+    TileOffsetCel {
+        layer_id: LayerId,
+        frame_id: FrameId,
+        dx: i32,
+        dy: i32,
+        selection: Option<SelectionMask>,
+    },
+    PaletteSwap {
+        index_a: u8,
+        index_b: u8,
+        remap_pixels: bool,
+    },
+    PaletteRemap {
+        mapping: Vec<u8>,
+    },
+    PaletteQuantize {
+        target_palette: Palette,
+        dither: Option<BayerMatrix>,
+    },
 }
 
 impl PixelCommand {
@@ -351,6 +442,18 @@ impl PixelCommand {
             Self::SetPalette { .. } => "set_palette",
             Self::SetPaletteEntry { .. } => "set_palette_entry",
             Self::SetWrap { .. } => "set_wrap",
+            Self::DrawPencil { .. } => "draw_pencil",
+            Self::DrawEraser { .. } => "draw_eraser",
+            Self::DrawLine { .. } => "draw_line",
+            Self::DrawRect { .. } => "draw_rect",
+            Self::DrawEllipse { .. } => "draw_ellipse",
+            Self::FloodFill { .. } => "flood_fill",
+            Self::FlipCel { .. } => "flip_cel",
+            Self::RotateCel90 { .. } => "rotate_cel_90",
+            Self::TileOffsetCel { .. } => "tile_offset_cel",
+            Self::PaletteSwap { .. } => "palette_swap",
+            Self::PaletteRemap { .. } => "palette_remap",
+            Self::PaletteQuantize { .. } => "palette_quantize",
         }
     }
 }
@@ -1227,5 +1330,113 @@ fn apply_command(
             doc.set_wrap(*wrap_x, *wrap_y);
             Ok(changed.then(|| DirtyRect::full_canvas(size)))
         }
+        PixelCommand::DrawPencil {
+            layer_id,
+            frame_id,
+            points,
+            pixel_perfect,
+            fill,
+            options,
+        } => draw_pencil(
+            doc,
+            *layer_id,
+            *frame_id,
+            points,
+            *pixel_perfect,
+            fill,
+            options,
+        ),
+        PixelCommand::DrawEraser {
+            layer_id,
+            frame_id,
+            points,
+            pixel_perfect,
+            options,
+        } => draw_eraser(doc, *layer_id, *frame_id, points, *pixel_perfect, options),
+        PixelCommand::DrawLine {
+            layer_id,
+            frame_id,
+            x0,
+            y0,
+            x1,
+            y1,
+            fill,
+            options,
+        } => draw_line(doc, *layer_id, *frame_id, *x0, *y0, *x1, *y1, fill, options),
+        PixelCommand::DrawRect {
+            layer_id,
+            frame_id,
+            x0,
+            y0,
+            x1,
+            y1,
+            mode,
+            fill,
+            options,
+        } => draw_rect(
+            doc, *layer_id, *frame_id, *x0, *y0, *x1, *y1, *mode, fill, options,
+        ),
+        PixelCommand::DrawEllipse {
+            layer_id,
+            frame_id,
+            x0,
+            y0,
+            x1,
+            y1,
+            mode,
+            fill,
+            options,
+        } => draw_ellipse(
+            doc, *layer_id, *frame_id, *x0, *y0, *x1, *y1, *mode, fill, options,
+        ),
+        PixelCommand::FloodFill {
+            layer_id,
+            frame_id,
+            x,
+            y,
+            connectivity,
+            tolerance,
+            fill,
+            options,
+        } => flood_fill(
+            doc,
+            *layer_id,
+            *frame_id,
+            *x,
+            *y,
+            *connectivity,
+            *tolerance,
+            fill,
+            options,
+        ),
+        PixelCommand::FlipCel {
+            layer_id,
+            frame_id,
+            axis,
+            selection,
+        } => flip_cel(doc, *layer_id, *frame_id, *axis, selection.as_ref()),
+        PixelCommand::RotateCel90 {
+            layer_id,
+            frame_id,
+            rotation,
+            selection,
+        } => rotate_cel_90(doc, *layer_id, *frame_id, *rotation, selection.as_ref()),
+        PixelCommand::TileOffsetCel {
+            layer_id,
+            frame_id,
+            dx,
+            dy,
+            selection,
+        } => tile_offset_cel(doc, *layer_id, *frame_id, *dx, *dy, selection.as_ref()),
+        PixelCommand::PaletteSwap {
+            index_a,
+            index_b,
+            remap_pixels,
+        } => palette_swap(doc, *index_a, *index_b, *remap_pixels),
+        PixelCommand::PaletteRemap { mapping } => palette_remap(doc, mapping),
+        PixelCommand::PaletteQuantize {
+            target_palette,
+            dither,
+        } => palette_quantize(doc, target_palette.clone(), *dither),
     }
 }
