@@ -16,6 +16,7 @@ extern crate alloc;
 mod blend;
 mod buffer;
 mod color;
+mod command;
 mod document;
 #[cfg(feature = "sim")]
 pub mod sim;
@@ -24,6 +25,10 @@ pub(crate) use blend::div255;
 pub use blend::{BlendMode, blend_channel, blend_pixel};
 pub use buffer::{Indexed4Buffer, Indexed8Buffer, PixelBuffer, PixelValue, Rgba32Buffer};
 pub use color::{ColorMode, Palette, Rgba8};
+pub use command::{
+    ActorId, BatchId, CommandBus, DirtyRect, HistoryBatchInfo, HistoryLimits, PixelCommand,
+    PixelEdit, PixelEvent, PixelEventKind,
+};
 pub use document::{
     AnimationTag, Cel, CelDataId, Document, DocumentLimits, Frame, FrameId, Layer, LayerId,
     LayerKind, TagDirection,
@@ -49,6 +54,16 @@ pub const MAX_PALETTE_INDEXED4: usize = 16;
 pub const MAX_PALETTE_INDEXED8: usize = 256;
 /// Hard ceiling on named animation tags per document.
 pub const MAX_TAGS: usize = 256;
+/// Minimum undo batches retained per document from `schemas/v1/pixel.schema.json`.
+pub const MIN_UNDO_BATCHES: usize = 1;
+/// Maximum undo batches retained per document from `schemas/v1/pixel.schema.json`.
+pub const MAX_UNDO_BATCHES: usize = 500;
+/// Default undo batches retained per document from `schemas/v1/pixel.schema.json`.
+pub const DEFAULT_MAX_UNDO_BATCHES: usize = 100;
+/// Maximum UTF-8 byte length for an `ActorId::Agent` session identifier.
+pub const MAX_ACTOR_SESSION_ID_LEN: usize = 128;
+/// Maximum UTF-8 byte length for a batch label.
+pub const MAX_BATCH_LABEL_LEN: usize = 128;
 
 /// Validation error for bounded canvas dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +134,16 @@ pub enum CoreError {
         frame_count: usize,
     },
     AllocationOverflow,
+    InvalidActorId,
+    InvalidBatchLabel,
+    BatchAlreadyOpen(BatchId),
+    BatchNotFound(BatchId),
+    BatchActorMismatch {
+        batch_id: BatchId,
+    },
+    NothingToUndo,
+    NothingToRedo,
+    InvalidEventReplay,
 }
 
 impl From<CanvasError> for CoreError {

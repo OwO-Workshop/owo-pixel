@@ -1,7 +1,12 @@
 //! Deterministic simulation fixtures (`--features sim`; zero sim symbols in release).
 
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::{
-    BlendMode, CanvasSize, ColorMode, Document, LayerKind, PixelValue, Rgba8, TagDirection,
+    ActorId, BlendMode, CanvasSize, ColorMode, CommandBus, Document, HistoryLimits, LayerKind,
+    PixelCommand, PixelEdit, PixelEvent, PixelValue, Rgba8, TagDirection,
 };
 
 /// Build a canonical multi-layer, nested-group, linked-cel, wrapped-canvas document and return
@@ -152,4 +157,152 @@ pub fn multi_layer_parity_hash() -> [u8; 32] {
     hasher.update(&idx8.composite_frame_hash(0).expect("idx8 hash"));
 
     *hasher.finalize().as_bytes()
+}
+
+/// Deterministic `PIX-03` event-log replay parity hash across Human + Agent batch bursts,
+/// atomic single-keystroke undo, redo, abort, compaction, and full `replay_events` verification.
+///
+/// Used by Tier 3 Sim to verify bit-exact native == `wasm32-unknown-unknown` event replay parity.
+pub fn command_bus_replay_parity_hash() -> [u8; 32] {
+    let initial_doc =
+        Document::new(CanvasSize::new(32, 32).expect("32x32"), ColorMode::Rgba32).expect("doc");
+    let limits = HistoryLimits::new(8, true).expect("limits");
+    let mut bus = CommandBus::new(initial_doc.clone(), limits).expect("bus");
+    let mut events: Vec<PixelEvent> = Vec::new();
+
+    let layer0 = bus.doc().root_layers()[0];
+    let frame0 = bus.doc().frame_id(0).expect("f0");
+    let agent = ActorId::agent("sim-agent-01").expect("agent");
+
+    // 1. Human base strokes.
+    events.push(
+        bus.execute(
+            ActorId::Human,
+            None,
+            PixelCommand::SetWrap {
+                wrap_x: true,
+                wrap_y: true,
+            },
+        )
+        .expect("wrap"),
+    );
+    events.push(
+        bus.execute(
+            ActorId::Human,
+            None,
+            PixelCommand::PaintPixels {
+                layer_id: layer0,
+                frame_id: frame0,
+                pixels: vec![
+                    PixelEdit {
+                        x: 0,
+                        y: 0,
+                        value: PixelValue::Rgba(Rgba8::new(200, 100, 50, 255)),
+                    },
+                    PixelEdit {
+                        x: -1,
+                        y: -1,
+                        value: PixelValue::Rgba(Rgba8::new(50, 150, 250, 255)),
+                    },
+                ],
+            },
+        )
+        .expect("human paint"),
+    );
+
+    // 2. Agent batch 1 (committed, undone, then redone).
+    let (b1, ev) = bus
+        .begin_batch(agent.clone(), "agent-layer-burst")
+        .expect("b1");
+    events.push(ev);
+    events.push(
+        bus.execute(
+            agent.clone(),
+            Some(b1),
+            PixelCommand::AddLayer {
+                name: "glow".to_string(),
+                kind: LayerKind::Image,
+                parent: None,
+            },
+        )
+        .expect("add layer"),
+    );
+    let glow = *bus.doc().root_layers().last().expect("glow layer");
+    events.push(
+        bus.execute(
+            agent.clone(),
+            Some(b1),
+            PixelCommand::SetLayerBlendMode {
+                layer_id: glow,
+                blend_mode: BlendMode::Add,
+            },
+        )
+        .expect("blend"),
+    );
+    for i in 0..8i32 {
+        events.push(
+            bus.execute(
+                agent.clone(),
+                Some(b1),
+                PixelCommand::SetPixel {
+                    layer_id: glow,
+                    frame_id: frame0,
+                    x: i * 3,
+                    y: i * 2 + 1,
+                    value: PixelValue::Rgba(Rgba8::new(40, 80, 160, 200)),
+                },
+            )
+            .expect("agent px"),
+        );
+    }
+    events.push(bus.commit_batch(agent.clone(), b1).expect("commit b1"));
+
+    // 3. Agent batch 2 (aborted cleanly).
+    let (b2, ev) = bus.begin_batch(agent.clone(), "aborted-draft").expect("b2");
+    events.push(ev);
+    events.push(
+        bus.execute(
+            agent.clone(),
+            Some(b2),
+            PixelCommand::SetPixel {
+                layer_id: layer0,
+                frame_id: frame0,
+                x: 10,
+                y: 10,
+                value: PixelValue::Rgba(Rgba8::new(255, 0, 0, 255)),
+            },
+        )
+        .expect("draft px"),
+    );
+    events.push(bus.abort_batch(agent.clone(), b2).expect("abort b2"));
+
+    // 4. Undo agent batch 1 atomically, then redo it, then trigger history compaction.
+    events.push(bus.undo(ActorId::Human).expect("undo b1"));
+    events.push(bus.redo(ActorId::Human).expect("redo b1"));
+    for i in 0..10i32 {
+        events.push(
+            bus.execute(
+                ActorId::Human,
+                None,
+                PixelCommand::SetPixel {
+                    layer_id: layer0,
+                    frame_id: frame0,
+                    x: i + 4,
+                    y: 20,
+                    value: PixelValue::Rgba(Rgba8::new((i * 20) as u8, 220, 90, 255)),
+                },
+            )
+            .expect("compact px"),
+        );
+    }
+
+    // 5. Replay the entire event log from scratch and verify bit-exact match.
+    let replayed =
+        CommandBus::replay_events(initial_doc, limits, &events).expect("replay must succeed");
+    assert_eq!(replayed.doc(), bus.doc());
+
+    let live_hash = bus.state_hash().expect("live hash");
+    let replayed_hash = replayed.state_hash().expect("replayed hash");
+    assert_eq!(live_hash, replayed_hash);
+    replayed_hash
 }
