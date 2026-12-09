@@ -38,12 +38,6 @@ impl McpServer {
         }
     }
 
-    /// Active fail-closed policy.
-    #[must_use]
-    pub fn policy(&self) -> &McpPolicy {
-        &self.policy
-    }
-
     /// Process a single JSON-RPC 2.0 request line, returning an optional serialized response.
     /// Notifications (`id` absent) return `None`.
     pub fn handle_line(&self, line: &str) -> Option<String> {
@@ -98,6 +92,16 @@ impl McpServer {
             ));
         };
         let id = obj.get("id").cloned();
+        if let Some(ref req_id) = id
+            && !matches!(req_id, Value::String(_) | Value::Number(_) | Value::Null)
+        {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "INVALID_REQUEST",
+                "JSON-RPC id must be string, number, or null".into(),
+            ));
+        }
         let jsonrpc = obj.get("jsonrpc").and_then(Value::as_str);
         if jsonrpc != Some("2.0") {
             return Some(jsonrpc_error(
@@ -258,16 +262,16 @@ impl McpServer {
             return mcp_tool_error(id, err.code(), &err.to_string(), None);
         }
 
-        // Under `mode = "prompt-user"`, non-PromptUser workspace writes also require approval.
+        // Under `mode = "prompt-user"`, fail closed on WorkspaceWrite tools (daemon-side
+        // Micro-Approval Cards govern the 3 Pillar 5 PromptUser tools).
         if let PolicyDecision::RequireApproval { reason } = decision
             && spec.tier == ToolTier::WorkspaceWrite
-            && !args.contains_key("approval_token")
         {
             return mcp_tool_error(
                 id,
                 "APPROVAL_REQUIRED",
                 &format!(
-                    "services.pixel policy ({reason}) requires human Micro-Approval Card confirmation for '{tool_name}'"
+                    "services.pixel policy ({reason}) blocks unapproved workspace write '{tool_name}'"
                 ),
                 None,
             );
@@ -310,27 +314,91 @@ impl McpServer {
         invoke_daemon_command(&self.socket_path, "owo-pixel-mcp", command, arguments)
     }
 
-    /// Run synchronous line-delimited JSON-RPC 2.0 MCP loop over `reader` / `writer`.
+    /// Run synchronous bounded line-delimited JSON-RPC 2.0 MCP loop over `reader` / `writer`.
     pub fn serve_io<R: BufRead, W: Write>(
         &self,
         mut reader: R,
         mut writer: W,
     ) -> Result<(), DaemonError> {
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
+            buf.clear();
+            let mut oversized = false;
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    if !oversized && buf.len() + pos <= MAX_FRAME_BYTES {
+                        buf.extend_from_slice(&avail[..pos]);
+                    } else {
+                        oversized = true;
+                    }
+                    reader.consume(pos + 1);
+                    break;
+                }
+                if !oversized && buf.len() + avail.len() <= MAX_FRAME_BYTES {
+                    buf.extend_from_slice(avail);
+                } else {
+                    oversized = true;
+                }
+                let consumed = avail.len();
+                reader.consume(consumed);
+            }
+            if buf.is_empty() && !oversized {
                 break;
             }
-            if let Some(reply) = self.handle_line(&line) {
-                writer.write_all(reply.as_bytes())?;
+            let resp = if oversized {
+                Some(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "FRAME_TOO_LARGE",
+                    format!("line exceeds max {MAX_FRAME_BYTES} bytes"),
+                ))
+            } else {
+                let trimmed = trim_ascii_whitespace(&buf);
+                if trimmed.is_empty() {
+                    None
+                } else if std::str::from_utf8(trimmed).is_err() {
+                    Some(jsonrpc_error(
+                        Value::Null,
+                        -32700,
+                        "PARSE_ERROR",
+                        "MCP payload is not valid UTF-8".into(),
+                    ))
+                } else {
+                    self.handle_raw_bytes(trimmed)
+                }
+            };
+            if let Some(val) = resp
+                && let Ok(serialized) = serde_json::to_string(&val)
+            {
+                writer.write_all(serialized.as_bytes())?;
                 writer.write_all(b"\n")?;
                 writer.flush()?;
             }
         }
         Ok(())
     }
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn jsonrpc_error(id: Value, code: i32, error_code: &str, message: String) -> Value {

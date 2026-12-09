@@ -334,7 +334,10 @@ fn run_mcp_command(
             }
             McpPolicy::load_fail_closed(&p)
         }
-        None => McpPolicy::default_pixel_read_only(),
+        None => match expand_tilde("~/.config/owo/mcp-policy.toml") {
+            Ok(p) => McpPolicy::load_fail_closed(&p),
+            Err(_) => McpPolicy::fail_closed_off("missing HOME for default mcp-policy.toml"),
+        },
     };
     let server = McpServer::new(socket, policy, profile);
     let stdin = std::io::stdin();

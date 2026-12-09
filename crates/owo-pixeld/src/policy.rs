@@ -5,7 +5,8 @@
 //! immediately fails closed to `PolicyTier::Off` across all `owo_pixel_*` tools.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,24 +26,8 @@ pub enum PolicyTier {
     Allow,
 }
 
-impl PolicyTier {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::ReadOnly => "read-only",
-            Self::PromptUser => "prompt-user",
-            Self::Allow => "allow",
-        }
-    }
-}
-
 fn default_true() -> bool {
     true
-}
-
-fn default_off() -> PolicyTier {
-    PolicyTier::Off
 }
 
 /// Hardened `services.pixel` policy section (`additionalProperties: false`).
@@ -90,7 +75,6 @@ pub struct ProfilePolicy {
 #[serde(deny_unknown_fields)]
 struct RawMcpPolicy {
     schema_version: u32,
-    #[serde(default = "default_off")]
     default_action: PolicyTier,
     #[serde(default = "default_true")]
     fail_closed_on_invalid: bool,
@@ -245,12 +229,22 @@ impl McpPolicy {
         }
     }
 
-    /// Load `mcp-policy.toml` strictly, returning `Err(reason)` on any violation.
+    /// Load `mcp-policy.toml` strictly via `O_NOFOLLOW` + `fstat` + bounded `.take()`,
+    /// eliminating symlink/size TOCTOU races.
     pub fn load_strict(path: &Path) -> Result<Self, String> {
-        let meta = fs::symlink_metadata(path).map_err(|err| format!("stat policy: {err}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("mcp-policy.toml must not be a symlink".into());
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
+        let file = opts
+            .open(path)
+            .map_err(|err| format!("open policy: {err}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("fstat policy: {err}"))?;
         if !meta.is_file() {
             return Err("mcp-policy.toml must be a regular file".into());
         }
@@ -270,7 +264,18 @@ impl McpPolicy {
                 ));
             }
         }
-        let raw = fs::read_to_string(path).map_err(|err| format!("read policy: {err}"))?;
+        let mut buf = Vec::new();
+        file.take((MAX_POLICY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("read policy: {err}"))?;
+        if buf.len() > MAX_POLICY_FILE_BYTES {
+            return Err(format!(
+                "mcp-policy.toml size {} exceeds max {MAX_POLICY_FILE_BYTES}",
+                buf.len()
+            ));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|err| format!("mcp-policy.toml invalid UTF-8: {err}"))?;
         Self::parse_toml_strict(&raw)
     }
 

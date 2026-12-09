@@ -140,8 +140,7 @@ fn parse_subcommand_flags(
             }
             "--args-json" => {
                 let raw = next_val(i, flag)?;
-                let parsed: Value = serde_json::from_str(raw)
-                    .map_err(|err| DaemonError::InvalidParams(format!("--args-json: {err}")))?;
+                let parsed = parse_bounded_json_flag("--args-json", raw)?;
                 let Value::Object(obj) = parsed else {
                     return Err(DaemonError::InvalidParams(
                         "--args-json must be a JSON object".into(),
@@ -152,76 +151,12 @@ fn parse_subcommand_flags(
                 }
                 i += 2;
             }
-            "--doc-id" => {
-                map.insert(
-                    "doc_id".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--color-mode" => {
-                map.insert(
-                    "color_mode".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--op" => {
-                map.insert("op".into(), Value::String(next_val(i, flag)?.to_owned()));
-                i += 2;
-            }
-            "--name" => {
-                map.insert("name".into(), Value::String(next_val(i, flag)?.to_owned()));
-                i += 2;
-            }
-            "--preset" => {
-                map.insert(
-                    "preset".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--path" => {
-                map.insert("path".into(), Value::String(next_val(i, flag)?.to_owned()));
-                i += 2;
-            }
-            "--format" => {
-                map.insert(
-                    "format".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--label" => {
-                map.insert("label".into(), Value::String(next_val(i, flag)?.to_owned()));
-                i += 2;
-            }
-            "--config-toml" => {
-                map.insert(
-                    "config_toml".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--approval-token" => {
-                map.insert(
-                    "approval_token".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--approval-id" => {
-                map.insert(
-                    "approval_id".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
-                i += 2;
-            }
-            "--reason" => {
-                map.insert(
-                    "reason".into(),
-                    Value::String(next_val(i, flag)?.to_owned()),
-                );
+            "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
+            | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
+            | "--reason" => {
+                let val = next_val(i, flag)?;
+                let key = flag.trim_start_matches("--").replace('-', "_");
+                map.insert(key, Value::String(val.to_owned()));
                 i += 2;
             }
             "--width" | "--height" | "--x" | "--y" | "--w" | "--h" | "--layer-id"
@@ -255,8 +190,7 @@ fn parse_subcommand_flags(
             }
             "--edits-json" => {
                 let raw = next_val(i, flag)?;
-                let parsed: Value = serde_json::from_str(raw)
-                    .map_err(|err| DaemonError::InvalidParams(format!("--edits-json: {err}")))?;
+                let parsed = parse_bounded_json_flag("--edits-json", raw)?;
                 if !parsed.is_array() {
                     return Err(DaemonError::InvalidParams(
                         "--edits-json must be a JSON array".into(),
@@ -273,6 +207,19 @@ fn parse_subcommand_flags(
         }
     }
     Ok(map)
+}
+
+fn parse_bounded_json_flag(flag: &str, raw: &str) -> Result<Value, DaemonError> {
+    const MAX_JSON_BYTES: usize = 262_144;
+    if raw.len() > MAX_JSON_BYTES {
+        return Err(DaemonError::FrameTooLarge {
+            limit: MAX_JSON_BYTES,
+            actual: raw.len(),
+        });
+    }
+    #[cfg(unix)]
+    crate::ctl::check_json_depth(raw.as_bytes(), crate::ctl::MAX_JSON_DEPTH)?;
+    serde_json::from_str(raw).map_err(|err| DaemonError::InvalidParams(format!("{flag}: {err}")))
 }
 
 fn parse_rgba_csv(raw: &str) -> Result<[u8; 4], DaemonError> {

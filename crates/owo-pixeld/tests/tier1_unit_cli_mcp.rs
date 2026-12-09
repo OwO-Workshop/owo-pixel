@@ -194,8 +194,9 @@ fn mcp_policy_fail_closed_and_tier_enforcement() {
         ));
     }
 
-    // Fail-closed TOML violations degrade to Off.
+    // Fail-closed TOML violations degrade to Off (including missing required default_action).
     let bad_policies = [
+        "schema_version = 1\n[services.pixel]\nmode = \"allow\"\n",
         "schema_version = 2\ndefault_action = \"off\"\n",
         "schema_version = 1\ndefault_action = \"off\"\nfail_closed_on_invalid = false\n",
         "schema_version = 1\ndefault_action = \"off\"\nimmutable_via_mcp = false\n",
@@ -288,6 +289,7 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
         .stage(
             "baseline_overwrite",
             &req_args,
+            Some("content_hash_v1"),
             json!({ "path": "/tmp/baseline.png" }),
             "agent:mcp",
             1_000,
@@ -303,7 +305,7 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
         .expect_err("agent self-approval must fail");
     assert_eq!(err.code(), "POLICY_DENIED");
 
-    // Human confirms -> issues single-use token.
+    // Human confirms -> issues CSPRNG-hardened single-use token.
     let approved = store
         .confirm_human(&card.approval_id, &ActorId::Human, 1_200)
         .expect("human confirm");
@@ -315,8 +317,29 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
     swapped_args.insert("path".into(), Value::String("/etc/passwd".into()));
     assert_eq!(
         store
-            .verify_and_consume("baseline_overwrite", &swapped_args, &token, 1_300)
+            .verify_and_consume(
+                "baseline_overwrite",
+                &swapped_args,
+                Some("content_hash_v1"),
+                &token,
+                1_300,
+            )
             .expect_err("argument swap must fail")
+            .code(),
+        "POLICY_DENIED"
+    );
+
+    // Content-TOCTOU bypass attempt (mutating pixels after approval) MUST fail.
+    assert_eq!(
+        store
+            .verify_and_consume(
+                "baseline_overwrite",
+                &req_args,
+                Some("content_hash_mutated_v2"),
+                &token,
+                1_300,
+            )
+            .expect_err("content mutation after approval must fail")
             .code(),
         "POLICY_DENIED"
     );
@@ -324,7 +347,13 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
     // Wrong-action bypass attempt MUST fail.
     assert_eq!(
         store
-            .verify_and_consume("export_outside_workspace", &req_args, &token, 1_300)
+            .verify_and_consume(
+                "export_outside_workspace",
+                &req_args,
+                Some("content_hash_v1"),
+                &token,
+                1_300,
+            )
             .expect_err("action swap must fail")
             .code(),
         "POLICY_DENIED"
@@ -332,14 +361,26 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
 
     // Exact match consumes token.
     let consumed = store
-        .verify_and_consume("baseline_overwrite", &req_args, &token, 1_400)
+        .verify_and_consume(
+            "baseline_overwrite",
+            &req_args,
+            Some("content_hash_v1"),
+            &token,
+            1_400,
+        )
         .expect("exact match consumes");
     assert_eq!(consumed.status, ApprovalStatus::Consumed);
 
     // Replay of consumed token MUST fail.
     assert_eq!(
         store
-            .verify_and_consume("baseline_overwrite", &req_args, &token, 1_500)
+            .verify_and_consume(
+                "baseline_overwrite",
+                &req_args,
+                Some("content_hash_v1"),
+                &token,
+                1_500,
+            )
             .expect_err("replay must fail")
             .code(),
         "POLICY_DENIED"
@@ -347,7 +388,14 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
 
     // Expired card cannot be consumed.
     let card2 = store
-        .stage("config_write", &req_args, json!({}), "agent:mcp", 2_000)
+        .stage(
+            "config_write",
+            &req_args,
+            Some("cfg_v1"),
+            json!({}),
+            "agent:mcp",
+            2_000,
+        )
         .expect("stage card 2");
     let approved2 = store
         .confirm_human(&card2.approval_id, &ActorId::Human, 2_100)
@@ -358,6 +406,7 @@ fn micro_approval_card_lifecycle_and_bypass_rejection() {
             .verify_and_consume(
                 "config_write",
                 &req_args,
+                Some("cfg_v1"),
                 &tok2,
                 2_000 + APPROVAL_TTL_MS + 1,
             )

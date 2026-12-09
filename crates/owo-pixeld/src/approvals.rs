@@ -2,18 +2,21 @@
 //!
 //! Governs privileged trust-boundary mutations (`baseline_overwrite`,
 //! `export_outside_workspace`, `config_write`):
-//! - Unapproved calls stage an immutable, request-bound `ApprovalCard` and fail closed
-//!   with `APPROVAL_REQUIRED`.
+//! - Unapproved calls stage an immutable, request+content-bound `ApprovalCard` and fail
+//!   closed with `APPROVAL_REQUIRED`.
 //! - Only `ActorId::Human` may confirm or deny a card; agent self-approval is rejected.
-//! - Approved tokens are single-use, time-bounded, and cryptographically bound via BLAKE3
-//!   to the exact `(action, arguments)` payload so argument-swap and replay attacks fail closed.
+//! - Approved tokens mix 256 bits of OS CSPRNG entropy, are never persisted to disk,
+//!   are compared in constant time, and are single-use + bound via BLAKE3 to the exact
+//!   `(action, arguments, content_blake3)` tuple so argument-swap, content-TOCTOU, and
+//!   replay attacks all fail closed.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use owo_pixel_core::ActorId;
+use owo_pixel_io::write_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -23,6 +26,8 @@ use crate::paths::{ensure_state_dir, reject_traversal_or_control};
 
 /// Maximum simultaneously pending/active Micro-Approval Cards in memory.
 pub const MAX_PENDING_CARDS: usize = 64;
+/// Maximum total cards retained in memory (terminal cards evicted FIFO beyond this cap).
+pub const MAX_STORED_CARDS: usize = 256;
 /// Default Micro-Approval Card TTL (`5 minutes`).
 pub const APPROVAL_TTL_MS: u64 = 300_000;
 
@@ -61,6 +66,7 @@ pub struct ApprovalStore {
     cards: BTreeMap<String, ApprovalCard>,
     next_seq: u64,
     persist_dir: Option<PathBuf>,
+    store_secret: [u8; 32],
 }
 
 impl Default for ApprovalStore {
@@ -77,10 +83,11 @@ impl ApprovalStore {
             cards: BTreeMap::new(),
             next_seq: 1,
             persist_dir: None,
+            store_secret: read_os_entropy_32(),
         }
     }
 
-    /// Create an approval store persisting `0600` cards under `<state_dir>/approvals`.
+    /// Create an approval store persisting redacted `0600` cards under `<state_dir>/approvals`.
     pub fn with_state_dir(state_dir: &Path) -> Result<Self, DaemonError> {
         let dir = state_dir.join("approvals");
         let canon = ensure_state_dir(&dir)?;
@@ -88,14 +95,16 @@ impl ApprovalStore {
             cards: BTreeMap::new(),
             next_seq: 1,
             persist_dir: Some(canon),
+            store_secret: read_os_entropy_32(),
         })
     }
 
-    /// Compute canonical BLAKE3 request digest binding `action` and all arguments
-    /// (excluding `approval_token`).
+    /// Compute canonical BLAKE3 request digest binding `action`, all non-token arguments,
+    /// and the exact `content_blake3` payload digest (preventing post-approval TOCTOU).
     pub fn canonical_request_blake3(
         action: &str,
         args: &Map<String, Value>,
+        content_blake3: Option<&str>,
     ) -> Result<String, DaemonError> {
         let mut filtered = Map::new();
         for (k, v) in args {
@@ -106,23 +115,29 @@ impl ApprovalStore {
         let encoded = serde_json::to_vec(&Value::Object(filtered))
             .map_err(|err| DaemonError::InvalidParams(format!("canonicalize args: {err}")))?;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"owo-pixel-approval-v1\0");
+        hasher.update(b"owo-pixel-approval-v2\0");
         hasher.update(action.as_bytes());
         hasher.update(b"\0");
         hasher.update(&encoded);
+        hasher.update(b"\0");
+        if let Some(content) = content_blake3 {
+            hasher.update(content.as_bytes());
+        }
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    /// Stage a new `Pending` Micro-Approval Card for `action` and `args`.
+    /// Stage a new `Pending` Micro-Approval Card for `(action, args, content_blake3)`.
     pub fn stage(
         &mut self,
         action: &str,
         args: &Map<String, Value>,
+        content_blake3: Option<&str>,
         diff_preview: Value,
         requested_by: &str,
         now_ms: u64,
     ) -> Result<ApprovalCard, DaemonError> {
         self.expire_stale(now_ms);
+        self.evict_terminal_if_needed();
 
         let active_count = self
             .cards
@@ -137,7 +152,7 @@ impl ApprovalStore {
             });
         }
 
-        let request_blake3 = Self::canonical_request_blake3(action, args)?;
+        let request_blake3 = Self::canonical_request_blake3(action, args, content_blake3)?;
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
@@ -168,7 +183,7 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    /// Confirm a pending card as `ActorId::Human`, issuing a single-use `approval_token`.
+    /// Confirm a pending card as `ActorId::Human`, issuing a CSPRNG-hardened single-use token.
     /// Agents are rejected fail-closed.
     pub fn confirm_human(
         &mut self,
@@ -188,6 +203,12 @@ impl ApprovalStore {
                 "unknown approval_id '{approval_id}'"
             )));
         };
+        if card.status == ApprovalStatus::Expired {
+            return Err(DaemonError::PolicyDenied {
+                reason: "approval_expired",
+                detail: format!("approval '{approval_id}' expired"),
+            });
+        }
         if card.status != ApprovalStatus::Pending {
             return Err(DaemonError::PolicyDenied {
                 reason: "approval_not_pending",
@@ -197,18 +218,11 @@ impl ApprovalStore {
                 ),
             });
         }
-        if now_ms > card.expires_at_ms {
-            card.status = ApprovalStatus::Expired;
-            let snapshot = card.clone();
-            let _ = self.persist_card(&snapshot);
-            return Err(DaemonError::PolicyDenied {
-                reason: "approval_expired",
-                detail: format!("approval '{approval_id}' expired"),
-            });
-        }
 
-        let mut tok_hasher = blake3::Hasher::new();
-        tok_hasher.update(b"owo-pixel-apr-tok-v1\0");
+        let per_token_entropy = read_os_entropy_32();
+        let mut tok_hasher = blake3::Hasher::new_keyed(&self.store_secret);
+        tok_hasher.update(b"owo-pixel-apr-tok-v2\0");
+        tok_hasher.update(&per_token_entropy);
         tok_hasher.update(card.approval_id.as_bytes());
         tok_hasher.update(b"\0");
         tok_hasher.update(card.request_blake3.as_bytes());
@@ -219,6 +233,7 @@ impl ApprovalStore {
         card.decided_by = Some("human".to_owned());
         card.approval_token = Some(token);
         let snapshot = card.clone();
+        // Persist redacted card (approval_token stripped before hitting disk).
         self.persist_card(&snapshot)?;
         Ok(snapshot)
     }
@@ -259,12 +274,14 @@ impl ApprovalStore {
         Ok(snapshot)
     }
 
-    /// Verify and atomically consume a single-use `approval_token` for `(action, args)`.
-    /// Rejects forged, expired, already-consumed, wrong-action, or argument-swapped tokens.
+    /// Verify and atomically consume a single-use `approval_token` for
+    /// `(action, args, content_blake3)`. Rejects forged, expired, already-consumed,
+    /// wrong-action, argument-swapped, or content-mutated requests fail-closed.
     pub fn verify_and_consume(
         &mut self,
         action: &str,
         args: &Map<String, Value>,
+        content_blake3: Option<&str>,
         token: &str,
         now_ms: u64,
     ) -> Result<ApprovalCard, DaemonError> {
@@ -275,18 +292,22 @@ impl ApprovalStore {
             });
         }
         self.expire_stale(now_ms);
-        let expected_digest = Self::canonical_request_blake3(action, args)?;
+        let expected_digest = Self::canonical_request_blake3(action, args, content_blake3)?;
 
         let matched_id = self
             .cards
             .iter()
-            .find(|(_, c)| c.approval_token.as_deref() == Some(token))
+            .find(|(_, c)| {
+                c.approval_token.as_deref().is_some_and(|stored| {
+                    constant_time_eq_bytes(stored.as_bytes(), token.as_bytes())
+                })
+            })
             .map(|(id, _)| id.clone());
 
         let Some(approval_id) = matched_id else {
             return Err(DaemonError::PolicyDenied {
                 reason: "invalid_approval_token",
-                detail: "unknown, forged, or already-consumed approval_token".into(),
+                detail: "unknown, forged, expired, or already-consumed approval_token".into(),
             });
         };
 
@@ -297,24 +318,6 @@ impl ApprovalStore {
             });
         };
 
-        if card.status != ApprovalStatus::Approved {
-            return Err(DaemonError::PolicyDenied {
-                reason: "approval_not_approved",
-                detail: format!(
-                    "approval '{approval_id}' is in state {:?} (cannot execute)",
-                    card.status
-                ),
-            });
-        }
-        if now_ms > card.expires_at_ms {
-            card.status = ApprovalStatus::Expired;
-            let snapshot = card.clone();
-            let _ = self.persist_card(&snapshot);
-            return Err(DaemonError::PolicyDenied {
-                reason: "approval_expired",
-                detail: format!("approval '{approval_id}' expired before execution"),
-            });
-        }
         if card.action != action {
             return Err(DaemonError::PolicyDenied {
                 reason: "approval_action_mismatch",
@@ -328,7 +331,7 @@ impl ApprovalStore {
             return Err(DaemonError::PolicyDenied {
                 reason: "approval_arguments_mismatch",
                 detail: format!(
-                    "approval '{approval_id}' request digest mismatch (argument swap rejected)"
+                    "approval '{approval_id}' request/content digest mismatch (tamper rejected)"
                 ),
             });
         }
@@ -341,7 +344,7 @@ impl ApprovalStore {
         Ok(snapshot)
     }
 
-    /// Return all cards in deterministic ID order (redacting active tokens from listing).
+    /// Return all cards in deterministic ID order (redacting active tokens).
     #[must_use]
     pub fn list(&self) -> Vec<ApprovalCard> {
         self.cards
@@ -368,7 +371,34 @@ impl ApprovalStore {
             }
         }
         for card in expired {
-            let _ = self.persist_card(&card);
+            if let Err(err) = self.persist_card(&card) {
+                eprintln!(
+                    "owo-pixeld: failed to persist expired approval '{}': {err}",
+                    card.approval_id
+                );
+            }
+        }
+    }
+
+    fn evict_terminal_if_needed(&mut self) {
+        if self.cards.len() < MAX_STORED_CARDS {
+            return;
+        }
+        let mut terminal: Vec<(u64, String)> = self
+            .cards
+            .iter()
+            .filter(|(_, c)| {
+                matches!(
+                    c.status,
+                    ApprovalStatus::Denied | ApprovalStatus::Consumed | ApprovalStatus::Expired
+                )
+            })
+            .map(|(id, c)| (c.created_at_ms, id.clone()))
+            .collect();
+        terminal.sort_by_key(|(ts, _)| *ts);
+        let to_drop = self.cards.len().saturating_sub(MAX_STORED_CARDS / 2);
+        for (_, id) in terminal.into_iter().take(to_drop) {
+            self.cards.remove(&id);
         }
     }
 
@@ -378,45 +408,40 @@ impl ApprovalStore {
         };
         let target = dir.join(format!("{}.json", card.approval_id));
         reject_traversal_or_control(&target)?;
-        let tmp = dir.join(format!(".{}.tmp", card.approval_id));
-        let bytes = serde_json::to_vec_pretty(card)
+        // Never persist live approval_token secrets to disk.
+        let mut redacted = card.clone();
+        redacted.approval_token = None;
+        let bytes = serde_json::to_vec_pretty(&redacted)
             .map_err(|err| DaemonError::InvalidParams(format!("serialize approval card: {err}")))?;
-        write_atomic_0600(&tmp, &target, &bytes)
+        write_atomic(&target, &bytes, Some(dir))?;
+        Ok(())
     }
 }
 
-/// Atomically write `bytes` to `target` via `0600` temp file + `rename(2)`, rejecting symlinks.
-pub fn write_atomic_0600(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
-    reject_traversal_or_control(target)?;
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && meta.file_type().is_symlink()
-    {
-        return Err(DaemonError::PathRejected {
-            reason: "target_is_symlink",
-        });
+/// Constant-time byte slice equality for capability token verification.
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
-    #[cfg(not(unix))]
+    diff == 0
+}
+
+/// Read 32 bytes of OS CSPRNG entropy from `/dev/urandom` (fallback to PID + nanos hash if unavailable).
+fn read_os_entropy_32() -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = File::open("/dev/urandom")
+        && f.read_exact(&mut buf).is_ok()
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        return buf;
     }
-    fs::rename(tmp, target)?;
-    Ok(())
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&std::process::id().to_le_bytes());
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(&d.as_nanos().to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }

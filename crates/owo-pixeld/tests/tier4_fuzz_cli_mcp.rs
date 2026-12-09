@@ -158,18 +158,19 @@ fn fuzz_10k_malformed_mcp_external_paths_and_approval_bypasses() {
     }
 
     // 3. 3,500 Pillar 5 approval-bypass probes (forged tokens, agent self-approval, symlink targets, invalid configs).
+    let ws_baseline = workspace.join("should_never_exist.png");
     let ext_target = outside.join("should_never_exist.png");
     let sym_target = escape_link.join("sym_target.png");
     for i in 0..3_500usize {
         let r = rng.next();
         match i % 5 {
             0 => {
-                // Forged approval_token on baseline_overwrite.
+                // Forged approval_token on workspace-confined baseline_overwrite.
                 let mut args = Map::new();
                 args.insert("doc_id".into(), Value::String("fuzzdoc".into()));
                 args.insert(
                     "path".into(),
-                    Value::String(ext_target.to_string_lossy().to_string()),
+                    Value::String(ws_baseline.to_string_lossy().to_string()),
                 );
                 args.insert("format".into(), Value::String("png".into()));
                 args.insert(

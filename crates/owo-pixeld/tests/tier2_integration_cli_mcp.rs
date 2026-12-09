@@ -522,6 +522,21 @@ fn pillar5_micro_approval_cards_gate_all_three_privileged_actions() {
 
     // --- 3. config_write ---
     let cfg_path = daemon.root.join("pixel.toml");
+    // Attempting to target mcp-policy.toml via config_write MUST be rejected fail-closed.
+    let policy_target_attempt = mcp_call(
+        &mcp_allow,
+        299,
+        "owo_pixel_config_write",
+        json!({
+            "path": daemon.root.join("mcp-policy.toml").to_string_lossy(),
+            "config_toml": "schema_version = 1\nlocal_only = true\n"
+        }),
+    );
+    assert_eq!(
+        policy_target_attempt["result"]["isError"],
+        Value::Bool(true)
+    );
+
     // Invalid config (violating local_only=true) is rejected even before staging.
     let bad_cfg = mcp_call(
         &mcp_allow,
