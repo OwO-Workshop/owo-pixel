@@ -3,9 +3,9 @@ use owo_pixel_core::{
     PixelValue, Rgba8, TagDirection,
 };
 use owo_pixel_io::{
-    ASEPRITE_FRAME_MAGIC, ASEPRITE_HEADER_MAGIC, AsepriteDecodeLimits, AsepriteEncodeOptions,
-    AsepriteWarning, CHUNK_CEL, CHUNK_LAYER, CHUNK_PALETTE, CHUNK_SLICE, CHUNK_TAGS, CHUNK_TILESET,
-    CHUNK_USER_DATA, IoError, decode_aseprite, encode_aseprite, encode_aseprite_with_options,
+    ASEPRITE_FRAME_MAGIC, ASEPRITE_HEADER_MAGIC, AsepriteDecodeLimits, AsepriteWarning, CHUNK_CEL,
+    CHUNK_LAYER, CHUNK_PALETTE, CHUNK_SLICE, CHUNK_TAGS, CHUNK_TILESET, CHUNK_USER_DATA, IoError,
+    decode_aseprite, encode_aseprite,
 };
 
 fn build_chunk(chunk_type: u16, payload: &[u8]) -> Vec<u8> {
@@ -154,56 +154,52 @@ fn roundtrip_rgba_layers_groups_blend_modes_cels_linked_and_tags() {
     doc.add_tag("idle", 0, 1, TagDirection::Forward).unwrap();
     doc.add_tag("loop", 0, 2, TagDirection::PingPong).unwrap();
 
-    // Test both compressed (default) and raw cel encodings.
-    for compress_cels in [true, false] {
-        let bytes = encode_aseprite_with_options(&doc, &AsepriteEncodeOptions { compress_cels })
-            .expect("encode aseprite");
-        let decoded =
-            decode_aseprite(&bytes, &AsepriteDecodeLimits::default()).expect("decode aseprite");
-        assert!(
-            decoded.warnings.is_empty(),
-            "unexpected warnings: {:?}",
-            decoded.warnings
+    let bytes = encode_aseprite(&doc).expect("encode aseprite");
+    let decoded =
+        decode_aseprite(&bytes, &AsepriteDecodeLimits::default()).expect("decode aseprite");
+    assert!(
+        decoded.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        decoded.warnings
+    );
+
+    let d = &decoded.document;
+    assert_eq!(d.size(), doc.size());
+    assert_eq!(d.color_mode(), ColorMode::Rgba32);
+    assert_eq!(d.frames().len(), 3);
+    assert_eq!(d.frames()[0].duration_ms, 75);
+    assert_eq!(d.frames()[1].duration_ms, 150);
+    assert_eq!(d.frames()[2].duration_ms, 200);
+    assert_eq!(d.tags(), doc.tags());
+    assert_eq!(d.layer_count(), doc.layer_count());
+
+    // Verify linked cel sharing preserved across frames 0 and 1.
+    let r_lid = d.root_layers()[0];
+    let c0 = d.cel(r_lid, d.frames()[0].id).expect("f0 cel");
+    let c1 = d.cel(r_lid, d.frames()[1].id).expect("f1 linked cel");
+    assert_eq!(c0.data_id, c1.data_id, "linked cel must share CelDataId");
+    assert_eq!(c1.opacity, 120);
+
+    // Verify nested group & locked child attributes.
+    let d_grp = d.layer(d.root_layers()[1]).unwrap();
+    assert_eq!(d_grp.name(), "FX Group");
+    assert_eq!(d_grp.kind(), LayerKind::Group);
+    assert_eq!(d_grp.opacity(), 220);
+    assert_eq!(d_grp.children().len(), 1);
+    let d_child = d.layer(d_grp.children()[0]).unwrap();
+    assert_eq!(d_child.name(), "Glow");
+    assert_eq!(d_child.blend_mode(), BlendMode::Add);
+    assert_eq!(d_child.opacity(), 180);
+    assert!(!d_child.visible());
+    assert!(d_child.locked());
+
+    // Pixel-exact compositing parity across all frames.
+    for fi in 0..3 {
+        assert_eq!(
+            d.composite_frame_hash(fi).unwrap(),
+            doc.composite_frame_hash(fi).unwrap(),
+            "frame {fi} hash mismatch"
         );
-
-        let d = &decoded.document;
-        assert_eq!(d.size(), doc.size());
-        assert_eq!(d.color_mode(), ColorMode::Rgba32);
-        assert_eq!(d.frames().len(), 3);
-        assert_eq!(d.frames()[0].duration_ms, 75);
-        assert_eq!(d.frames()[1].duration_ms, 150);
-        assert_eq!(d.frames()[2].duration_ms, 200);
-        assert_eq!(d.tags(), doc.tags());
-        assert_eq!(d.layer_count(), doc.layer_count());
-
-        // Verify linked cel sharing preserved across frames 0 and 1.
-        let r_lid = d.root_layers()[0];
-        let c0 = d.cel(r_lid, d.frames()[0].id).expect("f0 cel");
-        let c1 = d.cel(r_lid, d.frames()[1].id).expect("f1 linked cel");
-        assert_eq!(c0.data_id, c1.data_id, "linked cel must share CelDataId");
-        assert_eq!(c1.opacity, 120);
-
-        // Verify nested group & locked child attributes.
-        let d_grp = d.layer(d.root_layers()[1]).unwrap();
-        assert_eq!(d_grp.name(), "FX Group");
-        assert_eq!(d_grp.kind(), LayerKind::Group);
-        assert_eq!(d_grp.opacity(), 220);
-        assert_eq!(d_grp.children().len(), 1);
-        let d_child = d.layer(d_grp.children()[0]).unwrap();
-        assert_eq!(d_child.name(), "Glow");
-        assert_eq!(d_child.blend_mode(), BlendMode::Add);
-        assert_eq!(d_child.opacity(), 180);
-        assert!(!d_child.visible());
-        assert!(d_child.locked());
-
-        // Pixel-exact compositing parity across all frames.
-        for fi in 0..3 {
-            assert_eq!(
-                d.composite_frame_hash(fi).unwrap(),
-                doc.composite_frame_hash(fi).unwrap(),
-                "frame {fi} hash mismatch (compress={compress_cels})"
-            );
-        }
     }
 }
 
@@ -621,4 +617,117 @@ fn rejects_corrupt_zlib_and_invalid_layer_child_level() {
             context: "invalid_layer_child_level"
         })
     ));
+}
+
+#[test]
+fn blend_mode_wire_ids_legacy_group_flags_layer_uuids_and_raw_rgba_cel() {
+    // 1. Verify Aseprite spec wire IDs: 16 = Addition, 17 = Subtract; 14 (Color) & 15 (Luminosity) warn.
+    let l_add = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 0, 0, 16, 255, "AddLayer"),
+    );
+    let l_sub = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 0, 0, 17, 255, "SubLayer"),
+    );
+    let l_color = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 0, 0, 14, 255, "ColorLayer"),
+    );
+    let l_lum = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 0, 0, 15, 255, "LumLayer"),
+    );
+    // Raw RGBA32 1x1 cel on layer 0
+    let mut raw_cel = Vec::new();
+    raw_cel.extend_from_slice(&0u16.to_le_bytes());
+    raw_cel.extend_from_slice(&3i16.to_le_bytes());
+    raw_cel.extend_from_slice(&4i16.to_le_bytes());
+    raw_cel.push(255);
+    raw_cel.extend_from_slice(&0u16.to_le_bytes()); // raw cel (type 0)
+    raw_cel.extend_from_slice(&0i16.to_le_bytes());
+    raw_cel.extend_from_slice(&[0u8; 5]);
+    raw_cel.extend_from_slice(&1u16.to_le_bytes());
+    raw_cel.extend_from_slice(&1u16.to_le_bytes());
+    raw_cel.extend_from_slice(&[11, 22, 33, 255]);
+
+    let frame = build_frame(
+        100,
+        &[
+            l_add,
+            l_sub,
+            l_color,
+            l_lum,
+            build_chunk(CHUNK_CEL, &raw_cel),
+        ],
+    );
+    let bytes = build_aseprite_file(8, 8, 32, 0, &[frame]);
+    let out = decode_aseprite(&bytes, &AsepriteDecodeLimits::default()).unwrap();
+    let d = &out.document;
+    assert_eq!(
+        d.layer(d.root_layers()[0]).unwrap().blend_mode(),
+        BlendMode::Add
+    );
+    assert_eq!(
+        d.layer(d.root_layers()[1]).unwrap().blend_mode(),
+        BlendMode::Subtract
+    );
+    assert_eq!(
+        d.layer(d.root_layers()[2]).unwrap().blend_mode(),
+        BlendMode::Normal
+    );
+    assert_eq!(
+        d.layer(d.root_layers()[3]).unwrap().blend_mode(),
+        BlendMode::Normal
+    );
+    assert!(
+        out.warnings
+            .contains(&AsepriteWarning::UnsupportedBlendMode {
+                layer_index: 2,
+                blend_mode: 14,
+            })
+    );
+    assert!(
+        out.warnings
+            .contains(&AsepriteWarning::UnsupportedBlendMode {
+                layer_index: 3,
+                blend_mode: 15,
+            })
+    );
+
+    // 2. Legacy Aseprite (<1.3) group with header_flags=0x0001 (0x0002 unset) and raw_opacity=0
+    //    must decode to opacity=255 and BlendMode::Normal (not invisible!).
+    let legacy_grp = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 1, 0, 0, 0, "LegacyGroup"),
+    );
+    let child = build_chunk(
+        CHUNK_LAYER,
+        &layer_chunk_payload(0x0003, 0, 1, 0, 255, "Child"),
+    );
+    let f_legacy = build_frame(100, &[legacy_grp, child]);
+    let legacy_bytes = build_aseprite_file(8, 8, 32, 0, &[f_legacy]);
+    let legacy_out = decode_aseprite(&legacy_bytes, &AsepriteDecodeLimits::default()).unwrap();
+    let lg = legacy_out
+        .document
+        .layer(legacy_out.document.root_layers()[0])
+        .unwrap();
+    assert_eq!(lg.opacity(), 255);
+    assert_eq!(lg.blend_mode(), BlendMode::Normal);
+
+    // 3. Aseprite 1.3.13+ Layer UUID flag (0x0004) appends 16-byte UUID to every 0x2004 chunk.
+    let mut uuid_layer_p = layer_chunk_payload(0x0003, 0, 0, 16, 200, "WithUUID");
+    uuid_layer_p.extend_from_slice(&[0x55u8; 16]);
+    let f_uuid = build_frame(100, &[build_chunk(CHUNK_LAYER, &uuid_layer_p)]);
+    let mut uuid_bytes = build_aseprite_file(8, 8, 32, 0, &[f_uuid]);
+    // Set header flags = 0x0001 | 0x0002 | 0x0004 = 0x0007 (offset 14..18)
+    uuid_bytes[14..18].copy_from_slice(&7u32.to_le_bytes());
+    let uuid_out = decode_aseprite(&uuid_bytes, &AsepriteDecodeLimits::default()).unwrap();
+    let ul = uuid_out
+        .document
+        .layer(uuid_out.document.root_layers()[0])
+        .unwrap();
+    assert_eq!(ul.name(), "WithUUID");
+    assert_eq!(ul.blend_mode(), BlendMode::Add);
+    assert_eq!(ul.opacity(), 200);
 }

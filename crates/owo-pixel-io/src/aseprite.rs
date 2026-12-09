@@ -16,7 +16,7 @@ use owo_pixel_core::{
 
 use crate::{
     DEFAULT_MAX_DECOMPRESSED_CEL_BYTES, DEFAULT_MAX_FILE_BYTES, IoError, MAX_NAME_BYTES,
-    fs::read_bounded, write_atomic,
+    fs::read_bounded, opix::Reader, write_atomic,
 };
 
 /// Aseprite file header magic (`0xA5E0`).
@@ -24,33 +24,19 @@ pub const ASEPRITE_HEADER_MAGIC: u16 = 0xA5E0;
 /// Aseprite frame header magic (`0xF1FA`).
 pub const ASEPRITE_FRAME_MAGIC: u16 = 0xF1FA;
 
-/// Chunk type: Old palette (`0x0004`).
-pub const CHUNK_OLD_PALETTE_0004: u16 = 0x0004;
-/// Chunk type: Old palette (`0x0011`).
-pub const CHUNK_OLD_PALETTE_0011: u16 = 0x0011;
 /// Chunk type: Layer (`0x2004`).
 pub const CHUNK_LAYER: u16 = 0x2004;
 /// Chunk type: Cel (`0x2005`).
 pub const CHUNK_CEL: u16 = 0x2005;
-/// Chunk type: Cel Extra (`0x2006`).
-pub const CHUNK_CEL_EXTRA: u16 = 0x2006;
-/// Chunk type: Color Profile (`0x2007`).
-pub const CHUNK_COLOR_PROFILE: u16 = 0x2007;
-/// Chunk type: External Files (`0x2008`).
-pub const CHUNK_EXTERNAL_FILES: u16 = 0x2008;
-/// Chunk type: Mask (`0x2016`, deprecated).
-pub const CHUNK_MASK: u16 = 0x2016;
-/// Chunk type: Path (`0x2017`, unused).
-pub const CHUNK_PATH: u16 = 0x2017;
 /// Chunk type: Tags (`0x2018`).
 pub const CHUNK_TAGS: u16 = 0x2018;
 /// Chunk type: Palette (`0x2019`).
 pub const CHUNK_PALETTE: u16 = 0x2019;
-/// Chunk type: User Data (`0x2020`).
+/// Chunk type: User Data (`0x2020`, post-MVP warning).
 pub const CHUNK_USER_DATA: u16 = 0x2020;
-/// Chunk type: Slice (`0x2022`).
+/// Chunk type: Slice (`0x2022`, post-MVP warning).
 pub const CHUNK_SLICE: u16 = 0x2022;
-/// Chunk type: Tileset (`0x2023`).
+/// Chunk type: Tileset (`0x2023`, post-MVP warning).
 pub const CHUNK_TILESET: u16 = 0x2023;
 
 /// Default hard cap on chunks permitted in a single `.aseprite` frame.
@@ -64,6 +50,9 @@ const ASEPRITE_CHUNK_HEADER_LEN: usize = 6;
 const ASEPRITE_ZLIB_LEVEL: u8 = 6;
 
 const HEADER_FLAG_LAYER_OPACITY_VALID: u32 = 0x0001;
+const HEADER_FLAG_GROUP_BLEND_OPACITY_VALID: u32 = 0x0002;
+const HEADER_FLAG_LAYERS_HAVE_UUID: u32 = 0x0004;
+
 const LAYER_FLAG_VISIBLE: u16 = 0x0001;
 const LAYER_FLAG_EDITABLE: u16 = 0x0002;
 
@@ -136,31 +125,8 @@ pub struct AsepriteDecodeOutput {
     pub warnings: Vec<AsepriteWarning>,
 }
 
-/// Encoding options for `.aseprite` binary serialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AsepriteEncodeOptions {
-    /// When `true` (default), image cels are zlib-compressed (type `2`); when `false`, raw (type `0`).
-    pub compress_cels: bool,
-}
-
-impl Default for AsepriteEncodeOptions {
-    fn default() -> Self {
-        Self {
-            compress_cels: true,
-        }
-    }
-}
-
 /// Encode a [`Document`] into deterministic `.aseprite` binary bytes (zlib-compressed cels).
 pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, IoError> {
-    encode_aseprite_with_options(doc, &AsepriteEncodeOptions::default())
-}
-
-/// Encode a [`Document`] into deterministic `.aseprite` binary bytes using `options`.
-pub fn encode_aseprite_with_options(
-    doc: &Document,
-    options: &AsepriteEncodeOptions,
-) -> Result<Vec<u8>, IoError> {
     doc.validate_invariants()?;
 
     let frames = doc.frames();
@@ -215,12 +181,22 @@ pub fn encode_aseprite_with_options(
 
     // Reserve 128-byte header; file_size is backpatched after all frames are written.
     let mut out = Vec::with_capacity(ASEPRITE_HEADER_LEN + 256);
-    let transparent_index = palette.transparent_index().unwrap_or(0);
+    let transparent_index = match doc.color_mode() {
+        ColorMode::Rgba32 => 0,
+        ColorMode::Indexed4 | ColorMode::Indexed8 => {
+            palette.transparent_index().unwrap_or_else(|| {
+                (0u8..=255)
+                    .find(|&i| palette.is_transparent_index(i))
+                    .unwrap_or(0)
+            })
+        }
+    };
     let color_count = u16::try_from(palette.entries().len()).unwrap_or(0);
     let default_speed =
         u16::try_from(frames[0].duration_ms).map_err(|_| IoError::ExportValidation {
             reason: "aseprite_frame_duration_overflow",
         })?;
+    let header_flags = HEADER_FLAG_LAYER_OPACITY_VALID | HEADER_FLAG_GROUP_BLEND_OPACITY_VALID;
 
     out.extend_from_slice(&0u32.to_le_bytes()); // file_size placeholder
     out.extend_from_slice(&ASEPRITE_HEADER_MAGIC.to_le_bytes());
@@ -228,7 +204,7 @@ pub fn encode_aseprite_with_options(
     out.extend_from_slice(&doc.size().width().to_le_bytes());
     out.extend_from_slice(&doc.size().height().to_le_bytes());
     out.extend_from_slice(&bpp.to_le_bytes());
-    out.extend_from_slice(&HEADER_FLAG_LAYER_OPACITY_VALID.to_le_bytes());
+    out.extend_from_slice(&header_flags.to_le_bytes());
     out.extend_from_slice(&default_speed.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -307,13 +283,12 @@ pub fn encode_aseprite_with_options(
                     src_frame_idx,
                 )?);
             } else {
-                chunks.push(encode_image_cel_chunk(
+                chunks.push(encode_compressed_cel_chunk(
                     layer_idx_u16,
                     x,
                     y,
                     cel.opacity,
                     buf,
-                    options.compress_cels,
                 )?);
                 emitted_cels.insert((layer_idx_u16, cel.data_id), (frame_idx_u16, cel.x, cel.y));
             }
@@ -427,7 +402,11 @@ pub fn decode_aseprite(
         }
     };
 
-    let layer_opacity_valid = (header_flags & HEADER_FLAG_LAYER_OPACITY_VALID) != 0;
+    let layer_flags = LayerHeaderFlags {
+        opacity_valid: (header_flags & HEADER_FLAG_LAYER_OPACITY_VALID) != 0,
+        group_blend_opacity_valid: (header_flags & HEADER_FLAG_GROUP_BLEND_OPACITY_VALID) != 0,
+        layers_have_uuid: (header_flags & HEADER_FLAG_LAYERS_HAVE_UUID) != 0,
+    };
 
     let mut frame_durations: Vec<u32> = Vec::with_capacity(frame_count);
     let mut parsed_layers: Vec<ParsedLayer> = Vec::new();
@@ -535,7 +514,7 @@ pub fn decode_aseprite(
                     let layer = parse_layer_chunk(
                         payload,
                         parsed_layers.len(),
-                        layer_opacity_valid,
+                        layer_flags,
                         limits,
                         &mut warnings,
                     )?;
@@ -629,11 +608,14 @@ pub fn decode_aseprite(
     }
 
     // 3. Layers & group hierarchy (defer locked=true until cels are populated).
-    let placeholder_layer = doc.root_layers()[0];
+    let initial_layers: Vec<LayerId> = doc.root_layers().to_vec();
+    for lid in initial_layers {
+        doc.remove_layer(lid)?;
+    }
+
     let mut layer_ids: Vec<Option<LayerId>> = Vec::with_capacity(parsed_layers.len());
     let mut group_stack: Vec<LayerId> = Vec::new();
     let mut locked_layers: Vec<LayerId> = Vec::new();
-    let mut replaced_placeholder = false;
 
     for parsed in &parsed_layers {
         let level = usize::from(parsed.child_level);
@@ -650,12 +632,6 @@ pub fn decode_aseprite(
             continue;
         };
 
-        // Remove the default placeholder before adding the last layer if we are at capacity.
-        if !replaced_placeholder && doc.layer_count() >= limits.document.max_layers {
-            doc.remove_layer(placeholder_layer)?;
-            replaced_placeholder = true;
-        }
-
         let lid = doc.add_layer(parsed.name.clone(), kind, parent)?;
         doc.set_layer_visible(lid, parsed.visible)?;
         doc.set_layer_opacity(lid, parsed.opacity)?;
@@ -669,22 +645,19 @@ pub fn decode_aseprite(
         layer_ids.push(Some(lid));
     }
 
-    if !replaced_placeholder {
-        doc.remove_layer(placeholder_layer)?;
-    }
-
     // 4. Animation tags.
     for tag in parsed_tags {
         doc.add_tag(tag.name, tag.from_frame, tag.to_frame, tag.direction)?;
     }
 
-    // 5. Image cels first, recording non-empty status for linked-cel resolution.
+    // 5. Image cels first, moving buffers without cloning and recording non-empty status.
     let mut placed_image_non_empty: BTreeMap<(u16, usize), bool> = BTreeMap::new();
-    for (&(layer_idx, frame_idx), cel) in &parsed_cels {
+    for (&(layer_idx, frame_idx), cel) in &mut parsed_cels {
         let ParsedCel::Image {
             x,
             y,
             opacity,
+            cel_type,
             buffer,
         } = cel
         else {
@@ -700,12 +673,17 @@ pub fn decode_aseprite(
             warnings.push(AsepriteWarning::UnsupportedCelType {
                 frame_index: frame_idx,
                 layer_index: layer_idx,
-                cel_type: CEL_TYPE_RAW,
+                cel_type: *cel_type,
             });
             continue;
         };
+        let Some(buf) = buffer.take() else {
+            return Err(IoError::InvalidFormat {
+                context: "cel_buffer_already_consumed",
+            });
+        };
         let fid = frame_ids[frame_idx];
-        let placed = doc.put_cel(lid, fid, i32::from(*x), i32::from(*y), buffer.clone())?;
+        let placed = doc.put_cel(lid, fid, i32::from(*x), i32::from(*y), buf)?;
         if placed.is_some() {
             doc.set_cel_opacity(lid, fid, *opacity)?;
             placed_image_non_empty.insert((layer_idx, frame_idx), true);
@@ -831,6 +809,13 @@ impl SourceBpp {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LayerHeaderFlags {
+    opacity_valid: bool,
+    group_blend_opacity_valid: bool,
+    layers_have_uuid: bool,
+}
+
 struct ParsedLayer {
     name: String,
     kind: Option<LayerKind>,
@@ -853,7 +838,8 @@ enum ParsedCel {
         x: i16,
         y: i16,
         opacity: u8,
-        buffer: PixelBuffer,
+        cel_type: u16,
+        buffer: Option<PixelBuffer>,
     },
     Linked {
         opacity: u8,
@@ -864,7 +850,7 @@ enum ParsedCel {
 fn parse_layer_chunk(
     payload: &[u8],
     layer_index: usize,
-    layer_opacity_valid: bool,
+    header_flags: LayerHeaderFlags,
     limits: &AsepriteDecodeLimits,
     warnings: &mut Vec<AsepriteWarning>,
 ) -> Result<ParsedLayer, IoError> {
@@ -906,22 +892,38 @@ fn parse_layer_chunk(
         }
     };
 
+    if header_flags.layers_have_uuid {
+        let _uuid = r.read_bytes(16, "layer_uuid")?;
+    }
+
     if r.remaining() != 0 {
         return Err(IoError::InvalidFormat {
             context: "layer_chunk_trailing_bytes",
         });
     }
 
-    let blend_mode = match decode_blend_mode(raw_blend) {
-        Some(m) => m,
-        None => {
-            warnings.push(AsepriteWarning::UnsupportedBlendMode {
-                layer_index,
-                blend_mode: raw_blend,
-            });
-            BlendMode::Normal
-        }
-    };
+    // Legacy Aseprite (<1.3) omits flag 0x0002 and writes 0 for group opacity/blend mode.
+    let (opacity, blend_mode) =
+        if kind == Some(LayerKind::Group) && !header_flags.group_blend_opacity_valid {
+            (255, BlendMode::Normal)
+        } else {
+            let opacity = if header_flags.opacity_valid {
+                raw_opacity
+            } else {
+                255
+            };
+            let blend_mode = match decode_blend_mode(raw_blend) {
+                Some(m) => m,
+                None => {
+                    warnings.push(AsepriteWarning::UnsupportedBlendMode {
+                        layer_index,
+                        blend_mode: raw_blend,
+                    });
+                    BlendMode::Normal
+                }
+            };
+            (opacity, blend_mode)
+        };
 
     Ok(ParsedLayer {
         name,
@@ -929,11 +931,7 @@ fn parse_layer_chunk(
         child_level,
         visible: (flags & LAYER_FLAG_VISIBLE) != 0,
         locked: (flags & LAYER_FLAG_EDITABLE) == 0,
-        opacity: if layer_opacity_valid {
-            raw_opacity
-        } else {
-            255
-        },
+        opacity,
         blend_mode,
     })
 }
@@ -967,15 +965,23 @@ fn parse_cel_chunk(
         CEL_TYPE_RAW | CEL_TYPE_COMPRESSED => {
             let cw = r.read_u16("cel_width")?;
             let ch = r.read_u16("cel_height")?;
-            if cw == 0
-                || ch == 0
-                || cw > limits.document.max_width
-                || ch > limits.document.max_height
-            {
+            if cw == 0 || ch == 0 {
+                return Err(IoError::InvalidFormat {
+                    context: "aseprite_zero_cel_dimensions",
+                });
+            }
+            if cw > limits.document.max_width {
                 return Err(IoError::LimitExceeded {
-                    kind: "cel_dimensions",
-                    limit: usize::from(limits.document.max_width.max(limits.document.max_height)),
-                    requested: usize::from(cw.max(ch)),
+                    kind: "cel_width",
+                    limit: usize::from(limits.document.max_width),
+                    requested: usize::from(cw),
+                });
+            }
+            if ch > limits.document.max_height {
+                return Err(IoError::LimitExceeded {
+                    kind: "cel_height",
+                    limit: usize::from(limits.document.max_height),
+                    requested: usize::from(ch),
                 });
             }
 
@@ -1050,7 +1056,8 @@ fn parse_cel_chunk(
                     x,
                     y,
                     opacity,
-                    buffer,
+                    cel_type,
+                    buffer: Some(buffer),
                 },
             )))
         }
@@ -1212,31 +1219,17 @@ fn pixel_buffer_from_aseprite(
     raw: Vec<u8>,
 ) -> Result<PixelBuffer, IoError> {
     match source_bpp {
-        SourceBpp::Rgba32 => {
-            let mut buf = Rgba32Buffer::new_filled(width, height, Rgba8::TRANSPARENT)?;
-            for y in 0..height {
-                for x in 0..width {
-                    let off = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
-                    buf.set(
-                        x,
-                        y,
-                        Rgba8::new(raw[off], raw[off + 1], raw[off + 2], raw[off + 3]),
-                    )?;
-                }
-            }
-            Ok(PixelBuffer::Rgba32(buf))
-        }
+        SourceBpp::Rgba32 => Ok(PixelBuffer::Rgba32(Rgba32Buffer::from_raw(
+            width, height, raw,
+        )?)),
         SourceBpp::Grayscale16 => {
-            let mut buf = Rgba32Buffer::new_filled(width, height, Rgba8::TRANSPARENT)?;
-            for y in 0..height {
-                for x in 0..width {
-                    let off = (usize::from(y) * usize::from(width) + usize::from(x)) * 2;
-                    let v = raw[off];
-                    let a = raw[off + 1];
-                    buf.set(x, y, Rgba8::new(v, v, v, a))?;
-                }
+            let mut rgba = Vec::with_capacity(raw.len() * 2);
+            for &[v, a] in raw.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[v, v, v, a]);
             }
-            Ok(PixelBuffer::Rgba32(buf))
+            Ok(PixelBuffer::Rgba32(Rgba32Buffer::from_raw(
+                width, height, rgba,
+            )?))
         }
         SourceBpp::Indexed8 => {
             let mut buf = Indexed8Buffer::new_filled(width, height, 0)?;
@@ -1416,37 +1409,29 @@ fn encode_linked_cel_chunk(
     wrap_chunk(CHUNK_CEL, &p)
 }
 
-fn encode_image_cel_chunk(
+fn encode_compressed_cel_chunk(
     layer_index: u16,
     x: i16,
     y: i16,
     opacity: u8,
     buf: &PixelBuffer,
-    compress: bool,
 ) -> Result<Vec<u8>, IoError> {
     let w = buf.width();
     let h = buf.height();
     let raw = pixel_buffer_to_aseprite_bytes(buf)?;
-    let (cel_type, pixel_payload) = if compress {
-        (
-            CEL_TYPE_COMPRESSED,
-            miniz_oxide::deflate::compress_to_vec_zlib(&raw, ASEPRITE_ZLIB_LEVEL),
-        )
-    } else {
-        (CEL_TYPE_RAW, raw)
-    };
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, ASEPRITE_ZLIB_LEVEL);
 
-    let mut p = Vec::with_capacity(20 + pixel_payload.len());
+    let mut p = Vec::with_capacity(20 + compressed.len());
     p.extend_from_slice(&layer_index.to_le_bytes());
     p.extend_from_slice(&x.to_le_bytes());
     p.extend_from_slice(&y.to_le_bytes());
     p.push(opacity);
-    p.extend_from_slice(&cel_type.to_le_bytes());
+    p.extend_from_slice(&CEL_TYPE_COMPRESSED.to_le_bytes());
     p.extend_from_slice(&0i16.to_le_bytes()); // z-index
     p.extend_from_slice(&[0u8; 5]);
     p.extend_from_slice(&w.to_le_bytes());
     p.extend_from_slice(&h.to_le_bytes());
-    p.extend_from_slice(&pixel_payload);
+    p.extend_from_slice(&compressed);
     wrap_chunk(CHUNK_CEL, &p)
 }
 
@@ -1468,25 +1453,27 @@ fn pixel_buffer_to_aseprite_bytes(buf: &PixelBuffer) -> Result<Vec<u8>, IoError>
     }
 }
 
+/// Map core `BlendMode` to Aseprite `0x2004` Layer Chunk wire IDs (`ase-file-specs.md`).
 const fn encode_blend_mode(mode: BlendMode) -> u16 {
     match mode {
         BlendMode::Normal => 0,
         BlendMode::Multiply => 1,
         BlendMode::Screen => 2,
         BlendMode::Overlay => 3,
-        BlendMode::Add => 14,
-        BlendMode::Subtract => 15,
+        BlendMode::Add => 16,
+        BlendMode::Subtract => 17,
     }
 }
 
+/// Map Aseprite `0x2004` Layer Chunk wire IDs to core `BlendMode`.
 const fn decode_blend_mode(raw: u16) -> Option<BlendMode> {
     match raw {
         0 => Some(BlendMode::Normal),
         1 => Some(BlendMode::Multiply),
         2 => Some(BlendMode::Screen),
         3 => Some(BlendMode::Overlay),
-        14 => Some(BlendMode::Add),
-        15 => Some(BlendMode::Subtract),
+        16 => Some(BlendMode::Add),
+        17 => Some(BlendMode::Subtract),
         _ => None,
     }
 }
@@ -1503,51 +1490,4 @@ fn read_aseprite_string(r: &mut Reader<'_>, context: &'static str) -> Result<Str
     let bytes = r.read_bytes(len, context)?;
     let s = core::str::from_utf8(bytes).map_err(|_| IoError::InvalidUtf8 { context })?;
     Ok(s.to_owned())
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn read_bytes(&mut self, len: usize, context: &'static str) -> Result<&'a [u8], IoError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(IoError::Truncated { context })?;
-        if end > self.bytes.len() {
-            return Err(IoError::Truncated { context });
-        }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self, context: &'static str) -> Result<u8, IoError> {
-        Ok(self.read_bytes(1, context)?[0])
-    }
-
-    fn read_u16(&mut self, context: &'static str) -> Result<u16, IoError> {
-        let b = self.read_bytes(2, context)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_i16(&mut self, context: &'static str) -> Result<i16, IoError> {
-        let b = self.read_bytes(2, context)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_u32(&mut self, context: &'static str) -> Result<u32, IoError> {
-        let b = self.read_bytes(4, context)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
 }

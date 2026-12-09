@@ -12,13 +12,32 @@ use owo_pixel_io::{
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn scratch_dir(label: &str) -> PathBuf {
-    let base = Path::new("/Volumes/Tabletop/.tmp/owo-pixel-test-aseprite");
-    let pid = std::process::id();
-    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = base.join(format!("{label}-{pid}-{seq}"));
-    fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let tabletop_tmp = Path::new("/Volumes/Tabletop/.tmp");
+        let base = if tabletop_tmp.is_dir() {
+            tabletop_tmp.join("owo-pixel-test-aseprite")
+        } else {
+            std::env::temp_dir().join("owo-pixel-test-aseprite")
+        };
+        let pid = std::process::id();
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{label}-{pid}-{seq}"));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -126,7 +145,8 @@ fn roundtrip_aseprite_to_opix_to_aseprite_preserves_layers_linked_cels_tags_and_
 
 #[test]
 fn confined_atomic_disk_save_and_load_reject_traversal_nul_and_symlinks() {
-    let root = scratch_dir("confined");
+    let root_guard = ScratchDir::new("confined");
+    let root = root_guard.path();
     let subdir = root.join("sprites");
     fs::create_dir_all(&subdir).unwrap();
 
@@ -137,8 +157,8 @@ fn confined_atomic_disk_save_and_load_reject_traversal_nul_and_symlinks() {
         .unwrap();
 
     let target = subdir.join("hero.aseprite");
-    save_aseprite_atomic(&target, &doc, Some(&root)).expect("confined save");
-    let loaded = load_aseprite(&target, &AsepriteDecodeLimits::default(), Some(&root))
+    save_aseprite_atomic(&target, &doc, Some(root)).expect("confined save");
+    let loaded = load_aseprite(&target, &AsepriteDecodeLimits::default(), Some(root))
         .expect("confined load");
     assert_eq!(
         loaded.document.composite_frame_hash(0).unwrap(),
@@ -148,18 +168,18 @@ fn confined_atomic_disk_save_and_load_reject_traversal_nul_and_symlinks() {
     // Reject parent traversal `..`
     let traversal = root.join("sprites/../escape.aseprite");
     assert!(matches!(
-        save_aseprite_atomic(&traversal, &doc, Some(&root)),
+        save_aseprite_atomic(&traversal, &doc, Some(root)),
         Err(IoError::PathRejected { .. })
     ));
     assert!(matches!(
-        load_aseprite(&traversal, &AsepriteDecodeLimits::default(), Some(&root)),
+        load_aseprite(&traversal, &AsepriteDecodeLimits::default(), Some(root)),
         Err(IoError::PathRejected { .. })
     ));
 
     // Reject NUL byte in path
     let nul_path = Path::new("bad\0name.aseprite");
     assert!(matches!(
-        save_aseprite_atomic(nul_path, &doc, Some(&root)),
+        save_aseprite_atomic(nul_path, &doc, Some(root)),
         Err(IoError::PathRejected {
             reason: "nul_byte_in_path"
         })
@@ -169,22 +189,20 @@ fn confined_atomic_disk_save_and_load_reject_traversal_nul_and_symlinks() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let outside = scratch_dir("outside");
-        let outside_file = outside.join("secret.aseprite");
+        let outside = ScratchDir::new("outside");
+        let outside_file = outside.path().join("secret.aseprite");
         save_aseprite_atomic(&outside_file, &doc, None).unwrap();
 
         let link_file = root.join("link.aseprite");
         symlink(&outside_file, &link_file).unwrap();
         assert!(matches!(
-            load_aseprite(&link_file, &AsepriteDecodeLimits::default(), Some(&root)),
+            load_aseprite(&link_file, &AsepriteDecodeLimits::default(), Some(root)),
             Err(IoError::PathRejected { .. })
         ));
         assert!(matches!(
-            save_aseprite_atomic(&link_file, &doc, Some(&root)),
+            save_aseprite_atomic(&link_file, &doc, Some(root)),
             Err(IoError::PathRejected { .. })
         ));
-
-        let _ = fs::remove_dir_all(&outside);
     }
 
     // Reject oversized file before reading into memory
@@ -193,12 +211,10 @@ fn confined_atomic_disk_save_and_load_reject_traversal_nul_and_symlinks() {
         ..AsepriteDecodeLimits::default()
     };
     assert!(matches!(
-        load_aseprite(&target, &tiny_limit, Some(&root)),
+        load_aseprite(&target, &tiny_limit, Some(root)),
         Err(IoError::LimitExceeded {
             kind: "file_bytes",
             ..
         })
     ));
-
-    let _ = fs::remove_dir_all(&root);
 }
