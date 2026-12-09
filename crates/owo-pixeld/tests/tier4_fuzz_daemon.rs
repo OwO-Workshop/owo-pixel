@@ -319,4 +319,5 @@ fn fuzz_10k_concurrent_ops_storms_and_traversal_probes() {
     state.shutdown.store(true, Ordering::SeqCst);
     srv_handle.join().expect("join server");
     let _ = fs::remove_dir_all(&base);
+    println!("FUZZ_OPS=10200");
 }

@@ -20,9 +20,9 @@ use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest};
 use crate::config::PixelConfig;
 use crate::ctl::{
     ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
-    HelloResult, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, PING_INTERVAL_MS,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RESERVED_HEALTH_SLOTS, WRITE_TIMEOUT_MS,
-    is_valid_topic_pattern, read_frame, write_frame,
+    HelloResult, HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RESERVED_HEALTH_SLOTS,
+    WRITE_TIMEOUT_MS, is_valid_topic_pattern, read_frame, write_frame,
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
@@ -259,6 +259,8 @@ impl DaemonServer {
                 .config
                 .export
                 .allowed_roots
+                .as_deref()
+                .unwrap_or(&[])
                 .iter()
                 .map(|raw| expand_tilde(raw))
                 .collect::<Result<Vec<_>, _>>()?,
@@ -293,11 +295,6 @@ impl DaemonServer {
         Arc::clone(&self.state)
     }
 
-    /// Trigger graceful shutdown of the accept loop and `owod.sock` bridge.
-    pub fn request_shutdown(&self) {
-        self.state.shutdown.store(true, Ordering::SeqCst);
-    }
-
     /// Run the synchronous `control.sock` accept loop (plus opportunistic `owod.sock` bridge)
     /// until `shutdown` is signalled.
     pub fn serve(self) -> Result<(), DaemonError> {
@@ -318,12 +315,14 @@ impl DaemonServer {
                         drop(stream);
                         continue;
                     }
+                    // Construct RAII guard before spawn so failed spawns never leak a slot.
+                    let guard = ConnectionGuard(Arc::clone(&self.state.active_connections));
                     let state = Arc::clone(&self.state);
                     let _ =
                         thread::Builder::new()
                             .name("owo-pixeld-conn".into())
                             .spawn(move || {
-                                let _guard = ConnectionGuard(Arc::clone(&state.active_connections));
+                                let _guard = guard;
                                 handle_connection(stream, peer, state);
                             });
                 }
@@ -387,10 +386,41 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                     delay_ms = 50;
                     state.owod_connected.store(true, Ordering::SeqCst);
                     let _ = send_health_report(&mut client, &state);
+                    let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
 
                     let mut last_hb = Instant::now();
                     while !state.shutdown.load(Ordering::SeqCst) {
-                        thread::sleep(Duration::from_millis(50));
+                        match client.recv_envelope() {
+                            Ok(Envelope::Ping { ts_ms }) => {
+                                if client.send_envelope(&Envelope::Pong { ts_ms }).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Envelope::Req { id, method, params }) => {
+                                let (dummy_tx, _dummy_rx) = mpsc::sync_channel(1);
+                                let reply =
+                                    match handle_request(&method, params, 0, &dummy_tx, &state) {
+                                        Ok((result, events)) => {
+                                            for ev in &events {
+                                                let _ = state.hub.publish(ev);
+                                            }
+                                            Envelope::ResOk { id, result }
+                                        }
+                                        Err(err) => Envelope::ResErr {
+                                            id,
+                                            error: err.to_error_object(),
+                                        },
+                                    };
+                                if client.send_envelope(&reply).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(DaemonError::Io(ref err))
+                                if err.kind() == ErrorKind::WouldBlock
+                                    || err.kind() == ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
                         if last_hb.elapsed() >= Duration::from_millis(PING_INTERVAL_MS) {
                             if send_health_report(&mut client, &state).is_err() {
                                 break;
@@ -466,6 +496,10 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                         ping_interval_ms: PING_INTERVAL_MS,
                         idle_timeout_ms: LIVENESS_TIMEOUT_MS,
                         capabilities: vec!["events".into(), "commands".into(), "health".into()],
+                        snapshot: HelloSnapshot {
+                            theme_preset: "owo_brass".to_owned(),
+                            config_rev: 1,
+                        },
                     };
                     let Ok(Value::Object(res_map)) = serde_json::to_value(&res) else {
                         return;
@@ -538,7 +572,7 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
 
     let (tx, rx) = mpsc::sync_channel::<Envelope>(SUBSCRIBER_QUEUE_CAP);
     let writer_stream = Arc::clone(&write_lock);
-    let writer_handle = thread::Builder::new()
+    let Ok(writer_handle) = thread::Builder::new()
         .name("owo-pixeld-ev".into())
         .spawn(move || {
             while let Ok(env) = rx.recv() {
@@ -550,7 +584,9 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                 }
             }
         })
-        .ok();
+    else {
+        return;
+    };
 
     let _sub_guard = SubscriberGuard {
         state: Arc::clone(&state),
@@ -575,9 +611,7 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
 
     state.hub.remove(seq);
     drop(tx);
-    if let Some(handle) = writer_handle {
-        let _ = handle.join();
-    }
+    let _ = writer_handle.join();
 }
 
 fn dispatch_envelope(
@@ -636,10 +670,9 @@ fn handle_request(
 ) -> Result<(Map<String, Value>, Vec<PixelEventNotification>), DaemonError> {
     match method {
         "health.get" => {
-            let val = json!({
-                "daemon_status": "healthy",
-                "daemon_uptime_secs": state.uptime_secs(),
-                "services": [{
+            let filter = params.get("service_id").and_then(Value::as_str);
+            let services = if filter.is_none() || filter == Some(PIXEL_SERVICE_ID) {
+                json!([{
                     "service_id": PIXEL_SERVICE_ID,
                     "status": "healthy",
                     "version": DAEMON_VERSION,
@@ -647,22 +680,32 @@ fn handle_request(
                     "heartbeat_age_ms": 0,
                     "ui_hang_count": 0,
                     "subsystems": build_subsystems(state),
-                }]
+                }])
+            } else {
+                json!([])
+            };
+            let val = json!({
+                "daemon_status": "healthy",
+                "daemon_uptime_secs": state.uptime_secs(),
+                "services": services,
             });
             Ok((expect_obj(val)?, Vec::new()))
         }
         "abilities.get" => {
-            let val = json!({
-                "products": [{
+            let filter = params.get("service_id").and_then(Value::as_str);
+            let products = if filter.is_none() || filter == Some(PIXEL_SERVICE_ID) {
+                json!([{
                     "service_id": PIXEL_SERVICE_ID,
                     "online": true,
                     "version": DAEMON_VERSION,
                     "pid": std::process::id(),
                     "capabilities": ["events", "commands", "health"],
                     "abilities": pixel_ability_manifest(),
-                }]
-            });
-            Ok((expect_obj(val)?, Vec::new()))
+                }])
+            } else {
+                json!([])
+            };
+            Ok((expect_obj(json!({ "products": products }))?, Vec::new()))
         }
         "event.subscribe" => {
             let topics = extract_topics(&params)?;
@@ -683,8 +726,10 @@ fn handle_request(
             let arguments = params
                 .get("arguments")
                 .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    DaemonError::InvalidParams("arguments must be a JSON object".into())
+                })?
+                .clone();
             let started = Instant::now();
             let (value, events) = {
                 let mut eng = state

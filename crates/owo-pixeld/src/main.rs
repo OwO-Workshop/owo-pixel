@@ -11,17 +11,15 @@ use std::process::ExitCode;
 use owo_pixel_io::OPIX_FORMAT_VERSION;
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::paths::{
-    default_config_path, default_control_socket_path, default_state_dir,
-    reject_traversal_or_control, resolve_workspace_path,
+    default_config_path, default_control_socket_path, default_state_dir, expand_tilde,
+    reject_traversal_or_control,
 };
-use owo_pixeld::takeover::HumanTakeoverLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Version,
     Help,
     ValidateConfig(Option<PathBuf>),
-    ProbeReject(String),
     Serve {
         config_path: Option<PathBuf>,
         socket_override: Option<PathBuf>,
@@ -94,15 +92,6 @@ where
                 state_dir_override = Some(PathBuf::from(val));
                 saw_serve_flag = true;
             }
-            "--probe-reject" => {
-                let kind = args.next().ok_or("--probe-reject requires a probe name")?;
-                if let Some(extra) = args.next() {
-                    return Err(format!(
-                        "unexpected extra argument '{extra}' after '{kind}'"
-                    ));
-                }
-                return Ok(Command::ProbeReject(kind));
-            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -132,86 +121,41 @@ fn usage() {
     );
 }
 
-/// Self-contained fail-closed security boundary probes (exit non-zero when rejection succeeds).
-fn run_probe_reject(kind: &str) -> ExitCode {
-    use owo_pixel_core::ActorId;
-
-    match kind {
-        "agent-write-under-takeover" => {
-            let mut lock = HumanTakeoverLock::new(30, true);
-            if lock.engage(&ActorId::Human, 1_000, "pointer_down").is_err() {
-                eprintln!("unexpected error engaging lock");
-                return ExitCode::from(3);
-            }
-            let agent = match ActorId::agent("mcp-probe") {
-                Ok(a) => a,
-                Err(err) => {
-                    eprintln!("unexpected actor error: {err:?}");
-                    return ExitCode::from(3);
-                }
-            };
-            match lock.check_write_allowed(&agent, 1_500) {
-                Err(err) => {
-                    eprintln!("rejected [{}]: {err}", err.code());
-                    ExitCode::FAILURE
-                }
-                Ok(()) => ExitCode::SUCCESS,
-            }
-        }
-        "agent-release-takeover" => {
-            let mut lock = HumanTakeoverLock::new(30, true);
-            let _ = lock.engage(&ActorId::Human, 1_000, "pointer_down");
-            let agent = match ActorId::agent("mcp-probe") {
-                Ok(a) => a,
-                Err(err) => {
-                    eprintln!("unexpected actor error: {err:?}");
-                    return ExitCode::from(3);
-                }
-            };
-            match lock.release(&agent, 1_500) {
-                Err(err) => {
-                    eprintln!("rejected [{}]: {err}", err.code());
-                    ExitCode::FAILURE
-                }
-                Ok(_) => ExitCode::SUCCESS,
-            }
-        }
-        "oversized-frame" => {
-            #[cfg(unix)]
-            {
-                let oversized = (owo_pixeld::ctl::MAX_FRAME_BYTES as u32) + 1;
-                match owo_pixeld::ctl::validate_frame_len(
-                    oversized,
-                    owo_pixeld::ctl::MAX_FRAME_BYTES,
-                ) {
-                    Err(err) => {
-                        eprintln!("rejected [FRAME_TOO_LARGE]: {err}");
-                        ExitCode::FAILURE
-                    }
-                    Ok(_) => ExitCode::SUCCESS,
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                eprintln!("rejected [FRAME_TOO_LARGE]: unsupported platform");
-                ExitCode::FAILURE
-            }
-        }
-        "path-traversal" => {
-            let roots = vec![PathBuf::from("/tmp")];
-            match resolve_workspace_path(&roots, std::path::Path::new("../etc/passwd")) {
-                Err(err) => {
-                    eprintln!("rejected [{}]: {err}", err.code());
-                    ExitCode::FAILURE
-                }
-                Ok(_) => ExitCode::SUCCESS,
-            }
-        }
-        other => {
-            eprintln!("owo-pixeld: unknown probe '{other}'");
-            ExitCode::from(2)
-        }
+/// Resolve `control.sock` precedence: `--socket` -> `config.control_socket_path` -> default.
+fn resolve_control_socket(
+    socket_override: Option<PathBuf>,
+    config: &PixelConfig,
+) -> Result<PathBuf, owo_pixeld::error::DaemonError> {
+    if let Some(p) = socket_override {
+        reject_traversal_or_control(&p)?;
+        return Ok(p);
     }
+    if let Some(ref cfg_sock) = config.control_socket_path {
+        return expand_tilde(cfg_sock);
+    }
+    default_control_socket_path()
+}
+
+/// Resolve `owod.sock` precedence per `SPEC.md` §2.1: `--owod-socket` -> `$OWO_CTL_SOCK` ->
+/// `$OWO_RUNTIME_DIR/owod.sock` -> default.
+#[cfg(unix)]
+fn resolve_owod_socket(owod_override: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = owod_override {
+        return reject_traversal_or_control(&p).ok().map(|()| p);
+    }
+    if let Ok(env_sock) = std::env::var("OWO_CTL_SOCK")
+        && !env_sock.is_empty()
+    {
+        let p = PathBuf::from(env_sock);
+        return reject_traversal_or_control(&p).ok().map(|()| p);
+    }
+    if let Ok(rt_dir) = std::env::var("OWO_RUNTIME_DIR")
+        && !rt_dir.is_empty()
+    {
+        let p = PathBuf::from(rt_dir).join("owod.sock");
+        return reject_traversal_or_control(&p).ok().map(|()| p);
+    }
+    expand_tilde("~/Library/Application Support/owo/owod.sock").ok()
 }
 
 fn main() -> ExitCode {
@@ -224,7 +168,6 @@ fn main() -> ExitCode {
             usage();
             ExitCode::SUCCESS
         }
-        Ok(Command::ProbeReject(kind)) => run_probe_reject(&kind),
         Ok(Command::ValidateConfig(cfg_override)) => {
             let path = match cfg_override {
                 Some(p) => {
@@ -282,7 +225,6 @@ fn serve_daemon(
     standalone: bool,
 ) -> ExitCode {
     use owo_pixeld::control::{DaemonOptions, DaemonServer};
-    use owo_pixeld::paths::expand_tilde;
 
     let cfg_path = match config_path {
         Some(p) => {
@@ -308,7 +250,13 @@ fn serve_daemon(
         }
     };
     let state_dir = match state_dir_override {
-        Some(d) => d,
+        Some(d) => {
+            if let Err(err) = reject_traversal_or_control(&d) {
+                eprintln!("owo-pixeld [{}]: {err}", err.code());
+                return ExitCode::FAILURE;
+            }
+            d
+        }
         None => match default_state_dir() {
             Ok(d) => d,
             Err(err) => {
@@ -317,20 +265,17 @@ fn serve_daemon(
             }
         },
     };
-    let control_socket_path = match socket_override {
-        Some(p) => p,
-        None => match default_control_socket_path() {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
-                return ExitCode::FAILURE;
-            }
-        },
+    let control_socket_path = match resolve_control_socket(socket_override, &config) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            return ExitCode::FAILURE;
+        }
     };
     let owod_socket_path = if standalone {
         None
     } else {
-        owod_override.or_else(|| expand_tilde("~/Library/Application Support/owo/owod.sock").ok())
+        resolve_owod_socket(owod_override)
     };
 
     let opts = DaemonOptions {
@@ -379,6 +324,24 @@ mod tests {
         assert!(run_parse(&["--bogus"]).is_err());
         assert!(run_parse(&["--version", "--bogus"]).is_err());
         assert!(run_parse(&["--help", "extra"]).is_err());
+    }
+
+    #[test]
+    fn control_socket_uses_config_when_cli_flag_omitted() {
+        let cfg = PixelConfig {
+            control_socket_path: Some("/tmp/custom-pixel.sock".into()),
+            ..PixelConfig::default()
+        };
+        assert_eq!(
+            resolve_control_socket(None, &cfg).expect("resolve from config"),
+            PathBuf::from("/tmp/custom-pixel.sock")
+        );
+        assert_eq!(
+            resolve_control_socket(Some(PathBuf::from("/tmp/cli.sock")), &cfg)
+                .expect("cli overrides config"),
+            PathBuf::from("/tmp/cli.sock")
+        );
+        assert!(resolve_control_socket(Some(PathBuf::from("../escape.sock")), &cfg).is_err());
     }
 
     #[test]

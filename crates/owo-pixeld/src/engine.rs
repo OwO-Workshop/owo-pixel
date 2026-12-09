@@ -15,6 +15,7 @@ use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::abilities::{TOPIC_DIRTY_RECT, TOPIC_DOC_CHANGED, TOPIC_LOCK_CHANGED};
 use crate::config::PixelConfig;
 use crate::error::DaemonError;
 use crate::paths::resolve_workspace_path;
@@ -26,6 +27,8 @@ pub const MAX_OPEN_DOCUMENTS: usize = 64;
 pub const MAX_BATCH_EDITS: usize = 4_096;
 /// Maximum event payload bytes (`SPEC.md` §6.7: `4 KiB`).
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length for user-supplied batch labels and takeover reasons.
+pub const MAX_LABEL_OR_REASON_BYTES: usize = 128;
 
 /// JSON-serializable dirty rectangle for `owo ui pixel` Canvas2D live mirroring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +124,7 @@ impl PixelEngine {
     /// Construct a new engine from validated [`PixelConfig`] and resolved workspace roots.
     pub fn new(config: PixelConfig, allowed_roots: Vec<PathBuf>) -> Result<Self, DaemonError> {
         config.validate()?;
-        let takeover = HumanTakeoverLock::new(
-            config.takeover_lock.idle_release_secs,
-            config.takeover_lock.engage_on_pointer_down,
-        );
+        let takeover = HumanTakeoverLock::new(config.takeover_lock.idle_release_secs);
         Ok(Self {
             config,
             allowed_roots,
@@ -133,11 +133,6 @@ impl PixelEngine {
             next_doc_seq: 1,
             event_seq: 1,
         })
-    }
-
-    #[must_use]
-    pub const fn config(&self) -> &PixelConfig {
-        &self.config
     }
 
     #[must_use]
@@ -181,8 +176,8 @@ impl PixelEngine {
             "pixel.frame_mutate" => self.cmd_frame_mutate(args, now_ms),
             "pixel.palette_set" => self.cmd_palette_set(args, now_ms),
             "pixel.noise_generate" => self.cmd_noise_generate(args, now_ms),
-            "pixel.undo" => self.cmd_undo(args, now_ms),
-            "pixel.redo" => self.cmd_redo(args, now_ms),
+            "pixel.undo" => self.cmd_undo_redo(args, now_ms, false),
+            "pixel.redo" => self.cmd_undo_redo(args, now_ms, true),
             "pixel.export_workspace" => self.cmd_export_workspace(args, now_ms),
             other => Err(DaemonError::MethodNotFound(other.to_owned())),
         }
@@ -265,7 +260,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
 
         if self.docs.len() >= MAX_OPEN_DOCUMENTS {
@@ -311,7 +306,7 @@ impl PixelEngine {
 
         self.docs.insert(doc_id.clone(), bus);
         let notif = PixelEventNotification {
-            topic: "pixel.doc.changed".to_owned(),
+            topic: TOPIC_DOC_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: Some(doc_id.clone()),
             revision: 0,
@@ -425,7 +420,7 @@ impl PixelEngine {
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
         let doc_id = req_str(args, "doc_id")?;
         let bus = self.get_doc(doc_id)?;
-        let frame_index = args.get("frame_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let frame_index = req_u32_default(args, "frame_index", 0)? as usize;
         let doc = bus.doc();
         let frame = doc.frames().get(frame_index).ok_or_else(|| {
             DaemonError::InvalidParams(format!("frame_index {frame_index} out of bounds"))
@@ -502,14 +497,11 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, false)?;
-        let reason = args
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("pointer_down");
-        let status = self.takeover.engage(&actor, now_ms, reason)?;
+        let actor = parse_actor(args)?;
+        let reason = optional_bounded_str(args, "reason", "pointer_down")?;
+        let status = self.takeover.engage(&actor, now_ms, &reason)?;
         let notif = PixelEventNotification {
-            topic: "pixel.lock.changed".to_owned(),
+            topic: TOPIC_LOCK_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: None,
             revision: 0,
@@ -519,7 +511,7 @@ impl PixelEngine {
             layer_id: None,
             frame_id: None,
             kind: "takeover_engaged".to_owned(),
-            label: Some(reason.to_owned()),
+            label: Some(reason),
             takeover_active: Some(true),
         };
         Ok((
@@ -535,10 +527,10 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, false)?;
+        let actor = parse_actor(args)?;
         let status = self.takeover.release(&actor, now_ms)?;
         let notif = PixelEventNotification {
-            topic: "pixel.lock.changed".to_owned(),
+            topic: TOPIC_LOCK_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: None,
             revision: 0,
@@ -564,15 +556,11 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
 
         let doc_id = req_str(args, "doc_id")?.to_owned();
-        let label = args
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("paint_batch")
-            .to_owned();
+        let label = optional_bounded_str(args, "label", "paint_batch")?;
         let layer_id = LayerId(req_u32_default(args, "layer_id", 1)?);
         let frame_id = FrameId(req_u32_default(args, "frame_id", 1)?);
 
@@ -649,7 +637,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let op = req_str(args, "op")?;
@@ -710,7 +698,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let op = req_str(args, "op")?;
@@ -754,7 +742,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let index = req_u8(args, "index")?;
@@ -776,7 +764,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let preset_str = req_str(args, "preset")?;
@@ -856,47 +844,26 @@ impl PixelEngine {
         ))
     }
 
-    fn cmd_undo(
+    fn cmd_undo_redo(
         &mut self,
         args: &Map<String, Value>,
         now_ms: u64,
+        is_redo: bool,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let bus = self.get_doc_mut(&doc_id)?;
-        let ev = bus.undo(actor)?;
+        let ev = if is_redo {
+            bus.redo(actor)?
+        } else {
+            bus.undo(actor)?
+        };
         let revision = bus.revision();
         let undo_len = bus.undo_len();
         let redo_len = bus.redo_len();
-        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some("undo".into()));
-
-        Ok((
-            json!({
-                "doc_id": doc_id,
-                "revision": revision,
-                "undo_len": undo_len,
-                "redo_len": redo_len,
-                "dirty_rect": ev.dirty_rect.map(DirtyRectJson::from),
-            }),
-            vec![notif],
-        ))
-    }
-
-    fn cmd_redo(
-        &mut self,
-        args: &Map<String, Value>,
-        now_ms: u64,
-    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
-        self.takeover.check_write_allowed(&actor, now_ms)?;
-        let doc_id = req_str(args, "doc_id")?.to_owned();
-        let bus = self.get_doc_mut(&doc_id)?;
-        let ev = bus.redo(actor)?;
-        let revision = bus.revision();
-        let undo_len = bus.undo_len();
-        let redo_len = bus.redo_len();
-        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some("redo".into()));
+        let label = if is_redo { "redo" } else { "undo" };
+        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some(label.into()));
 
         Ok((
             json!({
@@ -915,7 +882,7 @@ impl PixelEngine {
         args: &Map<String, Value>,
         now_ms: u64,
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
-        let actor = parse_actor(args, true)?;
+        let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let raw_path = req_str(args, "path")?;
@@ -950,7 +917,7 @@ impl PixelEngine {
         }
 
         let notif = PixelEventNotification {
-            topic: "pixel.doc.changed".to_owned(),
+            topic: TOPIC_DOC_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: Some(doc_id.clone()),
             revision,
@@ -992,7 +959,7 @@ impl PixelEngine {
             PixelEventKind::Redone { .. } => "redone",
         };
         PixelEventNotification {
-            topic: "pixel.dirty_rect".to_owned(),
+            topic: TOPIC_DIRTY_RECT.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: Some(doc_id.to_owned()),
             revision: ev.revision,
@@ -1034,21 +1001,44 @@ fn validate_doc_id(id: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn parse_actor(args: &Map<String, Value>, default_agent: bool) -> Result<ActorId, DaemonError> {
-    match args.get("actor").and_then(Value::as_str) {
-        None => {
-            if default_agent {
-                Ok(ActorId::agent("default")?)
-            } else {
+/// Fail-closed actor parser: rejects non-string values and defaults omitted `actor` to agent.
+fn parse_actor(args: &Map<String, Value>) -> Result<ActorId, DaemonError> {
+    match args.get("actor") {
+        None => Ok(ActorId::agent("default")?),
+        Some(Value::String(raw)) => {
+            if raw == "human" {
                 Ok(ActorId::Human)
+            } else {
+                let session = raw.strip_prefix("agent:").unwrap_or(raw);
+                Ok(ActorId::agent(session)?)
             }
         }
-        Some("human") => Ok(ActorId::Human),
-        Some(raw) => {
-            let session = raw.strip_prefix("agent:").unwrap_or(raw);
-            Ok(ActorId::agent(session)?)
-        }
+        Some(_) => Err(DaemonError::InvalidParams(
+            "actor must be a string ('human' or 'agent:<id>')".into(),
+        )),
     }
+}
+
+fn optional_bounded_str(
+    args: &Map<String, Value>,
+    key: &str,
+    default: &str,
+) -> Result<String, DaemonError> {
+    let val = match args.get(key) {
+        None => return Ok(default.to_owned()),
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(DaemonError::InvalidParams(format!(
+                "{key} must be a string"
+            )));
+        }
+    };
+    if val.len() > MAX_LABEL_OR_REASON_BYTES || val.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(DaemonError::InvalidParams(format!(
+            "{key} must be <= {MAX_LABEL_OR_REASON_BYTES} bytes with no ASCII control characters"
+        )));
+    }
+    Ok(val.clone())
 }
 
 fn format_actor(actor: &ActorId) -> String {

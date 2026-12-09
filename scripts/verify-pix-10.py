@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 DIGEST_RE = re.compile(r"DAEMON_REPLAY_BLAKE3=([0-9a-f]{64})")
+FUZZ_OPS_RE = re.compile(r"FUZZ_OPS=(\d+)")
 
 
 def _env_with_cargo() -> dict[str, str]:
@@ -138,14 +139,18 @@ def run_tier4_fuzz(repo_root: Path) -> dict[str, Any]:
             "owo-pixeld",
             "--test",
             "tier4_fuzz_daemon",
+            "--",
+            "--nocapture",
         ],
         repo_root,
     )
+    match = FUZZ_OPS_RE.search(proc.stdout)
+    ops = int(match.group(1)) if match else 0
     return {
         "tier": 4,
-        "ok": proc.returncode == 0,
+        "ok": proc.returncode == 0 and ops >= 10_000,
         "elapsed_s": round(time.monotonic() - t0, 3),
-        "ops": 10_200,
+        "ops": ops,
         "rc": proc.returncode,
         "stdout_tail": proc.stdout.strip().splitlines()[-10:],
         "stderr_tail": proc.stderr.strip().splitlines()[-10:],

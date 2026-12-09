@@ -102,7 +102,18 @@ pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, DaemonError> {
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)?;
+            }
         }
         Err(err) => return Err(DaemonError::Io(err)),
     }
@@ -151,6 +162,9 @@ pub fn resolve_workspace_path(
                     return Err(DaemonError::PathRejected { reason });
                 }
                 last_reason = reason;
+            }
+            Err(owo_pixel_io::IoError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {
+                continue;
             }
             Err(other) => return Err(DaemonError::from(other)),
         }

@@ -17,9 +17,9 @@ use std::time::Duration;
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer, write_raw_frame};
 use owo_pixeld::ctl::{
-    ClientIdentity, CtlClient, Envelope, ErrorCode, HelloParams, HelloResult, LIVENESS_TIMEOUT_MS,
-    MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, read_frame,
-    write_frame,
+    ClientIdentity, CtlClient, Envelope, ErrorCode, HelloParams, HelloResult, HelloSnapshot,
+    LIVENESS_TIMEOUT_MS, MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerRole, read_frame, write_frame,
 };
 use owo_pixeld::error::DaemonError;
 use owo_pixeld::peer_auth::{bind_secure_unix_listener, verify_peer};
@@ -338,6 +338,10 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
                     ping_interval_ms: PING_INTERVAL_MS,
                     idle_timeout_ms: LIVENESS_TIMEOUT_MS,
                     capabilities: vec!["registry".into()],
+                    snapshot: HelloSnapshot {
+                        theme_preset: "owo_brass".to_owned(),
+                        config_rev: 1,
+                    },
                 };
                 let Value::Object(res_map) = serde_json::to_value(res).expect("encode hello")
                 else {
@@ -373,6 +377,24 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
                 .expect("write register ok");
             }
             other => panic!("expected register Req, got {other:?}"),
+        }
+
+        // Send a Ping from mock owod and assert pixeld replies Pong (skipping any initial health.report Notify).
+        write_frame(
+            &mut stream,
+            &Envelope::Ping { ts_ms: 4242 },
+            MAX_FRAME_BYTES,
+        )
+        .expect("write ping");
+        loop {
+            match read_frame(&mut stream, MAX_FRAME_BYTES).expect("read pong") {
+                Envelope::Notify { .. } => continue,
+                Envelope::Pong { ts_ms } => {
+                    assert_eq!(ts_ms, 4242);
+                    break;
+                }
+                other => panic!("expected Pong, got {other:?}"),
+            }
         }
     });
 

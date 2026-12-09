@@ -29,10 +29,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_false() -> bool {
-    false
-}
-
 fn default_max_width() -> u16 {
     DEFAULT_MAX_CANVAS_DIM
 }
@@ -125,7 +121,7 @@ impl Default for HistoryConfig {
 #[serde(deny_unknown_fields)]
 pub struct ExportConfig {
     #[serde(default)]
-    pub allowed_roots: Vec<String>,
+    pub allowed_roots: Option<Vec<String>>,
     #[serde(default = "default_true")]
     pub reject_symlinks: bool,
     #[serde(default = "default_true")]
@@ -135,7 +131,7 @@ pub struct ExportConfig {
 impl Default for ExportConfig {
     fn default() -> Self {
         Self {
-            allowed_roots: Vec::new(),
+            allowed_roots: None,
             reject_symlinks: true,
             atomic_writes: true,
         }
@@ -148,7 +144,7 @@ impl Default for ExportConfig {
 pub struct TakeoverLockConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub allow_agent_release: bool,
     #[serde(default = "default_idle_release_secs")]
     pub idle_release_secs: u64,
@@ -288,19 +284,26 @@ impl PixelConfig {
                 "export.atomic_writes must be true".into(),
             ));
         }
-        if self.export.allowed_roots.len() > MAX_ALLOWED_ROOTS {
-            return Err(DaemonError::ConfigInvalid(format!(
-                "export.allowed_roots count {} exceeds max {MAX_ALLOWED_ROOTS}",
-                self.export.allowed_roots.len()
-            )));
-        }
-        let mut seen = BTreeSet::new();
-        for root in &self.export.allowed_roots {
-            validate_safe_path_str(root)?;
-            if !seen.insert(root.as_str()) {
+        if let Some(ref roots) = self.export.allowed_roots {
+            if roots.is_empty() {
+                return Err(DaemonError::ConfigInvalid(
+                    "export.allowed_roots must have at least 1 entry when specified".into(),
+                ));
+            }
+            if roots.len() > MAX_ALLOWED_ROOTS {
                 return Err(DaemonError::ConfigInvalid(format!(
-                    "duplicate export.allowed_roots entry: {root}"
+                    "export.allowed_roots count {} exceeds max {MAX_ALLOWED_ROOTS}",
+                    roots.len()
                 )));
+            }
+            let mut seen = BTreeSet::new();
+            for root in roots {
+                validate_safe_path_str(root)?;
+                if !seen.insert(root.as_str()) {
+                    return Err(DaemonError::ConfigInvalid(format!(
+                        "duplicate export.allowed_roots entry: {root}"
+                    )));
+                }
             }
         }
         if !self.takeover_lock.enabled {

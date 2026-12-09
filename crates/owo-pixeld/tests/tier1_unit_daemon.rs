@@ -26,7 +26,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn takeover_lock_state_transitions_and_agent_denial() {
-    let mut lock = HumanTakeoverLock::new(30, true);
+    let mut lock = HumanTakeoverLock::new(30);
     let agent = ActorId::agent("mcp-agent-1").expect("valid agent id");
 
     // Initially unlocked: agent write allowed, agent release STILL denied.
@@ -74,7 +74,7 @@ fn takeover_lock_state_transitions_and_agent_denial() {
     assert!(!lock.snapshot().active);
 
     // Manual-only mode (idle_release_secs = 0) never auto-releases.
-    let mut manual = HumanTakeoverLock::new(0, true);
+    let mut manual = HumanTakeoverLock::new(0);
     manual
         .engage(&ActorId::Human, 1_000, "manual_toggle")
         .expect("engage");
@@ -97,6 +97,7 @@ fn config_fail_closed_invariants() {
         "schema_version = 1\n[takeover_lock]\nenabled = false\n",
         "schema_version = 1\n[takeover_lock]\nallow_agent_release = true\n",
         "schema_version = 1\n[takeover_lock]\nidle_release_secs = 3601\n",
+        "schema_version = 1\n[export]\nallowed_roots = []\n",
         "schema_version = 1\n[export]\nreject_symlinks = false\n",
         "schema_version = 1\n[export]\natomic_writes = false\n",
         "schema_version = 1\n[canvas]\nmax_width = 4096\n",
@@ -199,8 +200,13 @@ fn workspace_path_canonicalization_blocks_traversal_and_symlinks() {
 #[test]
 fn peer_auth_tokens_and_framing_bounds_fail_closed() {
     use owo_pixeld::abilities::pixel_ability_manifest;
-    use owo_pixeld::ctl::{MAX_FRAME_BYTES, MAX_JSON_DEPTH, check_json_depth, validate_frame_len};
+    use owo_pixeld::ctl::{
+        MAX_FRAME_BYTES, MAX_JSON_DEPTH, check_json_depth, is_valid_topic_pattern, read_frame,
+        validate_frame_len,
+    };
+    use owo_pixeld::engine::PixelEngine;
     use owo_pixeld::peer_auth::{AuditToken, INVALID_AUDIT_TOKEN, validate_audit_token_fields};
+    use serde_json::{Map, Value, json};
 
     // Zero token and INVALID_AUDIT_TOKEN rejected.
     let zero_tok: AuditToken = [0; 8];
@@ -212,18 +218,81 @@ fn peer_auth_tokens_and_framing_bounds_fail_closed() {
     assert!(validate_audit_token_fields(&valid_tok, 501, Some(20), Some(101)).is_err());
     assert!(validate_audit_token_fields(&valid_tok, 501, Some(20), Some(100)).is_ok());
 
-    // Framing bounds: 0 and > 256 KiB rejected before allocation.
-    assert!(validate_frame_len(0, MAX_FRAME_BYTES).is_err());
-    assert!(validate_frame_len((MAX_FRAME_BYTES as u32) + 1, MAX_FRAME_BYTES).is_err());
+    // Framing bounds: 0 -> INVALID_FRAME, > 256 KiB -> FRAME_TOO_LARGE before allocation.
+    assert_eq!(
+        validate_frame_len(0, MAX_FRAME_BYTES)
+            .expect_err("0-len")
+            .code(),
+        "INVALID_FRAME"
+    );
+    assert_eq!(
+        validate_frame_len((MAX_FRAME_BYTES as u32) + 1, MAX_FRAME_BYTES)
+            .expect_err("oversized")
+            .code(),
+        "FRAME_TOO_LARGE"
+    );
     assert!(validate_frame_len(MAX_FRAME_BYTES as u32, MAX_FRAME_BYTES).is_ok());
 
-    // JSON nesting depth > 64 rejected.
+    // Invalid UTF-8 -> INVALID_UTF8; JSON nesting depth > 64 -> JSON_DEPTH_EXCEEDED.
+    let bad_utf8: [u8; 6] = [0, 0, 0, 2, 0xFF, 0xFE];
+    assert_eq!(
+        read_frame(&mut &bad_utf8[..], MAX_FRAME_BYTES)
+            .expect_err("bad utf8")
+            .code(),
+        "INVALID_UTF8"
+    );
     let deep = format!(
         "{}0{}",
         "[".repeat(MAX_JSON_DEPTH + 1),
         "]".repeat(MAX_JSON_DEPTH + 1)
     );
-    assert!(check_json_depth(deep.as_bytes(), MAX_JSON_DEPTH).is_err());
+    assert_eq!(
+        check_json_depth(deep.as_bytes(), MAX_JSON_DEPTH)
+            .expect_err("deep json")
+            .code(),
+        "JSON_DEPTH_EXCEEDED"
+    );
+
+    // Topic pattern validation per event.schema.json.
+    assert!(is_valid_topic_pattern("pixel.*"));
+    assert!(is_valid_topic_pattern("pixel.dirty_rect"));
+    assert!(!is_valid_topic_pattern("pixel"));
+    assert!(!is_valid_topic_pattern("a.b.c.d.e"));
+
+    // Fail-closed lock_release on omitted or non-string actor + oversized reason rejection.
+    let mut eng = PixelEngine::new(PixelConfig::default(), Vec::new()).expect("engine");
+    let mut human_args = Map::new();
+    human_args.insert("actor".into(), Value::String("human".into()));
+    eng.dispatch_command("pixel.lock_engage", &human_args, 1_000)
+        .expect("human engage");
+    assert_eq!(
+        eng.dispatch_command("pixel.lock_release", &Map::new(), 1_100)
+            .expect_err("empty args must fail closed")
+            .code(),
+        "AGENT_LOCK_RELEASE_DENIED"
+    );
+    for bad_actor in [Value::Null, json!(123), json!({})] {
+        let mut m = Map::new();
+        m.insert("actor".into(), bad_actor);
+        assert_eq!(
+            eng.dispatch_command("pixel.lock_release", &m, 1_200)
+                .expect_err("non-string actor must fail")
+                .code(),
+            "INVALID_PARAMS"
+        );
+    }
+    assert!(eng.takeover_snapshot().active);
+
+    // Oversized reason rejected before mutation.
+    let mut huge_reason = Map::new();
+    huge_reason.insert("actor".into(), Value::String("human".into()));
+    huge_reason.insert("reason".into(), Value::String("x".repeat(256)));
+    assert_eq!(
+        eng.dispatch_command("pixel.lock_engage", &huge_reason, 1_300)
+            .expect_err("oversized reason")
+            .code(),
+        "INVALID_PARAMS"
+    );
 
     // Ability manifest has non-empty commands, events, and pixel surface.
     let manifest = pixel_ability_manifest();

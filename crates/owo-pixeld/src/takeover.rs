@@ -34,21 +34,19 @@ pub struct HumanTakeoverLock {
     engaged_at_ms: Option<u64>,
     last_human_activity_ms: Option<u64>,
     idle_release_secs: u64,
-    engage_on_pointer_down: bool,
     reason: Option<String>,
 }
 
 impl HumanTakeoverLock {
     /// Construct an initially unlocked state machine with configured idle timeout.
     #[must_use]
-    pub const fn new(idle_release_secs: u64, engage_on_pointer_down: bool) -> Self {
+    pub const fn new(idle_release_secs: u64) -> Self {
         Self {
             active: false,
             owner: None,
             engaged_at_ms: None,
             last_human_activity_ms: None,
             idle_release_secs,
-            engage_on_pointer_down,
             reason: None,
         }
     }
@@ -89,22 +87,6 @@ impl HumanTakeoverLock {
         self.last_human_activity_ms = Some(now_ms);
         self.reason = Some(reason.into());
         Ok(self.snapshot())
-    }
-
-    /// Record a human pointer-down or edit event; engages lock when `engage_on_pointer_down` is true.
-    /// Returns `true` if the lock newly transitioned to active.
-    pub fn on_human_interaction(&mut self, now_ms: u64, reason: &str) -> bool {
-        let was_active = self.active;
-        if self.engage_on_pointer_down && !self.active {
-            self.active = true;
-            self.owner = Some("human".to_owned());
-            self.engaged_at_ms = Some(now_ms);
-            self.reason = Some(reason.to_owned());
-        }
-        if self.active {
-            self.last_human_activity_ms = Some(now_ms);
-        }
-        !was_active && self.active
     }
 
     /// Release the takeover lock.

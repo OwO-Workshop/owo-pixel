@@ -18,8 +18,6 @@ pub const PROTOCOL_NAME: &str = "owo-ctl";
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum control-plane frame payload size in bytes (`256 KiB`, `SPEC.md` §3.1).
 pub const MAX_FRAME_BYTES: usize = 262_144;
-/// Maximum `event.emit` payload size in bytes (`4 KiB`, `SPEC.md` §6.7).
-pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
 /// Maximum JSON nesting depth enforced before invoking `serde_json` (`SPEC.md` §3.1).
 pub const MAX_JSON_DEPTH: usize = 64;
 /// Mandatory frame #1 `hello` handshake deadline (`2 s`, `SPEC.md` §8).
@@ -48,7 +46,14 @@ pub enum ErrorCode {
     MethodNotFound,
     InvalidParams,
     Unauthorized,
+    PtyAncestryDenied,
     PolicyDenied,
+    ApprovalRequired,
+    SecretRejected,
+    RateLimited,
+    TooManyInflight,
+    SlowConsumer,
+    Timeout,
     Unavailable,
     Conflict,
     InternalError,
@@ -61,6 +66,8 @@ pub struct ErrorObject {
     pub message: String,
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Map<String, Value>>,
 }
 
@@ -71,14 +78,9 @@ impl ErrorObject {
             code,
             message: message.into(),
             retryable: false,
+            approval_id: None,
             data: None,
         }
-    }
-
-    #[must_use]
-    pub const fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = retryable;
-        self
     }
 }
 
@@ -275,7 +277,7 @@ impl Envelope {
 pub fn validate_frame_len(declared_len: u32, max_frame_bytes: usize) -> Result<usize, DaemonError> {
     let len = declared_len as usize;
     if len == 0 {
-        return Err(DaemonError::InvalidParams(
+        return Err(DaemonError::InvalidFrame(
             "zero-length frame rejected".into(),
         ));
     }
@@ -311,9 +313,7 @@ pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<(), DaemonErro
             b'{' | b'[' => {
                 depth += 1;
                 if depth > max_depth {
-                    return Err(DaemonError::InvalidParams(format!(
-                        "JSON nesting depth exceeds max {max_depth}"
-                    )));
+                    return Err(DaemonError::JsonDepthExceeded { max_depth });
                 }
             }
             b'}' | b']' => {
@@ -336,11 +336,10 @@ pub fn read_frame<R: Read>(
     let len = validate_frame_len(declared, max_frame_bytes)?;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
-    let text = std::str::from_utf8(&buf)
-        .map_err(|_| DaemonError::InvalidParams("frame payload is not valid UTF-8".into()))?;
+    let text = std::str::from_utf8(&buf).map_err(|_| DaemonError::InvalidUtf8)?;
     check_json_depth(text.as_bytes(), MAX_JSON_DEPTH)?;
     let val: Value = serde_json::from_str(text)
-        .map_err(|err| DaemonError::InvalidParams(format!("invalid JSON frame: {err}")))?;
+        .map_err(|err| DaemonError::InvalidFrame(format!("invalid JSON frame: {err}")))?;
     Envelope::from_json_value(val)
 }
 
@@ -368,22 +367,38 @@ pub fn write_frame<W: Write>(
     Ok(())
 }
 
-/// Validate an open-world dot-delimited event topic pattern (`pixel.*` or `pixel.dirty_rect`).
+/// Validate an open-world dot-delimited event topic pattern (`pixel.*` or `pixel.dirty_rect`,
+/// `<= 64` chars, `2..=4` concrete segments or `<seg>.*` per `event.schema.json`).
 #[must_use]
 pub fn is_valid_topic_pattern(pat: &str) -> bool {
-    if pat.is_empty() || pat.len() > 96 {
+    if pat.is_empty() || pat.len() > 64 {
         return false;
     }
-    let base = pat.strip_suffix(".*").unwrap_or(pat);
-    !base.is_empty()
-        && base.split('.').all(|seg| {
-            let b = seg.as_bytes();
-            !b.is_empty()
-                && b[0].is_ascii_lowercase()
-                && b[1..]
-                    .iter()
-                    .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-        })
+    let valid_seg = |seg: &str| {
+        let b = seg.as_bytes();
+        !b.is_empty()
+            && b[0].is_ascii_lowercase()
+            && b[1..]
+                .iter()
+                .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    };
+    if let Some(prefix) = pat.strip_suffix(".*") {
+        let segs: Vec<&str> = prefix.split('.').collect();
+        return (1..=3).contains(&segs.len()) && segs.into_iter().all(valid_seg);
+    }
+    let segs: Vec<&str> = pat.split('.').collect();
+    (2..=4).contains(&segs.len()) && segs.into_iter().all(valid_seg)
+}
+
+fn default_max_frame_bytes() -> u32 {
+    MAX_FRAME_BYTES as u32
+}
+
+/// Authoritative snapshot returned inside `hello` responses (`hello.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloSnapshot {
+    pub theme_preset: String,
+    pub config_rev: u64,
 }
 
 /// Peer role declared in `hello`.
@@ -396,6 +411,7 @@ pub enum PeerRole {
 
 /// Client identity metadata in `hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
@@ -406,18 +422,20 @@ pub struct ClientIdentity {
 
 /// Normative `hello` request params (`schemas/hello.schema.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub protocol: String,
     pub protocol_version: u32,
     pub min_version: u32,
     pub role: PeerRole,
     pub client: ClientIdentity,
+    #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
-/// Normative `hello` response payload.
+/// Normative `hello` response payload (`schemas/hello.schema.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResult {
     pub protocol: String,
@@ -428,12 +446,13 @@ pub struct HelloResult {
     pub ping_interval_ms: u64,
     pub idle_timeout_ms: u64,
     pub capabilities: Vec<String>,
+    pub snapshot: HelloSnapshot,
 }
 
 /// Synchronous `owo-ctl/v1` client (odd request IDs `1, 3, 5, ...`).
 pub struct CtlClient {
     stream: UnixStream,
-    peer: VerifiedPeer,
+    _peer: VerifiedPeer,
     next_id: u64,
     max_frame_bytes: usize,
 }
@@ -448,15 +467,20 @@ impl CtlClient {
         let peer = verify_peer(&stream)?;
         Ok(Self {
             stream,
-            peer,
+            _peer: peer,
             next_id: 1,
             max_frame_bytes: MAX_FRAME_BYTES,
         })
     }
 
-    #[must_use]
-    pub const fn peer(&self) -> &VerifiedPeer {
-        &self.peer
+    /// Update read timeout on the underlying socket (e.g. for non-blocking poll loops).
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), DaemonError> {
+        Ok(self.stream.set_read_timeout(timeout)?)
+    }
+
+    /// Send a raw [`Envelope`] on the connection (e.g. `Pong` or `ResOk` from product bridge).
+    pub fn send_envelope(&mut self, env: &Envelope) -> Result<(), DaemonError> {
+        write_frame(&mut self.stream, env, self.max_frame_bytes)
     }
 
     /// Perform mandatory frame #1 `hello` handshake.

@@ -31,8 +31,12 @@ pub enum DaemonError {
     MethodNotFound(String),
     /// Payload exceeded the control-plane (`256 KiB`) or event (`4 KiB`) cap.
     FrameTooLarge { limit: usize, actual: usize },
-    /// Concurrent connection ceiling reached.
-    TooManyConnections { limit: usize },
+    /// Malformed wire frame (`len == 0`, bad JSON, or invalid envelope structure).
+    InvalidFrame(String),
+    /// Wire frame payload is not valid UTF-8.
+    InvalidUtf8,
+    /// Wire frame JSON nesting depth exceeded `64`.
+    JsonDepthExceeded { max_depth: usize },
     /// Remote `owo-ctl/v1` error returned by a daemon/peer.
     #[cfg(unix)]
     Remote(crate::ctl::ErrorObject),
@@ -60,7 +64,9 @@ impl DaemonError {
             Self::InvalidParams(_) => "INVALID_PARAMS",
             Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
             Self::FrameTooLarge { .. } => "FRAME_TOO_LARGE",
-            Self::TooManyConnections { .. } => "UNAVAILABLE",
+            Self::InvalidFrame(_) => "INVALID_FRAME",
+            Self::InvalidUtf8 => "INVALID_UTF8",
+            Self::JsonDepthExceeded { .. } => "JSON_DEPTH_EXCEEDED",
             #[cfg(unix)]
             Self::Remote(_) => "REMOTE_ERROR",
             Self::Core(_) => "CORE_ERROR",
@@ -92,6 +98,7 @@ impl DaemonError {
                         "HumanTakeoverActive: agent write rejected while human takeover lock is held by {owner}"
                     ),
                     retryable: true,
+                    approval_id: None,
                     data: Some(data),
                 }
             }
@@ -107,6 +114,7 @@ impl DaemonError {
                         "agent callers cannot engage, override, or release the human takeover lock"
                             .into(),
                     retryable: false,
+                    approval_id: None,
                     data: Some(data),
                 }
             }
@@ -117,6 +125,7 @@ impl DaemonError {
                     code: ErrorCode::InvalidParams,
                     message: format!("workspace path rejected: {reason}"),
                     retryable: false,
+                    approval_id: None,
                     data: Some(data),
                 }
             }
@@ -127,11 +136,14 @@ impl DaemonError {
                 ErrorCode::FrameTooLarge,
                 format!("frame size {actual} exceeds limit {limit}"),
             ),
-            Self::TooManyConnections { limit } => ErrorObject::new(
-                ErrorCode::Unavailable,
-                format!("connection limit ({limit}) reached"),
-            )
-            .with_retryable(true),
+            Self::InvalidFrame(msg) => ErrorObject::new(ErrorCode::InvalidFrame, msg.clone()),
+            Self::InvalidUtf8 => {
+                ErrorObject::new(ErrorCode::InvalidUtf8, "frame payload is not valid UTF-8")
+            }
+            Self::JsonDepthExceeded { max_depth } => ErrorObject::new(
+                ErrorCode::JsonDepthExceeded,
+                format!("JSON nesting depth exceeds max {max_depth}"),
+            ),
             Self::Remote(obj) => obj.clone(),
             Self::ConfigInvalid(msg) | Self::DocumentNotFound(msg) | Self::InvalidParams(msg) => {
                 ErrorObject::new(ErrorCode::InvalidParams, msg.clone())
@@ -185,8 +197,10 @@ impl fmt::Display for DaemonError {
             Self::FrameTooLarge { limit, actual } => {
                 write!(f, "frame too large: {actual} > {limit}")
             }
-            Self::TooManyConnections { limit } => {
-                write!(f, "too many connections (limit {limit})")
+            Self::InvalidFrame(msg) => write!(f, "invalid frame: {msg}"),
+            Self::InvalidUtf8 => write!(f, "frame payload is not valid UTF-8"),
+            Self::JsonDepthExceeded { max_depth } => {
+                write!(f, "JSON nesting depth exceeds max {max_depth}")
             }
             #[cfg(unix)]
             Self::Remote(obj) => write!(f, "remote error [{:?}]: {}", obj.code, obj.message),
