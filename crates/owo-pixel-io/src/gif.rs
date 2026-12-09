@@ -105,8 +105,11 @@ pub fn encode_gif(doc: &Document, options: &GifExportOptions) -> Result<Vec<u8>,
         delays_cs.push(duration_ms_to_centiseconds(frame.duration_ms));
     }
 
-    let (gct_rgb, transparent_index, frames_indexed) =
-        build_exact_gif_palette_and_frames(doc, &composited)?;
+    let ExactGifData {
+        gct: gct_rgb,
+        transparent_index,
+        frames: frames_indexed,
+    } = build_exact_gif_palette_and_frames(doc, &composited)?;
 
     // Global Color Table size must be a power of 2 in 2..=256.
     let color_count = gct_rgb.len().max(2);
@@ -203,11 +206,16 @@ fn write_netscape_loop_ext(out: &mut Vec<u8>, repeat_count: u16) {
     out.push(0x00);
 }
 
-#[allow(clippy::type_complexity)]
+struct ExactGifData {
+    gct: Vec<[u8; 3]>,
+    transparent_index: Option<u8>,
+    frames: Vec<Vec<u8>>,
+}
+
 fn build_exact_gif_palette_and_frames(
     doc: &Document,
     composited: &[owo_pixel_core::Rgba32Buffer],
-) -> Result<(Vec<[u8; 3]>, Option<u8>, Vec<Vec<u8>>), IoError> {
+) -> Result<ExactGifData, IoError> {
     // GIF89a supports 1-bit transparency only; reject semi-transparent pixels fail-closed.
     for buf in composited {
         for &px in buf.as_bytes().as_chunks::<4>().0 {
@@ -249,7 +257,11 @@ fn build_exact_gif_palette_and_frames(
                 }
             })
         });
-        return Ok((gct, trans, all_frames));
+        return Ok(ExactGifData {
+            gct,
+            transparent_index: trans,
+            frames: all_frames,
+        });
     }
 
     // General palette-exact path for RGBA32 or blended frames: collect unique colors deterministically.
@@ -306,7 +318,11 @@ fn build_exact_gif_palette_and_frames(
     if gct.is_empty() {
         gct.push([0, 0, 0]);
     }
-    Ok((gct, transparent_index, all_frames))
+    Ok(ExactGifData {
+        gct,
+        transparent_index,
+        frames: all_frames,
+    })
 }
 
 /// Fast, deterministic O(1) open-addressed GIF LZW encoder with generation-stamped resets.
