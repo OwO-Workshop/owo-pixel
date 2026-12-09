@@ -68,11 +68,21 @@ impl DirtyRect {
         } else {
             other_end_y
         };
+        let span_x = max_x - (min_x as u32);
+        let span_y = max_y - (min_y as u32);
         Self {
             x: min_x,
             y: min_y,
-            w: (max_x - (min_x as u32)) as u16,
-            h: (max_y - (min_y as u32)) as u16,
+            w: if span_x > (u16::MAX as u32) {
+                u16::MAX
+            } else {
+                span_x as u16
+            },
+            h: if span_y > (u16::MAX as u32) {
+                u16::MAX
+            } else {
+                span_y as u16
+            },
         }
     }
 
@@ -427,10 +437,11 @@ struct OpenBatch {
     command_count: usize,
     dirty_rect: Option<DirtyRect>,
     before_doc: Document,
-    /// Snapshots pushed individually when `collapse_agent_batches == false`.
-    uncollapsed_steps_pushed: usize,
-    /// Snapshot before the latest individual command (used only when uncollapsed).
-    step_before_doc: Document,
+    /// Buffered per-command undo entries when `collapse_agent_batches == false`;
+    /// pushed to `undo_stack` only on commit/seal so `abort_batch` never evicts prior history.
+    pending_uncollapsed: Vec<HistoryBatch>,
+    /// Prior `redo_stack` captured on first mutation so `abort_batch` restores it intact.
+    saved_redo_stack: Option<Vec<HistoryBatch>>,
 }
 
 fn validate_batch_label(label: &str) -> Result<(), CoreError> {
@@ -524,16 +535,15 @@ impl CommandBus {
         }
 
         let batch_id = self.alloc_batch_id();
-        let before_doc = self.doc.clone();
         self.open_batch = Some(OpenBatch {
             batch_id,
             actor: actor.clone(),
             label: label.clone(),
             command_count: 0,
             dirty_rect: None,
-            step_before_doc: before_doc.clone(),
-            before_doc,
-            uncollapsed_steps_pushed: 0,
+            before_doc: self.doc.clone(),
+            pending_uncollapsed: Vec::new(),
+            saved_redo_stack: None,
         });
 
         let event = self.emit_event(
@@ -557,16 +567,7 @@ impl CommandBus {
         actor.validate()?;
 
         if let Some(bid) = batch_id {
-            let open = self
-                .open_batch
-                .as_ref()
-                .ok_or(CoreError::BatchNotFound(bid))?;
-            if open.batch_id != bid {
-                return Err(CoreError::BatchNotFound(bid));
-            }
-            if open.actor != actor {
-                return Err(CoreError::BatchActorMismatch { batch_id: bid });
-            }
+            self.validate_open_batch(&actor, bid)?;
         }
 
         // Apply on a cloned candidate document so any failure is 100% atomic.
@@ -580,41 +581,30 @@ impl CommandBus {
 
         let before_doc = core::mem::replace(&mut self.doc, candidate);
         self.revision = self.revision.saturating_add(1);
-        self.redo_stack.clear();
 
         let effective_batch_id = if let Some(bid) = batch_id {
             let collapse = self.limits.collapse_agent_batches || actor.is_human();
-            if collapse {
-                if let Some(open) = self.open_batch.as_mut() {
-                    open.command_count += 1;
-                    open.dirty_rect = DirtyRect::union_opt(open.dirty_rect, dirty_rect);
+            if let Some(open) = self.open_batch.as_mut() {
+                if open.saved_redo_stack.is_none() {
+                    open.saved_redo_stack = Some(core::mem::take(&mut self.redo_stack));
                 }
-            } else {
-                // Uncollapsed agent mode: push each command as its own undo entry.
-                let label = self
-                    .open_batch
-                    .as_ref()
-                    .map(|o| o.label.clone())
-                    .unwrap_or_else(|| command.default_label().to_string());
-                let entry = HistoryBatch {
-                    batch_id: bid,
-                    actor: actor.clone(),
-                    label,
-                    command_count: 1,
-                    dirty_rect,
-                    before_doc,
-                    after_doc: self.doc.clone(),
-                };
-                self.push_undo_batch(entry);
-                if let Some(open) = self.open_batch.as_mut() {
-                    open.command_count += 1;
-                    open.dirty_rect = DirtyRect::union_opt(open.dirty_rect, dirty_rect);
-                    open.uncollapsed_steps_pushed += 1;
-                    open.step_before_doc = self.doc.clone();
+                open.command_count += 1;
+                open.dirty_rect = DirtyRect::union_opt(open.dirty_rect, dirty_rect);
+                if !collapse {
+                    open.pending_uncollapsed.push(HistoryBatch {
+                        batch_id: bid,
+                        actor: actor.clone(),
+                        label: open.label.clone(),
+                        command_count: 1,
+                        dirty_rect,
+                        before_doc,
+                        after_doc: self.doc.clone(),
+                    });
                 }
             }
             bid
         } else {
+            self.redo_stack.clear();
             let bid = self.alloc_batch_id();
             let entry = HistoryBatch {
                 batch_id: bid,
@@ -644,43 +634,20 @@ impl CommandBus {
         batch_id: BatchId,
     ) -> Result<PixelEvent, CoreError> {
         actor.validate()?;
-        let open = self
-            .open_batch
-            .as_ref()
-            .ok_or(CoreError::BatchNotFound(batch_id))?;
-        if open.batch_id != batch_id {
-            return Err(CoreError::BatchNotFound(batch_id));
-        }
-        if open.actor != actor {
-            return Err(CoreError::BatchActorMismatch { batch_id });
-        }
-
-        let open = self
-            .open_batch
-            .take()
-            .ok_or(CoreError::BatchNotFound(batch_id))?;
-        let collapse = self.limits.collapse_agent_batches || open.actor.is_human();
-        if open.command_count > 0 && collapse {
-            let entry = HistoryBatch {
-                batch_id: open.batch_id,
-                actor: open.actor.clone(),
-                label: open.label.clone(),
-                command_count: open.command_count,
-                dirty_rect: open.dirty_rect,
-                before_doc: open.before_doc,
-                after_doc: self.doc.clone(),
-            };
-            self.push_undo_batch(entry);
-        }
+        let open = self.take_open_batch(&actor, batch_id)?;
+        let label = open.label.clone();
+        let command_count = open.command_count;
+        let dirty_rect = open.dirty_rect;
+        self.push_open_batch_to_undo(open);
 
         Ok(self.emit_event(
             actor,
             Some(batch_id),
-            open.dirty_rect,
+            dirty_rect,
             PixelEventKind::BatchCommitted {
                 batch_id,
-                label: open.label,
-                command_count: open.command_count,
+                label,
+                command_count,
             },
         ))
     }
@@ -692,35 +659,14 @@ impl CommandBus {
         batch_id: BatchId,
     ) -> Result<PixelEvent, CoreError> {
         actor.validate()?;
-        let open = self
-            .open_batch
-            .as_ref()
-            .ok_or(CoreError::BatchNotFound(batch_id))?;
-        if open.batch_id != batch_id {
-            return Err(CoreError::BatchNotFound(batch_id));
-        }
-        if open.actor != actor {
-            return Err(CoreError::BatchActorMismatch { batch_id });
-        }
-
-        let open = self
-            .open_batch
-            .take()
-            .ok_or(CoreError::BatchNotFound(batch_id))?;
-
-        for _ in 0..open.uncollapsed_steps_pushed {
-            if self
-                .undo_stack
-                .back()
-                .is_some_and(|b| b.batch_id == batch_id)
-            {
-                let _ = self.undo_stack.pop_back();
-            }
-        }
+        let open = self.take_open_batch(&actor, batch_id)?;
 
         if open.command_count > 0 {
             self.doc = open.before_doc;
             self.revision = self.revision.saturating_add(1);
+            if let Some(saved_redo) = open.saved_redo_stack {
+                self.redo_stack = saved_redo;
+            }
         }
 
         Ok(self.emit_event(
@@ -839,10 +785,7 @@ impl CommandBus {
                 PixelEventKind::Undone { .. } => bus.undo(event.actor.clone())?,
                 PixelEventKind::Redone { .. } => bus.redo(event.actor.clone())?,
             };
-            if replayed.revision != event.revision
-                || replayed.dirty_rect != event.dirty_rect
-                || replayed.batch_id != event.batch_id
-            {
+            if replayed != *event {
                 return Err(CoreError::InvalidEventReplay);
             }
         }
@@ -914,21 +857,61 @@ impl CommandBus {
         }
     }
 
+    fn validate_open_batch(
+        &self,
+        actor: &ActorId,
+        batch_id: BatchId,
+    ) -> Result<&OpenBatch, CoreError> {
+        let open = self
+            .open_batch
+            .as_ref()
+            .ok_or(CoreError::BatchNotFound(batch_id))?;
+        if open.batch_id != batch_id {
+            return Err(CoreError::BatchNotFound(batch_id));
+        }
+        if &open.actor != actor {
+            return Err(CoreError::BatchActorMismatch { batch_id });
+        }
+        Ok(open)
+    }
+
+    fn take_open_batch(
+        &mut self,
+        actor: &ActorId,
+        batch_id: BatchId,
+    ) -> Result<OpenBatch, CoreError> {
+        let _ = self.validate_open_batch(actor, batch_id)?;
+        self.open_batch
+            .take()
+            .ok_or(CoreError::BatchNotFound(batch_id))
+    }
+
+    fn push_open_batch_to_undo(&mut self, open: OpenBatch) {
+        if open.command_count == 0 {
+            return;
+        }
+        let collapse = self.limits.collapse_agent_batches || open.actor.is_human();
+        if collapse {
+            let entry = HistoryBatch {
+                batch_id: open.batch_id,
+                actor: open.actor,
+                label: open.label,
+                command_count: open.command_count,
+                dirty_rect: open.dirty_rect,
+                before_doc: open.before_doc,
+                after_doc: self.doc.clone(),
+            };
+            self.push_undo_batch(entry);
+        } else {
+            for step in open.pending_uncollapsed {
+                self.push_undo_batch(step);
+            }
+        }
+    }
+
     fn seal_open_batch_if_any(&mut self) {
         if let Some(open) = self.open_batch.take() {
-            let collapse = self.limits.collapse_agent_batches || open.actor.is_human();
-            if open.command_count > 0 && collapse {
-                let entry = HistoryBatch {
-                    batch_id: open.batch_id,
-                    actor: open.actor,
-                    label: open.label,
-                    command_count: open.command_count,
-                    dirty_rect: open.dirty_rect,
-                    before_doc: open.before_doc,
-                    after_doc: self.doc.clone(),
-                };
-                self.push_undo_batch(entry);
-            }
+            self.push_open_batch_to_undo(open);
         }
     }
 }
@@ -992,30 +975,28 @@ fn read_cel_pixel(
     buf.get_pixel((sx - min_x) as u16, (sy - min_y) as u16).ok()
 }
 
-fn empty_pixel_value(doc: &Document) -> PixelValue {
-    match doc.color_mode() {
-        crate::ColorMode::Indexed4 | crate::ColorMode::Indexed8 => {
-            PixelValue::Index(doc.palette().empty_index(doc.color_mode()).unwrap_or(0))
-        }
-        crate::ColorMode::Rgba32 => PixelValue::Rgba(Rgba8::TRANSPARENT),
-    }
-}
-
 fn cel_dirty_rect(doc: &Document, layer_id: LayerId, frame_id: FrameId) -> Option<DirtyRect> {
     let cel = doc.cel(layer_id, frame_id)?;
     let buf = doc.cel_buffer(cel.data_id)?;
     let size = doc.size();
-    let clamped = DirtyRect::clamp_signed(cel.x, cel.y, buf.width(), buf.height(), size);
-    if doc.wrap_x() || doc.wrap_y() {
-        let overflows = cel.x < 0
-            || cel.y < 0
-            || cel.x.saturating_add(i32::from(buf.width())) > i32::from(size.width())
-            || cel.y.saturating_add(i32::from(buf.height())) > i32::from(size.height());
-        if overflows {
-            return Some(DirtyRect::full_canvas(size));
-        }
+    let cw = i32::from(size.width());
+    let ch = i32::from(size.height());
+    let end_x = cel.x.saturating_add(i32::from(buf.width()));
+    let end_y = cel.y.saturating_add(i32::from(buf.height()));
+
+    let x_intersects = cel.x < cw && end_x > 0;
+    let y_intersects = cel.y < ch && end_y > 0;
+    if (!doc.wrap_x() && !x_intersects) || (!doc.wrap_y() && !y_intersects) {
+        return None;
     }
-    clamped
+
+    let x_wraps = doc.wrap_x() && (cel.x < 0 || end_x > cw);
+    let y_wraps = doc.wrap_y() && (cel.y < 0 || end_y > ch);
+    if x_wraps || y_wraps {
+        return Some(DirtyRect::full_canvas(size));
+    }
+
+    DirtyRect::clamp_signed(cel.x, cel.y, buf.width(), buf.height(), size)
 }
 
 fn layer_subtree_dirty_rect(doc: &Document, root: LayerId) -> Option<DirtyRect> {
@@ -1036,6 +1017,25 @@ fn layer_subtree_dirty_rect(doc: &Document, root: LayerId) -> Option<DirtyRect> 
     rect
 }
 
+fn apply_single_pixel(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame_id: FrameId,
+    x: i32,
+    y: i32,
+    value: PixelValue,
+) -> Result<Option<DirtyRect>, CoreError> {
+    let (px, py) = resolve_canvas_point(doc, x, y)?;
+    let before = read_cel_pixel(doc, layer_id, frame_id, px, py);
+    doc.set_pixel(layer_id, frame_id, x, y, value)?;
+    let after = read_cel_pixel(doc, layer_id, frame_id, px, py);
+    if before == after {
+        Ok(None)
+    } else {
+        Ok(DirtyRect::from_point(px, py, doc.size()))
+    }
+}
+
 /// Apply one [`PixelCommand`] to `doc`, returning the minimal [`DirtyRect`] affected.
 fn apply_command(
     doc: &mut Document,
@@ -1049,17 +1049,7 @@ fn apply_command(
             x,
             y,
             value,
-        } => {
-            let (px, py) = resolve_canvas_point(doc, *x, *y)?;
-            let prev = read_cel_pixel(doc, *layer_id, *frame_id, px, py)
-                .unwrap_or_else(|| empty_pixel_value(doc));
-            doc.set_pixel(*layer_id, *frame_id, *x, *y, *value)?;
-            if prev == *value {
-                Ok(None)
-            } else {
-                Ok(DirtyRect::from_point(px, py, size))
-            }
-        }
+        } => apply_single_pixel(doc, *layer_id, *frame_id, *x, *y, *value),
         PixelCommand::PaintPixels {
             layer_id,
             frame_id,
@@ -1080,13 +1070,9 @@ fn apply_command(
             }
             let mut dirty = None;
             for edit in pixels {
-                let (px, py) = resolve_canvas_point(doc, edit.x, edit.y)?;
-                let prev = read_cel_pixel(doc, *layer_id, *frame_id, px, py)
-                    .unwrap_or_else(|| empty_pixel_value(doc));
-                doc.set_pixel(*layer_id, *frame_id, edit.x, edit.y, edit.value)?;
-                if prev != edit.value {
-                    dirty = DirtyRect::union_opt(dirty, DirtyRect::from_point(px, py, size));
-                }
+                let step =
+                    apply_single_pixel(doc, *layer_id, *frame_id, edit.x, edit.y, edit.value)?;
+                dirty = DirtyRect::union_opt(dirty, step);
             }
             Ok(dirty)
         }

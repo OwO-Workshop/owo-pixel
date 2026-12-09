@@ -261,7 +261,8 @@ fn abort_batch_and_uncollapsed_agent_mode_work_deterministically() {
         },
     )
     .expect("p2");
-    assert_eq!(bus.undo_len(), 2);
+    // Uncollapsed steps stay buffered in OpenBatch until commit so abort never evicts prior history.
+    assert_eq!(bus.undo_len(), 0);
 
     bus.abort_batch(agent.clone(), b1).expect("abort b1");
     assert_eq!(bus.doc(), &before_abort);

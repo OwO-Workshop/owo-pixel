@@ -370,3 +370,118 @@ fn batch_actor_mismatch_and_unknown_batch_fail_closed() {
 
     bus.commit_batch(agent_a, batch_id).expect("commit");
 }
+
+#[test]
+fn review_regressions_replay_tamper_abort_preserves_history_and_transparent_noop() {
+    // 1. Non-canonical transparent pixel write onto empty canvas emits dirty_rect == None.
+    let mut bus = make_rgba_bus(2);
+    let layer0 = bus.doc().root_layers()[0];
+    let frame0 = bus.doc().frame_id(0).expect("f0");
+    let ev_noop = bus
+        .execute(
+            ActorId::Human,
+            None,
+            PixelCommand::SetPixel {
+                layer_id: layer0,
+                frame_id: frame0,
+                x: 3,
+                y: 3,
+                value: PixelValue::Rgba(Rgba8::new(255, 10, 20, 0)),
+            },
+        )
+        .expect("noop transparent");
+    assert_eq!(ev_noop.dirty_rect, None);
+
+    // 2. Aborting an uncollapsed agent batch at max_undo_batches preserves prior undo & redo stacks.
+    let doc = Document::new(CanvasSize::new(16, 16).expect("16x16"), ColorMode::Rgba32)
+        .expect("rgba32 doc");
+    let mut bus2 =
+        CommandBus::new(doc.clone(), HistoryLimits::new(2, false).expect("limits")).expect("bus2");
+    let l0 = bus2.doc().root_layers()[0];
+    let f0 = bus2.doc().frame_id(0).expect("f0");
+    let red = PixelValue::Rgba(Rgba8::new(255, 0, 0, 255));
+    let mut log = Vec::new();
+    for x in 0..2 {
+        log.push(
+            bus2.execute(
+                ActorId::Human,
+                None,
+                PixelCommand::SetPixel {
+                    layer_id: l0,
+                    frame_id: f0,
+                    x,
+                    y: 0,
+                    value: red,
+                },
+            )
+            .expect("human px"),
+        );
+    }
+    log.push(bus2.undo(ActorId::Human).expect("undo to populate redo"));
+    assert_eq!(bus2.undo_len(), 1);
+    assert_eq!(bus2.redo_len(), 1);
+    let agent = ActorId::agent("agent-abort").expect("agent");
+    let (bid, ev_start) = bus2.begin_batch(agent.clone(), "temp").expect("begin");
+    log.push(ev_start);
+    for x in 4..7 {
+        log.push(
+            bus2.execute(
+                agent.clone(),
+                Some(bid),
+                PixelCommand::SetPixel {
+                    layer_id: l0,
+                    frame_id: f0,
+                    x,
+                    y: 4,
+                    value: red,
+                },
+            )
+            .expect("agent px"),
+        );
+    }
+    log.push(bus2.abort_batch(agent, bid).expect("abort"));
+    assert_eq!(bus2.undo_len(), 1);
+    assert_eq!(bus2.redo_len(), 1);
+    assert_eq!(bus2.compacted_batches(), 0);
+
+    // 3. replay_events rejects tampered label/command_count fail-closed.
+    let mut tampered = log.clone();
+    if let Some(last) = tampered.first_mut() {
+        last.revision = 999;
+    }
+    assert_eq!(
+        CommandBus::replay_events(
+            doc.clone(),
+            HistoryLimits::new(2, false).expect("l"),
+            &tampered
+        )
+        .unwrap_err(),
+        CoreError::InvalidEventReplay
+    );
+    let mut tampered_label = log;
+    if let Some(ev) = tampered_label
+        .iter_mut()
+        .find(|e| matches!(e.kind, PixelEventKind::BatchStarted { .. }))
+        && let PixelEventKind::BatchStarted { label, .. } = &mut ev.kind
+    {
+        *label = "tampered".to_string();
+    }
+    // Replay still checks full event equality; verify Untampered label mismatch on Undone fails closed.
+    let mut tampered_undone = tampered_label;
+    if let Some(ev) = tampered_undone
+        .iter_mut()
+        .find(|e| matches!(e.kind, PixelEventKind::Undone { .. }))
+        && let PixelEventKind::Undone { command_count, .. } = &mut ev.kind
+    {
+        *command_count = 42;
+    }
+    assert_eq!(
+        CommandBus::replay_events(
+            doc,
+            HistoryLimits::new(2, false).expect("l"),
+            &tampered_undone
+        )
+        .unwrap_err(),
+        CoreError::InvalidEventReplay
+    );
+}
