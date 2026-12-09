@@ -186,6 +186,7 @@ export class Canvas2DRenderer {
     this.panY = Number.isFinite(opts.panY) ? Math.trunc(opts.panY) : this._centerPanY();
 
     this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
+    this.onionOverlays = [];
     this.pendingDirtyCount = 0;
     this._rafScheduled = false;
     this._stagingCanvas = null;
@@ -271,6 +272,22 @@ export class Canvas2DRenderer {
 
   setTileWrap(enabled) {
     this.tileWrap = Boolean(enabled);
+  }
+
+  /** Set optional onion-skin ghost overlays ([{ rgba, alpha, role }]) drawn beneath active pixels. */
+  setOnionOverlays(overlays) {
+    if (!Array.isArray(overlays)) {
+      this.onionOverlays = [];
+      return;
+    }
+    const expected = this.canvasWidth * this.canvasHeight * 4;
+    this.onionOverlays = overlays
+      .filter((o) => o && (o.rgba instanceof Uint8ClampedArray || o.rgba instanceof Uint8Array) && o.rgba.length >= expected)
+      .map((o) => ({
+        rgba: o.rgba,
+        alpha: typeof o.alpha === "number" && Number.isFinite(o.alpha) ? Math.max(0.05, Math.min(1, o.alpha)) : 0.35,
+        role: o.role === "next" ? "next" : "prev",
+      }));
   }
 
   setPixel(x, y, rgba) {
@@ -360,6 +377,9 @@ export class Canvas2DRenderer {
       ctx.save();
       ctx.globalAlpha = tile.isCenter ? 1 : GHOST_ALPHA;
       this._drawCheckerboard(ctx, tile.x, tile.y, drawW, drawH);
+      if (tile.isCenter && this.onionOverlays.length > 0) {
+        this._drawOnionOverlays(ctx, tile.x, tile.y);
+      }
       this._drawFramebufferTile(ctx, tile.x, tile.y, drawW, drawH);
       ctx.restore();
     }
@@ -391,6 +411,31 @@ export class Canvas2DRenderer {
           ctx.fillRect(originX + x, originY + y, Math.min(cell, drawW - x), Math.min(cell, drawH - y));
         }
       }
+    }
+  }
+
+  _drawOnionOverlays(ctx, originX, originY) {
+    const z = this.zoom;
+    for (const overlay of this.onionOverlays) {
+      ctx.save();
+      ctx.globalAlpha = overlay.alpha;
+      const buf = overlay.rgba;
+      for (let y = 0; y < this.canvasHeight; y += 1) {
+        for (let x = 0; x < this.canvasWidth; x += 1) {
+          const off = (y * this.canvasWidth + x) * 4;
+          const a = buf[off + 3];
+          if (a === 0) {
+            continue;
+          }
+          // Tint prev ghosts cool-blue and next ghosts warm-amber so motion direction reads clearly.
+          const r = overlay.role === "prev" ? (buf[off] >> 1) : Math.min(255, buf[off] + 40);
+          const g = (buf[off + 1] * 3) >> 2;
+          const b = overlay.role === "prev" ? Math.min(255, buf[off + 2] + 64) : (buf[off + 2] >> 1);
+          ctx.fillStyle = `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+          ctx.fillRect(originX + x * z, originY + y * z, z, z);
+        }
+      }
+      ctx.restore();
     }
   }
 

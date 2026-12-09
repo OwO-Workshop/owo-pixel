@@ -1,0 +1,617 @@
+// Deterministic integer-millisecond animation timeline controller, linked-cel store,
+// animation tag loop engine, and onion-skin ghost resolver for owo ui pixel.
+// Mirrors crates/owo-pixel-core/src/timeline.rs semantics with zero external deps.
+
+export const MAX_ONION_SKIN_FRAMES = 16;
+export const MIN_FRAME_DURATION_MS = 1;
+export const MAX_FRAME_DURATION_MS = 60000;
+export const DEFAULT_FRAME_DURATION_MS = 100;
+export const TAG_DIRECTIONS = Object.freeze(["forward", "reverse", "ping_pong"]);
+
+/** Clamp a frame duration to an integer millisecond value in [1, 60000]. */
+export function clampFrameDurationMs(raw) {
+  return clampInt(raw, MIN_FRAME_DURATION_MS, MAX_FRAME_DURATION_MS, DEFAULT_FRAME_DURATION_MS);
+}
+
+/** Validate an animation tag range against the current frame count. */
+export function validateTagRange(tag, frameCount) {
+  if (!tag || typeof tag !== "object") {
+    return { ok: false, error: "tag must be an object" };
+  }
+  const name = typeof tag.name === "string" ? tag.name.trim() : "";
+  if (!name || name.length > 64) {
+    return { ok: false, error: "tag name must be 1..64 characters" };
+  }
+  if (!Number.isInteger(frameCount) || frameCount < 1) {
+    return { ok: false, error: "timeline must have at least 1 frame" };
+  }
+  if (!Number.isInteger(tag.from) || !Number.isInteger(tag.to)) {
+    return { ok: false, error: "tag from/to must be integer frame indices" };
+  }
+  if (tag.from < 0 || tag.to < tag.from || tag.to >= frameCount) {
+    return { ok: false, error: `tag range ${tag.from}..${tag.to} out of bounds for ${frameCount} frames` };
+  }
+  const direction = typeof tag.direction === "string" ? tag.direction : "forward";
+  if (!TAG_DIRECTIONS.includes(direction)) {
+    return { ok: false, error: `unsupported tag direction: ${direction}` };
+  }
+  return { ok: true, value: { name, from: tag.from, to: tag.to, direction } };
+}
+
+function buildRangeSequence(from, to, direction) {
+  if (to < from) {
+    return [];
+  }
+  const seq = [];
+  if (direction === "reverse") {
+    for (let i = to; i >= from; i -= 1) {
+      seq.push(i);
+    }
+    return seq;
+  }
+  for (let i = from; i <= to; i += 1) {
+    seq.push(i);
+  }
+  if (direction === "ping_pong" && to > from) {
+    for (let i = to - 1; i > from; i -= 1) {
+      seq.push(i);
+    }
+  }
+  return seq;
+}
+
+function clampInt(val, min, max, fallback) {
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    return fallback;
+  }
+  const n = Math.trunc(val);
+  if (n < min) {
+    return min;
+  }
+  if (n > max) {
+    return max;
+  }
+  return n;
+}
+
+function celKey(layerId, frameId) {
+  return `${layerId}:${frameId}`;
+}
+
+/** Deterministic animation timeline, linked-cel, tag, and onion-skin state machine. */
+export class TimelineController {
+  constructor(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    this.width = Math.max(1, Math.trunc(opts.width || 64));
+    this.height = Math.max(1, Math.trunc(opts.height || 64));
+    const initialLayers = Array.isArray(opts.layerIds) && opts.layerIds.length > 0 ? opts.layerIds.slice() : [1];
+    this.layerIds = initialLayers.map((id) => Math.trunc(id));
+    this.activeLayerId = this.layerIds[0];
+
+    this._nextFrameId = 1;
+    this._nextCelId = 1;
+    this._cels = new Map();
+    this._celRefs = new Map();
+
+    this.frames = [];
+    this.tags = [];
+    this.activeTag = null;
+    this.direction = "forward";
+    this.looping = true;
+    this.state = "stopped";
+    this.sequencePos = 0;
+    this.activeFrameIndex = 0;
+    this.accumulatedMs = 0;
+    this.completedLoops = 0;
+
+    this.onionSkin = {
+      enabled: false,
+      prevFrames: 1,
+      nextFrames: 1,
+      opacity: 35,
+    };
+
+    this.addFrame(DEFAULT_FRAME_DURATION_MS);
+  }
+
+  _allocCel(sourceRgba) {
+    const celId = this._nextCelId;
+    this._nextCelId += 1;
+    const byteLen = this.width * this.height * 4;
+    const rgba =
+      sourceRgba instanceof Uint8ClampedArray && sourceRgba.length === byteLen
+        ? new Uint8ClampedArray(sourceRgba)
+        : new Uint8ClampedArray(byteLen);
+    const cel = { celId, rgba };
+    this._cels.set(celId, cel);
+    return cel;
+  }
+
+  _gcUnreferencedCels() {
+    const referenced = new Set(this._celRefs.values());
+    for (const celId of this._cels.keys()) {
+      if (!referenced.has(celId)) {
+        this._cels.delete(celId);
+      }
+    }
+  }
+
+  addLayer(layerId) {
+    const id = Math.trunc(layerId);
+    if (this.layerIds.includes(id)) {
+      return false;
+    }
+    this.layerIds.unshift(id);
+    for (const frame of this.frames) {
+      const cel = this._allocCel(null);
+      this._celRefs.set(celKey(id, frame.id), cel.celId);
+    }
+    return true;
+  }
+
+  addFrame(durationMs = DEFAULT_FRAME_DURATION_MS, cloneFromIndex = null) {
+    const frame = {
+      id: this._nextFrameId,
+      durationMs: clampFrameDurationMs(durationMs),
+    };
+    this._nextFrameId += 1;
+    const srcFrame =
+      Number.isInteger(cloneFromIndex) && cloneFromIndex >= 0 && cloneFromIndex < this.frames.length
+        ? this.frames[cloneFromIndex]
+        : null;
+
+    this.frames.push(frame);
+    for (const layerId of this.layerIds) {
+      const srcCel = srcFrame ? this._cels.get(this._celRefs.get(celKey(layerId, srcFrame.id))) : null;
+      const cel = this._allocCel(srcCel ? srcCel.rgba : null);
+      this._celRefs.set(celKey(layerId, frame.id), cel.celId);
+    }
+    this.sync();
+    return frame;
+  }
+
+  deleteFrame(frameIndex) {
+    if (this.frames.length <= 1) {
+      return false;
+    }
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return false;
+    }
+    const [removed] = this.frames.splice(frameIndex, 1);
+    for (const layerId of this.layerIds) {
+      this._celRefs.delete(celKey(layerId, removed.id));
+    }
+    this._gcUnreferencedCels();
+
+    // Reconcile tags against shortened timeline
+    const maxIdx = this.frames.length - 1;
+    const nextTags = [];
+    for (const tag of this.tags) {
+      let from = tag.from;
+      let to = tag.to;
+      if (frameIndex < from) {
+        from -= 1;
+        to -= 1;
+      } else if (frameIndex <= to) {
+        to -= 1;
+      }
+      if (from <= to && from >= 0 && to <= maxIdx) {
+        nextTags.push({ ...tag, from, to });
+      } else if (this.activeTag === tag.name) {
+        this.activeTag = null;
+      }
+    }
+    this.tags = nextTags;
+    this.sync();
+    return true;
+  }
+
+  setFrameDuration(frameIndex, durationMs) {
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return false;
+    }
+    this.frames[frameIndex].durationMs = clampFrameDurationMs(durationMs);
+    return true;
+  }
+
+  selectCell(layerId, frameIndex) {
+    if (!this.layerIds.includes(layerId)) {
+      return false;
+    }
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return false;
+    }
+    this.activeLayerId = layerId;
+    this.seekFrame(frameIndex);
+    return true;
+  }
+
+  getCel(layerId, frameIndex) {
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return null;
+    }
+    const frame = this.frames[frameIndex];
+    const celId = this._celRefs.get(celKey(layerId, frame.id));
+    if (celId === undefined) {
+      return null;
+    }
+    return this._cels.get(celId) || null;
+  }
+
+  linkCel(layerId, targetFrameIndex, sourceFrameIndex) {
+    if (!this.layerIds.includes(layerId)) {
+      return false;
+    }
+    if (
+      !Number.isInteger(targetFrameIndex) ||
+      !Number.isInteger(sourceFrameIndex) ||
+      targetFrameIndex < 0 ||
+      targetFrameIndex >= this.frames.length ||
+      sourceFrameIndex < 0 ||
+      sourceFrameIndex >= this.frames.length ||
+      targetFrameIndex === sourceFrameIndex
+    ) {
+      return false;
+    }
+    const srcFrame = this.frames[sourceFrameIndex];
+    const dstFrame = this.frames[targetFrameIndex];
+    const srcCelId = this._celRefs.get(celKey(layerId, srcFrame.id));
+    if (srcCelId === undefined) {
+      return false;
+    }
+    this._celRefs.set(celKey(layerId, dstFrame.id), srcCelId);
+    this._gcUnreferencedCels();
+    return true;
+  }
+
+  unlinkCel(layerId, frameIndex) {
+    const cel = this.getCel(layerId, frameIndex);
+    if (!cel) {
+      return false;
+    }
+    if (!this.isLinkedCel(layerId, frameIndex)) {
+      return true;
+    }
+    const clone = this._allocCel(cel.rgba);
+    const frame = this.frames[frameIndex];
+    this._celRefs.set(celKey(layerId, frame.id), clone.celId);
+    return true;
+  }
+
+  isLinkedCel(layerId, frameIndex) {
+    const cel = this.getCel(layerId, frameIndex);
+    if (!cel) {
+      return false;
+    }
+    let count = 0;
+    for (const frame of this.frames) {
+      if (this._celRefs.get(celKey(layerId, frame.id)) === cel.celId) {
+        count += 1;
+        if (count >= 2) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  addTag(tagSpec) {
+    const check = validateTagRange(tagSpec, this.frames.length);
+    if (!check.ok) {
+      return check;
+    }
+    const { name, from, to, direction } = check.value;
+    const existingIdx = this.tags.findIndex((t) => t.name === name);
+    const entry = { name, from, to, direction };
+    if (existingIdx >= 0) {
+      this.tags[existingIdx] = entry;
+    } else {
+      this.tags.push(entry);
+    }
+    this.sync();
+    return { ok: true, tag: entry };
+  }
+
+  setActiveTag(tagName) {
+    if (tagName === null || tagName === "") {
+      this.activeTag = null;
+    } else {
+      const found = this.tags.find((t) => t.name === tagName);
+      if (!found) {
+        return false;
+      }
+      this.activeTag = found.name;
+    }
+    this.sequencePos = 0;
+    this.accumulatedMs = 0;
+    this.completedLoops = 0;
+    this.sync();
+    return true;
+  }
+
+  setLooping(enabled) {
+    this.looping = Boolean(enabled);
+  }
+
+  setDirection(direction) {
+    if (!TAG_DIRECTIONS.includes(direction)) {
+      return false;
+    }
+    this.direction = direction;
+    if (this.activeTag === null) {
+      this.sequencePos = 0;
+      this.accumulatedMs = 0;
+      this.sync();
+    }
+    return true;
+  }
+
+  play() {
+    this.state = "playing";
+  }
+
+  pause() {
+    if (this.state === "playing") {
+      this.state = "paused";
+    }
+  }
+
+  stop() {
+    this.state = "stopped";
+    this.accumulatedMs = 0;
+    this.sequencePos = 0;
+    this.completedLoops = 0;
+    return this.sync();
+  }
+
+  _resolveSequence() {
+    const len = this.frames.length;
+    if (len === 0) {
+      return { seq: [], tagValid: false };
+    }
+    if (this.activeTag !== null) {
+      const tag = this.tags.find((t) => t.name === this.activeTag);
+      if (tag && tag.from >= 0 && tag.to >= tag.from && tag.to < len) {
+        return { seq: buildRangeSequence(tag.from, tag.to, tag.direction), tagValid: true };
+      }
+      return { seq: buildRangeSequence(0, len - 1, this.direction), tagValid: false };
+    }
+    return { seq: buildRangeSequence(0, len - 1, this.direction), tagValid: true };
+  }
+
+  activeSequence() {
+    return this._resolveSequence().seq;
+  }
+
+  sync() {
+    const prevFrame = this.activeFrameIndex;
+    const { seq, tagValid } = this._resolveSequence();
+    if (!tagValid) {
+      this.activeTag = null;
+    }
+    if (seq.length === 0) {
+      this.activeFrameIndex = 0;
+      this.sequencePos = 0;
+      return this._tickSnapshot(false, 0);
+    }
+    if (this.sequencePos >= seq.length) {
+      this.sequencePos = seq.length - 1;
+    }
+    this.activeFrameIndex = seq[this.sequencePos];
+    return this._tickSnapshot(this.activeFrameIndex !== prevFrame, 0);
+  }
+
+  seekFrame(frameIndex) {
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return this._tickSnapshot(false, 0);
+    }
+    const prevFrame = this.activeFrameIndex;
+    let { seq, tagValid } = this._resolveSequence();
+    if (!tagValid) {
+      this.activeTag = null;
+    }
+    let pos = seq.indexOf(frameIndex);
+    if (pos < 0) {
+      this.activeTag = null;
+      seq = this._resolveSequence().seq;
+      pos = Math.max(0, seq.indexOf(frameIndex));
+    }
+    this.sequencePos = pos;
+    this.activeFrameIndex = frameIndex;
+    this.accumulatedMs = 0;
+    return this._tickSnapshot(this.activeFrameIndex !== prevFrame, 0);
+  }
+
+  stepNext() {
+    const seq = this.activeSequence();
+    if (seq.length === 0) {
+      return this._tickSnapshot(false, 0);
+    }
+    const prev = this.activeFrameIndex;
+    this.sequencePos = (this.sequencePos + 1) % seq.length;
+    this.activeFrameIndex = seq[this.sequencePos];
+    this.accumulatedMs = 0;
+    return this._tickSnapshot(this.activeFrameIndex !== prev, 0);
+  }
+
+  stepPrev() {
+    const seq = this.activeSequence();
+    if (seq.length === 0) {
+      return this._tickSnapshot(false, 0);
+    }
+    const prev = this.activeFrameIndex;
+    this.sequencePos = (this.sequencePos + seq.length - 1) % seq.length;
+    this.activeFrameIndex = seq[this.sequencePos];
+    this.accumulatedMs = 0;
+    return this._tickSnapshot(this.activeFrameIndex !== prev, 0);
+  }
+
+  /** Advance playback by an integer millisecond delta matching Rust TimelinePlayer::advance_ms. */
+  advanceMs(deltaMs) {
+    if (this.frames.length === 0 || this.state !== "playing") {
+      return this.sync();
+    }
+    const dt = typeof deltaMs === "number" && Number.isFinite(deltaMs) && deltaMs > 0 ? Math.trunc(deltaMs) : 0;
+    const prevFrame = this.activeFrameIndex;
+    const { seq, tagValid } = this._resolveSequence();
+    if (!tagValid) {
+      this.activeTag = null;
+    }
+    if (this.sequencePos >= seq.length) {
+      this.sequencePos = seq.length - 1;
+    }
+
+    let remaining = this.accumulatedMs + dt;
+    let loopsDelta = 0;
+
+    if (this.looping) {
+      let cycleMs = 0;
+      for (const idx of seq) {
+        cycleMs += clampFrameDurationMs(this.frames[idx].durationMs);
+      }
+      if (cycleMs > 0 && remaining >= cycleMs) {
+        const fullCycles = Math.floor(remaining / cycleMs);
+        remaining %= cycleMs;
+        loopsDelta += fullCycles;
+      }
+    }
+
+    const maxSteps = seq.length + 1;
+    for (let step = 0; step < maxSteps; step += 1) {
+      const curFrame = seq[this.sequencePos];
+      const dur = clampFrameDurationMs(this.frames[curFrame].durationMs);
+      if (remaining < dur) {
+        break;
+      }
+      remaining -= dur;
+      if (this.sequencePos + 1 < seq.length) {
+        this.sequencePos += 1;
+      } else if (this.looping) {
+        this.sequencePos = 0;
+        loopsDelta += 1;
+      } else {
+        loopsDelta += 1;
+        this.state = "stopped";
+        remaining = 0;
+        break;
+      }
+    }
+
+    this.activeFrameIndex = seq[this.sequencePos];
+    this.accumulatedMs = Math.trunc(remaining);
+    this.completedLoops += loopsDelta;
+    return this._tickSnapshot(this.activeFrameIndex !== prevFrame, loopsDelta);
+  }
+
+  _tickSnapshot(frameChanged, loopsCompleted) {
+    const frame = this.frames[this.activeFrameIndex] || null;
+    return {
+      frameIndex: this.activeFrameIndex,
+      frameId: frame ? frame.id : null,
+      sequencePos: this.sequencePos,
+      accumulatedMs: this.accumulatedMs,
+      frameChanged,
+      loopsCompleted,
+      state: this.state,
+    };
+  }
+
+  setOnionSkin(opts) {
+    if (!opts || typeof opts !== "object") {
+      return;
+    }
+    if (typeof opts.enabled === "boolean") {
+      this.onionSkin.enabled = opts.enabled;
+    }
+    if (opts.prevFrames !== undefined) {
+      this.onionSkin.prevFrames = clampInt(opts.prevFrames, 0, MAX_ONION_SKIN_FRAMES, this.onionSkin.prevFrames);
+    }
+    if (opts.nextFrames !== undefined) {
+      this.onionSkin.nextFrames = clampInt(opts.nextFrames, 0, MAX_ONION_SKIN_FRAMES, this.onionSkin.nextFrames);
+    }
+    if (opts.opacity !== undefined) {
+      this.onionSkin.opacity = clampInt(opts.opacity, 1, 100, this.onionSkin.opacity);
+    }
+  }
+
+  /** Composite visible layers for frameIndex (bottom-to-top, last in layerIds is bottom). */
+  compositeFrame(frameIndex, visibleLayerSet = null) {
+    const out = new Uint8ClampedArray(this.width * this.height * 4);
+    if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
+      return out;
+    }
+    for (let li = this.layerIds.length - 1; li >= 0; li -= 1) {
+      const layerId = this.layerIds[li];
+      if (visibleLayerSet && !visibleLayerSet.has(layerId)) {
+        continue;
+      }
+      const cel = this.getCel(layerId, frameIndex);
+      if (!cel) {
+        continue;
+      }
+      const src = cel.rgba;
+      for (let i = 0; i < src.length; i += 4) {
+        const sa = src[i + 3];
+        if (sa === 0) {
+          continue;
+        }
+        if (sa === 255 || out[i + 3] === 0) {
+          out[i] = src[i];
+          out[i + 1] = src[i + 1];
+          out[i + 2] = src[i + 2];
+          out[i + 3] = sa;
+        } else {
+          const da = out[i + 3];
+          const inv = 255 - sa;
+          const outA = Math.min(255, sa + (((da * inv + 127) / 255) | 0));
+          const denom = outA * 255;
+          const half = denom >> 1;
+          out[i] = ((src[i] * sa * 255 + out[i] * da * inv + half) / denom) | 0;
+          out[i + 1] = ((src[i + 1] * sa * 255 + out[i + 1] * da * inv + half) / denom) | 0;
+          out[i + 2] = ((src[i + 2] * sa * 255 + out[i + 2] * da * inv + half) / denom) | 0;
+          out[i + 3] = outA;
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Resolve active onion-skin ghost frames around activeFrameIndex. */
+  getOnionSkinGhosts(visibleLayerSet = null) {
+    if (!this.onionSkin.enabled || this.frames.length <= 1) {
+      return [];
+    }
+    const ghosts = [];
+    const baseOpacity = this.onionSkin.opacity / 100;
+
+    for (let d = 1; d <= this.onionSkin.prevFrames; d += 1) {
+      const idx = this.activeFrameIndex - d;
+      if (idx < 0) {
+        break;
+      }
+      ghosts.push({
+        frameIndex: idx,
+        role: "prev",
+        distance: d,
+        alpha: Math.max(0.08, baseOpacity / d),
+        rgba: this.compositeFrame(idx, visibleLayerSet),
+      });
+    }
+
+    for (let d = 1; d <= this.onionSkin.nextFrames; d += 1) {
+      const idx = this.activeFrameIndex + d;
+      if (idx >= this.frames.length) {
+        break;
+      }
+      ghosts.push({
+        frameIndex: idx,
+        role: "next",
+        distance: d,
+        alpha: Math.max(0.08, baseOpacity / d),
+        rgba: this.compositeFrame(idx, visibleLayerSet),
+      });
+    }
+
+    return ghosts;
+  }
+}
