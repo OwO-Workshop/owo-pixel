@@ -11,7 +11,45 @@
     clippy::float_cmp_const
 )]
 
-use owo_pixel_core::CanvasSize;
+extern crate alloc;
+
+mod dither;
+mod fixed;
+mod noise;
+mod presets;
+mod rng;
+#[cfg(feature = "sim")]
+pub mod sim;
+
+pub use dither::{BayerMatrix, quantize_rgb_to_clut, quantize_rgba_buffer};
+pub use fixed::{I16F16, isqrt_u64};
+pub use noise::{
+    FractalConfig, FractalMode, MAX_OCTAVES, MAX_TOROIDAL_PERIOD, NoiseKind, ToroidalPeriod,
+    pixel_to_toroidal, sample_fractal, sample_noise, sample_perlin, sample_simplex2d, sample_value,
+    sample_worley,
+};
+pub use presets::{BiomePreset, GeneratedTexture, generate_preset, generate_preset_with_palette};
+pub use rng::{ChaCha8Rng, SplitMix64, hash_lattice_2d, mix64};
+
+use owo_pixel_core::{CanvasSize, ColorMode, CoreError};
+
+/// Fail-closed error type for all `owo-pixel-procgen` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcgenError {
+    Core(CoreError),
+    InvalidDimensions { width: u16, height: u16 },
+    InvalidPeriod { period_x: u16, period_y: u16 },
+    InvalidOctaves(u8),
+    EmptyOpaquePalette,
+    PaletteBudgetExceeded { max_entries: usize, actual: usize },
+    UnsupportedColorMode(ColorMode),
+}
+
+impl From<CoreError> for ProcgenError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
+    }
+}
 
 /// Wrap a signed lattice coordinate onto `[0, span)` using exact Euclidean modulo.
 pub const fn wrap_toroidal(coord: i32, span: u16) -> Option<u16> {

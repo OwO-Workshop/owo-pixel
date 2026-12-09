@@ -85,6 +85,7 @@ dependencies = [
 name = "owo-pixel-procgen"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "owo-pixel-core",
 ]
 
