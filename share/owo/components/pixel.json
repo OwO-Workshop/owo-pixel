@@ -13,8 +13,6 @@
     "bundle_dir": "share/owo/ui/pixel",
     "icon": "owo-pixel"
   },
-  "csp_opt_in": [],
-  "supports_mux_metal_stage": false,
   "default_policy_tier": "read-only",
   "purge_metadata": {
     "runtime_dir": "pixel",

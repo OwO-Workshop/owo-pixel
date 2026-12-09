@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """4-Tier verification suite (RULE-030) for PIX-01:
-- Tier 1 (Unit): Cargo workspace fmt/check/clippy/test + compile-time float_arithmetic denial in core & procgen.
-- Tier 2 (Integration): .owo-spec/ sync integrity, governance files, and share/owo/components/pixel.json schema validation.
-- Tier 3 (Sim): Cross-target wasm32-unknown-unknown build for owo-pixel-core & owo-pixel-procgen + native workspace check.
+- Tier 1 (Unit): Cargo workspace fmt/check/clippy/test (--locked) + compile-time float_arithmetic denial in core & procgen.
+- Tier 2 (Integration): .owo-spec/ sync integrity, bash -n scripts/sync-spec.sh, governance files, and share/owo/components/pixel.json schema validation.
+- Tier 3 (Sim): Cross-target wasm32-unknown-unknown build (--locked) for owo-pixel-core & owo-pixel-procgen + native workspace check.
 - Tier 4 (Agent Fuzzing): UI strict-CSP hygiene check + fail-closed fuzzing of malformed pixel.json & ui/ violations.
 """
 
@@ -14,8 +14,6 @@ import json
 import os
 import re
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -45,8 +43,12 @@ REQUIRED_UI_FILES = (
 )
 
 CSP_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("external_http_url", re.compile(r"https?://", re.IGNORECASE)),
-    ("protocol_relative_url", re.compile(r"""(?:src|href|url)\s*=\s*['"]//""", re.IGNORECASE)),
+    ("external_http_url", re.compile(r"(?:https?|wss?)://", re.IGNORECASE)),
+    (
+        "protocol_relative_url",
+        re.compile(r"""(?:(?:src|href)\s*=\s*['"]//|url\(\s*['"]?//|fetch\(\s*['"]//)""", re.IGNORECASE),
+    ),
+    ("javascript_url", re.compile(r"\bjavascript:", re.IGNORECASE)),
     ("wasm_api", re.compile(r"\bWebAssembly\b")),
     ("wasm_extension", re.compile(r"\.wasm\b", re.IGNORECASE)),
     ("wasm_unsafe_eval", re.compile(r"wasm-unsafe-eval", re.IGNORECASE)),
@@ -57,11 +59,20 @@ CSP_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 HTML_INLINE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("inline_script", re.compile(r"<script(?![^>]*\bsrc=)[^>]*>", re.IGNORECASE)),
+    ("inline_script", re.compile(r"<script(?![^>]*\ssrc=)[^>]*>", re.IGNORECASE)),
+    ("inline_script", re.compile(r"<script[^>]*\ssrc=[^>]*>(?!\s*</script\s*>)", re.IGNORECASE)),
     ("inline_style_tag", re.compile(r"<style\b", re.IGNORECASE)),
-    ("inline_event_handler", re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)),
-    ("inline_style_attr", re.compile(r"\bstyle\s*=", re.IGNORECASE)),
+    ("inline_event_handler", re.compile(r"\son[a-z]+\s*=", re.IGNORECASE)),
+    ("inline_style_attr", re.compile(r"\sstyle\s*=", re.IGNORECASE)),
 )
+
+META_CSP_RE = re.compile(
+    r"""<meta\s+[^>]*http-equiv\s*=\s*(?:"Content-Security-Policy"|'Content-Security-Policy')[^>]*content\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+    re.IGNORECASE,
+)
+
+FLOAT_DENY_RE = re.compile(r"(?m)^\s*#!\s*\[\s*(?:deny|forbid)\s*\([^)]*clippy::float_arithmetic")
+NO_STD_RE = re.compile(r"(?m)^\s*#!\s*\[\s*no_std\s*\]")
 
 
 def _resolve_ref(root_schema: dict[str, Any], ref: str) -> dict[str, Any]:
@@ -119,6 +130,16 @@ def validate_against_schema(
         if merged:
             errors.extend(validate_against_schema(instance, merged, root_schema, path))
         return errors
+
+    if "not" in schema and isinstance(schema["not"], dict):
+        if not validate_against_schema(instance, schema["not"], root_schema, path):
+            errors.append(
+                {
+                    "code": "forbidden_not_match",
+                    "field": path,
+                    "message": f"value {instance!r} matched forbidden 'not' subschema",
+                }
+            )
 
     if "const" in schema:
         expected_const = schema["const"]
@@ -182,16 +203,6 @@ def validate_against_schema(
                     "message": f"value {instance!r} does not match pattern {schema['pattern']!r}",
                 }
             )
-        if "not" in schema and isinstance(schema["not"], dict):
-            not_pattern = schema["not"].get("pattern")
-            if not_pattern and re.search(_compile_ecma_pattern(not_pattern), instance) is not None:
-                errors.append(
-                    {
-                        "code": "forbidden_pattern",
-                        "field": path,
-                        "message": f"value {instance!r} matched forbidden pattern {not_pattern!r}",
-                    }
-                )
 
     if isinstance(instance, list):
         if "maxItems" in schema and len(instance) > schema["maxItems"]:
@@ -205,7 +216,7 @@ def validate_against_schema(
         if schema.get("uniqueItems"):
             seen: list[Any] = []
             for item in instance:
-                if item in seen:
+                if any(type(item) is type(prev) and item == prev for prev in seen):
                     errors.append(
                         {"code": "duplicate_item", "field": path, "message": f"duplicate item {item!r}"}
                     )
@@ -260,15 +271,17 @@ def validate_pixel_manifest(data: Any, schema: dict[str, Any]) -> list[dict[str,
                     "message": f"direct_socket UTF-8 length {len(sock.encode('utf-8'))} > 103",
                 }
             )
-        if data.get("csp_opt_in") != []:
+        # Omitted csp_opt_in defaults to [] per schema; explicit non-empty opt-ins are forbidden.
+        if data.get("csp_opt_in", []) != []:
             errors.append(
                 {
                     "code": "csp_opt_in_forbidden",
                     "field": "$.csp_opt_in",
-                    "message": f"OwO Pixel must preserve strict CSP with csp_opt_in: [], got {data.get('csp_opt_in')!r}",
+                    "message": f"OwO Pixel must preserve strict CSP (csp_opt_in: []), got {data.get('csp_opt_in')!r}",
                 }
             )
-        if data.get("supports_mux_metal_stage") is not False:
+        # Omitted supports_mux_metal_stage defaults to false per schema.
+        if data.get("supports_mux_metal_stage", False) is not False:
             errors.append(
                 {
                     "code": "metal_stage_mismatch",
@@ -279,6 +292,18 @@ def validate_pixel_manifest(data: Any, schema: dict[str, Any]) -> list[dict[str,
     return errors
 
 
+def _has_strict_script_src_csp(html_text: str) -> bool:
+    stripped = re.sub(r"<!--.*?-->", "", html_text, flags=re.DOTALL)
+    for match in META_CSP_RE.finditer(stripped):
+        policy = match.group(1) or match.group(2) or ""
+        directives = [d.strip() for d in policy.split(";") if d.strip()]
+        for directive in directives:
+            tokens = directive.split()
+            if tokens and tokens[0].lower() == "script-src":
+                return tokens[1:] == ["'self'"]
+    return False
+
+
 def check_ui_content(rel_path: str, content: str) -> list[dict[str, str]]:
     """Check a single UI file for strict-CSP, zero-WASM, zero-CDN hygiene."""
     violations: list[dict[str, str]] = []
@@ -287,24 +312,26 @@ def check_ui_content(rel_path: str, content: str) -> list[dict[str, str]]:
             violations.append(
                 {"code": code, "file": rel_path, "message": f"forbidden pattern {code} found"}
             )
-    if rel_path.endswith(".html"):
+    if rel_path.lower().endswith(".html"):
         for code, pat in HTML_INLINE_PATTERNS:
             if pat.search(content):
                 violations.append(
                     {"code": code, "file": rel_path, "message": f"forbidden inline HTML pattern {code}"}
                 )
-        if "script-src 'self'" not in content:
+        if not _has_strict_script_src_csp(content):
             violations.append(
                 {
                     "code": "missing_strict_csp",
                     "file": rel_path,
-                    "message": "HTML must declare script-src 'self' CSP",
+                    "message": "HTML must declare <meta http-equiv=\"Content-Security-Policy\"> with exact script-src 'self'",
                 }
             )
     return violations
 
 
 def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
+    if ui_root.is_symlink():
+        return [{"code": "symlink_forbidden", "file": str(ui_root), "message": "ui/ root must not be a symlink"}]
     if not ui_root.is_dir():
         return [{"code": "missing_ui_dir", "file": str(ui_root), "message": "ui/ directory missing"}]
     violations: list[dict[str, str]] = []
@@ -354,9 +381,9 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
 
     for label, cmd in (
         ("cargo_fmt", ["cargo", "fmt", "--all", "--", "--check"]),
-        ("cargo_check", ["cargo", "check", "--workspace", "--all-targets"]),
-        ("cargo_clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
-        ("cargo_test", ["cargo", "test", "--workspace"]),
+        ("cargo_check", ["cargo", "check", "--locked", "--workspace", "--all-targets"]),
+        ("cargo_clippy", ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+        ("cargo_test", ["cargo", "test", "--locked", "--workspace"]),
     ):
         proc = _run(cmd, repo_root)
         checks.append(
@@ -371,13 +398,15 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
     for crate in ("owo-pixel-core", "owo-pixel-procgen"):
         lib_rs = repo_root / "crates" / crate / "src" / "lib.rs"
         clippy_toml = repo_root / "crates" / crate / "clippy.toml"
-        has_deny = lib_rs.is_file() and "clippy::float_arithmetic" in lib_rs.read_text(encoding="utf-8")
-        has_clippy_ban = clippy_toml.is_file() and '"f32"' in clippy_toml.read_text(encoding="utf-8")
+        lib_text = lib_rs.read_text(encoding="utf-8") if lib_rs.is_file() else ""
+        clippy_text = clippy_toml.read_text(encoding="utf-8") if clippy_toml.is_file() else ""
+        has_deny = bool(FLOAT_DENY_RE.search(lib_text)) and bool(NO_STD_RE.search(lib_text))
+        has_clippy_ban = '"f32"' in clippy_text and '"f64"' in clippy_text
         checks.append(
             {
                 "name": f"float_gate_{crate}",
                 "ok": has_deny and has_clippy_ban,
-                "detail": f"lib_rs_deny={has_deny}, clippy_toml_ban={has_clippy_ban}",
+                "detail": f"lib_rs_no_std_and_deny={has_deny}, clippy_toml_f32_f64={has_clippy_ban}",
             }
         )
 
@@ -420,10 +449,25 @@ def run_tier2_integration(repo_root: Path, spec_dir: str | None) -> dict[str, An
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             errors.extend(validate_pixel_manifest(manifest, schema))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             errors.append({"code": "json_error", "field": "pixel.json", "message": str(exc)})
 
     sync_script = repo_root / "scripts/sync-spec.sh"
+    if not sync_script.is_file():
+        errors.append(
+            {"code": "missing_sync_script", "field": "scripts/sync-spec.sh", "message": "missing sync-spec.sh"}
+        )
+    else:
+        syntax = _run(["bash", "-n", str(sync_script)], repo_root)
+        if syntax.returncode != 0:
+            errors.append(
+                {
+                    "code": "sync_script_syntax",
+                    "field": "scripts/sync-spec.sh",
+                    "message": syntax.stderr.strip() or "bash -n failed",
+                }
+            )
+
     resolved_spec = spec_dir or os.environ.get("OWO_SPEC_DIR")
     if not resolved_spec:
         sibling = repo_root.parent / "owo-spec"
@@ -442,10 +486,6 @@ def run_tier2_integration(repo_root: Path, spec_dir: str | None) -> dict[str, An
                     "message": proc.stderr.strip() or proc.stdout.strip() or "sync-spec --check failed",
                 }
             )
-    elif not sync_script.is_file():
-        errors.append(
-            {"code": "missing_sync_script", "field": "scripts/sync-spec.sh", "message": "missing sync-spec.sh"}
-        )
 
     return {
         "tier": 2,
@@ -465,6 +505,7 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
             [
                 "cargo",
                 "check",
+                "--locked",
                 "--target",
                 "wasm32-unknown-unknown",
                 "-p",
@@ -473,7 +514,7 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
                 "owo-pixel-procgen",
             ],
         ),
-        ("native_workspace", ["cargo", "check", "--workspace"]),
+        ("native_workspace", ["cargo", "check", "--locked", "--workspace"]),
     ):
         proc = _run(cmd, repo_root)
         checks.append(
@@ -500,72 +541,87 @@ def run_tier4_fuzz(repo_root: Path) -> dict[str, Any]:
         if not (repo_root / rel).is_file():
             errors.append({"code": "missing_ui_file", "field": rel, "message": f"missing {rel}"})
 
-    ui_violations = check_ui_tree(repo_root / "ui")
-    errors.extend(ui_violations)
+    errors.extend(check_ui_tree(repo_root / "ui"))
 
-    # Negative fuzz cases against manifest validator
     schema_path = repo_root / ".owo-spec/schemas/v1/component-manifest.schema.json"
     manifest_path = repo_root / "share/owo/components/pixel.json"
     fuzz_passed = 0
     fuzz_total = 0
 
-    if schema_path.is_file() and manifest_path.is_file():
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        base = json.loads(manifest_path.read_text(encoding="utf-8"))
-        bad_manifests: list[tuple[str, dict[str, Any]]] = []
+    if not schema_path.is_file() or not manifest_path.is_file():
+        errors.append(
+            {
+                "code": "missing_fuzz_inputs",
+                "field": "pixel.json",
+                "message": "schema or manifest missing for Tier 4 fuzzing",
+            }
+        )
+    else:
+        try:
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            base = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append({"code": "fuzz_load_error", "field": "pixel.json", "message": str(exc)})
+        else:
+            bad_manifests: list[tuple[str, str, dict[str, Any]]] = []
 
-        m1 = copy.deepcopy(base)
-        m1["csp_opt_in"] = ["wasm-unsafe-eval"]
-        bad_manifests.append(("wasm_csp_opt_in", m1))
+            m1 = copy.deepcopy(base)
+            m1["csp_opt_in"] = ["wasm-unsafe-eval"]
+            bad_manifests.append(("wasm_csp_opt_in", "csp_opt_in_forbidden", m1))
 
-        m2 = copy.deepcopy(base)
-        m2["supports_mux_metal_stage"] = True
-        bad_manifests.append(("metal_stage_true", m2))
+            m2 = copy.deepcopy(base)
+            m2["supports_mux_metal_stage"] = True
+            bad_manifests.append(("metal_stage_true", "metal_stage_mismatch", m2))
 
-        m3 = copy.deepcopy(base)
-        m3["binary_path"] = "../escape/owo-pixeld"
-        bad_manifests.append(("path_traversal", m3))
+            m3 = copy.deepcopy(base)
+            m3["binary_path"] = "../escape/owo-pixeld"
+            bad_manifests.append(("path_traversal", "forbidden_not_match", m3))
 
-        m4 = copy.deepcopy(base)
-        m4["unknown_field"] = "bad"
-        bad_manifests.append(("additional_property", m4))
+            m4 = copy.deepcopy(base)
+            m4["unknown_field"] = "bad"
+            bad_manifests.append(("additional_property", "additional_property", m4))
 
-        m5 = copy.deepcopy(base)
-        m5["direct_socket"] = "/" + ("a" * 105)
-        bad_manifests.append(("sun_len_overflow", m5))
+            m5 = copy.deepcopy(base)
+            m5["direct_socket"] = "/" + ("a" * 105)
+            bad_manifests.append(("sun_len_overflow", "sun_len_exceeded", m5))
 
-        for name, candidate in bad_manifests:
-            fuzz_total += 1
-            errs = validate_pixel_manifest(candidate, schema)
-            if errs:
-                fuzz_passed += 1
-            else:
-                errors.append(
-                    {
-                        "code": "fuzz_manifest_accepted",
-                        "field": name,
-                        "message": f"malformed manifest {name} was unexpectedly accepted",
-                    }
-                )
+            for name, expected_code, candidate in bad_manifests:
+                fuzz_total += 1
+                errs = validate_pixel_manifest(candidate, schema)
+                codes = {e["code"] for e in errs}
+                if expected_code in codes:
+                    fuzz_passed += 1
+                else:
+                    errors.append(
+                        {
+                            "code": "fuzz_manifest_missed",
+                            "field": name,
+                            "message": f"expected {expected_code}, got {sorted(codes)}",
+                        }
+                    )
 
-    # Negative fuzz cases against UI CSP checker
-    bad_ui_samples: list[tuple[str, str, str]] = [
-        ("cdn_font", "ui/index.html", '<link href="https://fonts.googleapis.com/css">'),
-        ("wasm_load", "ui/app.js", "WebAssembly.instantiateStreaming(fetch('core.wasm'));"),
-        ("inline_script", "ui/index.html", "<script>alert(1)</script>"),
-        ("inline_handler", "ui/index.html", '<button onclick="go()">x</button>'),
-        ("unsafe_eval_csp", "ui/index.html", "script-src 'self' 'wasm-unsafe-eval'"),
+    strict_meta = '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">'
+    bad_ui_samples: list[tuple[str, str, str, str]] = [
+        ("cdn_font", "external_http_url", "ui/index.html", f'{strict_meta}<link href="https://fonts.googleapis.com/css">'),
+        ("css_proto_rel", "protocol_relative_url", "ui/styles.css", "body { background: url(//cdn.example/x.png); }"),
+        ("wasm_load", "wasm_api", "ui/app.js", "WebAssembly.instantiateStreaming(fetch('core.wasm'));"),
+        ("inline_script", "inline_script", "ui/index.html", f"{strict_meta}<script>alert(1)</script>"),
+        ("data_src_bypass", "inline_script", "ui/index.html", f'{strict_meta}<script data-src="./a.js">alert(1)</script>'),
+        ("inline_handler", "inline_event_handler", "ui/index.html", f'{strict_meta}<button onclick="go()">x</button>'),
+        ("unsafe_eval_csp", "wasm_unsafe_eval", "ui/index.html", '<meta http-equiv="Content-Security-Policy" content="script-src \'self\' \'wasm-unsafe-eval\'">'),
+        ("wildcard_csp", "missing_strict_csp", "ui/index.html", '<meta http-equiv="Content-Security-Policy" content="script-src \'self\' *">'),
     ]
-    for name, rel, payload in bad_ui_samples:
+    for name, expected_code, rel, payload in bad_ui_samples:
         fuzz_total += 1
-        if check_ui_content(rel, payload):
+        codes = {v["code"] for v in check_ui_content(rel, payload)}
+        if expected_code in codes:
             fuzz_passed += 1
         else:
             errors.append(
                 {
-                    "code": "fuzz_ui_accepted",
+                    "code": "fuzz_ui_missed",
                     "field": name,
-                    "message": f"malformed UI payload {name} was unexpectedly accepted",
+                    "message": f"expected {expected_code}, got {sorted(codes)}",
                 }
             )
 
@@ -596,9 +652,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_manifest:
         schema_path = repo_root / ".owo-spec/schemas/v1/component-manifest.schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        manifest = json.loads(Path(args.check_manifest).read_text(encoding="utf-8"))
-        errs = validate_pixel_manifest(manifest, schema)
+        try:
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            manifest = json.loads(Path(args.check_manifest).read_text(encoding="utf-8"))
+            errs = validate_pixel_manifest(manifest, schema)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            errs = [{"code": "manifest_load_error", "field": "$", "message": str(exc)}]
         print(json.dumps({"ok": len(errs) == 0, "errors": errs}, indent=2))
         return 0 if not errs else 1
 
