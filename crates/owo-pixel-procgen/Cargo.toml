@@ -7,8 +7,18 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+sim = []
+
 [dependencies]
+blake3 = { version = "1", default-features = false }
 owo-pixel-core = { path = "../owo-pixel-core" }
+
+[[example]]
+name = "wasm_parity"
+crate-type = ["cdylib"]
+required-features = ["sim"]
 
 [lints]
 workspace = true
