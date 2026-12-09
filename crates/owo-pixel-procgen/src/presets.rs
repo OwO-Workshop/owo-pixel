@@ -9,7 +9,7 @@ use owo_pixel_core::{
     Rgba8, Rgba32Buffer,
 };
 
-use crate::dither::{BayerMatrix, quantize_rgba_buffer};
+use crate::dither::{BayerMatrix, quantize_rgb_to_clut, quantize_rgba_buffer};
 use crate::noise::{
     FractalConfig, FractalMode, NoiseKind, ToroidalPeriod, pixel_to_toroidal, sample_fractal,
     sample_noise,
@@ -327,19 +327,21 @@ pub fn generate_preset_with_palette(
     if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
         return Err(ProcgenError::InvalidDimensions { width, height });
     }
+    if mode != ColorMode::Rgba32 {
+        let _ = quantize_rgb_to_clut(Rgba8::BLACK, palette, mode)?;
+    }
 
     // Derive per-layer sub-seeds deterministically via ChaCha8Rng.
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ preset_domain_tag(preset));
     let s0 = rng.next_u64();
     let s1 = rng.next_u64();
-    let s2 = rng.next_u64();
 
     let stops = preset.clut16_stops();
     let mut rgba = Rgba32Buffer::new_filled(width, height, Rgba8::BLACK)?;
 
     for py in 0..height {
         for px in 0..width {
-            let value = eval_preset_pixel(preset, s0, s1, s2, px, py, width, height)?;
+            let value = eval_preset_pixel(preset, s0, s1, px, py, width, height)?;
             let color = sample_ramp(&stops, value);
             rgba.set(px, py, color)?;
         }
@@ -372,8 +374,11 @@ const fn preset_domain_tag(preset: BiomePreset) -> u64 {
 
 fn sample_ramp(stops: &[Rgba8; 16], t: I16F16) -> Rgba8 {
     let clamped = t.clamp_unit().to_bits() as u32;
-    let scaled = clamped * 15; // [0, 15 << 16]
-    let idx = (scaled >> 16).min(14) as usize;
+    if clamped >= I16F16::ONE.to_bits() as u32 {
+        return stops[15];
+    }
+    let scaled = clamped * 15; // [0, 15 << 16)
+    let idx = (scaled >> 16) as usize;
     let frac = (scaled & 0xFFFF) as i32;
     let a = stops[idx];
     let b = stops[idx + 1];
@@ -385,12 +390,10 @@ fn sample_ramp(stops: &[Rgba8; 16], t: I16F16) -> Rgba8 {
     Rgba8::new(lerp_ch(a.r, b.r), lerp_ch(a.g, b.g), lerp_ch(a.b, b.b), 255)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_preset_pixel(
     preset: BiomePreset,
     s0: u64,
     s1: u64,
-    s2: u64,
     px: u16,
     py: u16,
     width: u16,
@@ -608,7 +611,7 @@ fn eval_preset_pixel(
                     gain: I16F16::HALF,
                     base_period: p_canopy,
                 },
-                s2,
+                s1,
                 cu,
                 cv,
             )?;

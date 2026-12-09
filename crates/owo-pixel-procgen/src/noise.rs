@@ -104,8 +104,10 @@ pub const fn pixel_to_toroidal(
 ) -> (I16F16, I16F16) {
     let w = if width == 0 { 1 } else { width as i64 };
     let h = if height == 0 { 1 } else { height as i64 };
-    let u = (((px as i64) * (period.period_x as i64)) << 16) / w;
-    let v = (((py as i64) * (period.period_y as i64)) << 16) / h;
+    let span_x = (period.period_x as i64) << 16;
+    let span_y = (period.period_y as i64) << 16;
+    let u = ((((px as i64) * (period.period_x as i64)) << 16) / w).rem_euclid(span_x);
+    let v = ((((py as i64) * (period.period_y as i64)) << 16) / h).rem_euclid(span_y);
     (I16F16::from_bits(u as i32), I16F16::from_bits(v as i32))
 }
 

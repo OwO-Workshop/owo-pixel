@@ -3,14 +3,11 @@
 //! All operations saturate rather than panic on overflow and never use
 //! floating-point instructions.
 
-use core::ops::{Add, Mul, Neg, Sub};
-
 /// Signed `16.16` fixed-point number (`1.0 == 65_536`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 pub struct I16F16(pub i32);
 
 impl I16F16 {
-    pub const FRAC_BITS: u32 = 16;
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1 << 16);
     pub const HALF: Self = Self(1 << 15);
@@ -35,16 +32,6 @@ impl I16F16 {
         Self((value as i32) << 16)
     }
 
-    /// Construct from an exact integer ratio `num / den`, returning `None` if `den == 0`.
-    #[inline]
-    pub const fn from_ratio(num: i64, den: i64) -> Option<Self> {
-        if den == 0 {
-            return None;
-        }
-        let scaled = (num.saturating_mul(1 << 16)) / den;
-        Some(Self(clamp_i64_to_i32(scaled)))
-    }
-
     /// Floor to the greatest integer `<= self`.
     #[inline]
     pub const fn floor_int(self) -> i32 {
@@ -67,12 +54,6 @@ impl I16F16 {
     #[inline]
     pub const fn saturating_sub(self, rhs: Self) -> Self {
         Self(self.0.saturating_sub(rhs.0))
-    }
-
-    /// Saturating negation.
-    #[inline]
-    pub const fn saturating_neg(self) -> Self {
-        Self(self.0.saturating_neg())
     }
 
     /// Saturating absolute value.
@@ -143,46 +124,7 @@ impl I16F16 {
             return Self::ZERO;
         }
         let scaled = (self.0 as u64) << 16;
-        Self(isqrt_u64(scaled) as i32)
-    }
-
-    /// Map a unit value in `[0, ONE]` to `0..=255`.
-    #[inline]
-    pub const fn to_u8_unit(self) -> u8 {
-        let clamped = self.clamp_unit().0 as u32;
-        ((clamped * 255 + 32_768) >> 16) as u8
-    }
-}
-
-impl Add for I16F16 {
-    type Output = Self;
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        self.saturating_add(rhs)
-    }
-}
-
-impl Sub for I16F16 {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        self.saturating_sub(rhs)
-    }
-}
-
-impl Mul for I16F16 {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self::mul(self, rhs)
-    }
-}
-
-impl Neg for I16F16 {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        self.saturating_neg()
+        Self(scaled.isqrt() as i32)
     }
 }
 
@@ -195,25 +137,4 @@ const fn clamp_i64_to_i32(v: i64) -> i32 {
     } else {
         v as i32
     }
-}
-
-/// Exact integer square root `floor(sqrt(n))` using restoring bit-by-bit convergence.
-#[inline]
-pub const fn isqrt_u64(mut n: u64) -> u64 {
-    let mut res = 0u64;
-    let mut bit = 1u64 << 62;
-    while bit > n {
-        bit >>= 2;
-    }
-    while bit != 0 {
-        let trial = res + bit;
-        if n >= trial {
-            n -= trial;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    res
 }

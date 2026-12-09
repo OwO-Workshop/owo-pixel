@@ -2,7 +2,7 @@
 
 use owo_pixel_core::{
     ColorMode, Indexed4Buffer, Indexed8Buffer, MAX_PALETTE_INDEXED4, MAX_PALETTE_INDEXED8, Palette,
-    PixelBuffer, Rgba8, Rgba32Buffer,
+    PixelBuffer, PixelValue, Rgba8, Rgba32Buffer,
 };
 
 use crate::ProcgenError;
@@ -144,48 +144,32 @@ pub fn quantize_rgba_buffer(
     let w = src.width();
     let h = src.height();
 
-    match mode {
-        ColorMode::Rgba32 => Ok(PixelBuffer::Rgba32(src.clone())),
+    let mut out = match mode {
+        ColorMode::Rgba32 => return Ok(PixelBuffer::Rgba32(src.clone())),
         ColorMode::Indexed4 => {
-            // Validate palette before allocating/looping.
             let _ = quantize_rgb_to_clut(Rgba8::BLACK, palette, mode)?;
-            let mut out = Indexed4Buffer::new_filled(w, h, 0)?;
-            let strength = i16::from(dither_strength);
-            for y in 0..h {
-                for x in 0..w {
-                    let c = src.get(x, y)?;
-                    let off = dither.signed_offset(x, y, strength);
-                    let dithered = Rgba8::new(
-                        apply_dither_channel(c.r, off),
-                        apply_dither_channel(c.g, off),
-                        apply_dither_channel(c.b, off),
-                        c.a,
-                    );
-                    let idx = quantize_rgb_to_clut(dithered, palette, mode)?;
-                    out.set(x, y, idx)?;
-                }
-            }
-            Ok(PixelBuffer::Indexed4(out))
+            PixelBuffer::Indexed4(Indexed4Buffer::new_filled(w, h, 0)?)
         }
         ColorMode::Indexed8 => {
             let _ = quantize_rgb_to_clut(Rgba8::BLACK, palette, mode)?;
-            let mut out = Indexed8Buffer::new_filled(w, h, 0)?;
-            let strength = i16::from(dither_strength);
-            for y in 0..h {
-                for x in 0..w {
-                    let c = src.get(x, y)?;
-                    let off = dither.signed_offset(x, y, strength);
-                    let dithered = Rgba8::new(
-                        apply_dither_channel(c.r, off),
-                        apply_dither_channel(c.g, off),
-                        apply_dither_channel(c.b, off),
-                        c.a,
-                    );
-                    let idx = quantize_rgb_to_clut(dithered, palette, mode)?;
-                    out.set(x, y, idx)?;
-                }
-            }
-            Ok(PixelBuffer::Indexed8(out))
+            PixelBuffer::Indexed8(Indexed8Buffer::new_filled(w, h, 0)?)
+        }
+    };
+
+    let strength = i16::from(dither_strength);
+    for y in 0..h {
+        for x in 0..w {
+            let c = src.get(x, y)?;
+            let off = dither.signed_offset(x, y, strength);
+            let dithered = Rgba8::new(
+                apply_dither_channel(c.r, off),
+                apply_dither_channel(c.g, off),
+                apply_dither_channel(c.b, off),
+                c.a,
+            );
+            let idx = quantize_rgb_to_clut(dithered, palette, mode)?;
+            out.set_pixel(x, y, PixelValue::Index(idx))?;
         }
     }
+    Ok(out)
 }

@@ -7,9 +7,10 @@
 
 use owo_pixel_core::{ColorMode, Palette, Rgba8, Rgba32Buffer};
 use owo_pixel_procgen::{
-    BayerMatrix, ChaCha8Rng, FractalConfig, FractalMode, I16F16, NoiseKind, ProcgenError,
-    SplitMix64, ToroidalPeriod, quantize_rgb_to_clut, quantize_rgba_buffer, sample_fractal,
-    sample_noise, sample_worley, wrap_toroidal,
+    BayerMatrix, BiomePreset, ChaCha8Rng, FractalConfig, FractalMode, I16F16, MAX_TOROIDAL_PERIOD,
+    NoiseKind, ProcgenError, SplitMix64, ToroidalPeriod, generate_preset_with_palette,
+    pixel_to_toroidal, quantize_rgb_to_clut, quantize_rgba_buffer, sample_fractal, sample_noise,
+    sample_worley, wrap_toroidal,
 };
 
 #[test]
@@ -250,4 +251,37 @@ fn clut_quantization_picks_nearest_opaque_and_fails_closed_on_empty() {
     assert_eq!(quantized.color_mode(), ColorMode::Indexed4);
     assert_eq!(quantized.width(), 8);
     assert_eq!(quantized.height(), 8);
+}
+
+#[test]
+fn review_regressions_ramp_peak_toroidal_wrap_and_palette_precheck() {
+    // Regression 1: sample_ramp at t == ONE must hit stops[15] (not snap back to stops[14]).
+    for preset in BiomePreset::ALL {
+        let stops = preset.clut16_stops();
+        let pal8 = preset.palette(ColorMode::Indexed8);
+        assert_eq!(pal8.entries().len(), 256);
+        assert_eq!(pal8.entries()[0], stops[0], "{preset:?} entry 0");
+        assert_eq!(pal8.entries()[255], stops[15], "{preset:?} entry 255");
+    }
+
+    // Regression 2: pixel_to_toroidal wraps in i64 before i32 cast for out-of-range coords.
+    let max_p = ToroidalPeriod::new(MAX_TOROIDAL_PERIOD, MAX_TOROIDAL_PERIOD).expect("max period");
+    let (u, v) = pixel_to_toroidal(2, 3, 0, 1, max_p);
+    assert!(u.to_bits() >= 0 && u.to_bits() < (i32::from(MAX_TOROIDAL_PERIOD) << 16));
+    assert!(v.to_bits() >= 0 && v.to_bits() < (i32::from(MAX_TOROIDAL_PERIOD) << 16));
+
+    // Regression 3: invalid palette fails closed before allocating a 2048x2048 Rgba32Buffer.
+    let empty = Palette::new(ColorMode::Indexed4, vec![], None).expect("empty pal");
+    assert_eq!(
+        generate_preset_with_palette(
+            BiomePreset::Rock,
+            0,
+            2048,
+            2048,
+            ColorMode::Indexed4,
+            &empty,
+            BayerMatrix::Bayer4x4,
+        ),
+        Err(ProcgenError::EmptyOpaquePalette)
+    );
 }

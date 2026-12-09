@@ -22,7 +22,7 @@ mod rng;
 pub mod sim;
 
 pub use dither::{BayerMatrix, quantize_rgb_to_clut, quantize_rgba_buffer};
-pub use fixed::{I16F16, isqrt_u64};
+pub use fixed::I16F16;
 pub use noise::{
     FractalConfig, FractalMode, MAX_OCTAVES, MAX_TOROIDAL_PERIOD, NoiseKind, ToroidalPeriod,
     pixel_to_toroidal, sample_fractal, sample_noise, sample_perlin, sample_simplex2d, sample_value,
