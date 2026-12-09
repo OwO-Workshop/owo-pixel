@@ -12,9 +12,16 @@ name = "owo-pixeld"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = { version = "1", default-features = false }
 owo-pixel-core = { path = "../owo-pixel-core" }
 owo-pixel-io = { path = "../owo-pixel-io" }
 owo-pixel-procgen = { path = "../owo-pixel-procgen" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true
