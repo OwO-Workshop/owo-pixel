@@ -8,6 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3 = { version = "1", default-features = false }
+lz4_flex = { version = "0.11", default-features = false, features = ["checked-decode", "safe-encode", "safe-decode"] }
 owo-pixel-core = { path = "../owo-pixel-core" }
 
 [lints]
