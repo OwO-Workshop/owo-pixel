@@ -1,0 +1,2067 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<title>Draft Spec &amp; MVP Ticket Plan · OwO Pixel (OwO-Workshop/owo-pixel)</title>
+<style>
+  :root {
+    --paper: #f7f6f2;
+    --card: #ffffff;
+    --ink: #1c1917;
+    --ink-muted: #57534e;
+    --ink-faint: #78716c;
+    --brass: #b45309;
+    --brass-soft: #fef3c7;
+    --brass-border: #f59e0b;
+    --line: #e7e5e0;
+    --line-strong: #d6d3cb;
+    --code-bg: #1c1917;
+    --code-fg: #f5f5f4;
+    --pill-bg: #f0eee8;
+    --ok-bg: #dcfce7;
+    --ok-fg: #166534;
+    --warn-bg: #fef3c7;
+    --warn-fg: #92400e;
+    --danger-bg: #fee2e2;
+    --danger-fg: #991b1b;
+    --info-bg: #e0f2fe;
+    --info-fg: #075985;
+    --purple-bg: #f3e8ff;
+    --purple-fg: #6b21a8;
+    --radius: 12px;
+    --radius-sm: 7px;
+    --shadow: 0 1px 2px rgba(28, 25, 23, 0.05), 0 4px 14px rgba(28, 25, 23, 0.04);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Top Header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(247, 246, 242, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: var(--ink);
+    color: var(--brass-soft);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 13px;
+    letter-spacing: -0.02em;
+    border: 1.5px solid var(--brass);
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-weight: 700;
+    font-size: 15px;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-family: var(--font-mono);
+  }
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .badge-brass { background: var(--brass-soft); color: var(--brass); border-color: #fcd34d; }
+  .badge-neutral { background: var(--pill-bg); color: var(--ink-muted); border-color: var(--line-strong); }
+  .badge-ok { background: var(--ok-bg); color: var(--ok-fg); border-color: #86efac; }
+  .badge-info { background: var(--info-bg); color: var(--info-fg); border-color: #7dd3fc; }
+  .badge-warn { background: var(--warn-bg); color: var(--warn-fg); border-color: #fcd34d; }
+  .badge-danger { background: var(--danger-bg); color: var(--danger-fg); border-color: #fca5a5; }
+  .badge-purple { background: var(--purple-bg); color: var(--purple-fg); border-color: #d8b4fe; }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    color: var(--ink);
+    padding: 7px 13px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .btn:hover { border-color: var(--brass); color: var(--brass); }
+  .btn-primary {
+    background: var(--brass);
+    border-color: var(--brass);
+    color: #ffffff;
+  }
+  .btn-primary:hover { background: #92400e; border-color: #92400e; color: #ffffff; }
+
+  /* Layout */
+  .layout {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 28px 24px 72px;
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+
+  /* Sticky Left TOC */
+  .toc {
+    position: sticky;
+    top: 76px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 14px;
+    box-shadow: var(--shadow);
+  }
+  .toc-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-faint);
+    padding: 0 10px 8px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 8px;
+  }
+  .toc-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .toc-link {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    text-decoration: none;
+    color: var(--ink-muted);
+    font-size: 13px;
+    font-weight: 500;
+    border-left: 2.5px solid transparent;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .toc-link:hover { background: var(--paper); color: var(--ink); }
+  .toc-link.active {
+    background: var(--brass-soft);
+    color: var(--brass);
+    font-weight: 700;
+    border-left-color: var(--brass);
+  }
+  .toc-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    opacity: 0.78;
+    flex-shrink: 0;
+  }
+  .toc-meta {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--ink-faint);
+    display: grid;
+    gap: 5px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .toc-meta code {
+    font-size: 11px;
+    background: var(--paper);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--ink);
+  }
+
+  /* Main Content */
+  .main {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    min-width: 0;
+  }
+
+  .hero {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-top: 4px solid var(--brass);
+    border-radius: var(--radius);
+    padding: 26px 28px;
+    box-shadow: var(--shadow);
+  }
+  .hero-kicker {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--brass);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 6px;
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 28px;
+    line-height: 1.22;
+    letter-spacing: -0.02em;
+  }
+  .hero p {
+    margin: 0 0 16px;
+    color: var(--ink-muted);
+    font-size: 15.5px;
+    max-width: 82ch;
+  }
+  .stat-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 16px;
+  }
+  .stat-box {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 11px 14px;
+  }
+  .stat-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-faint);
+    font-weight: 700;
+  }
+  .stat-val {
+    font-family: var(--font-mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--ink);
+    margin-top: 2px;
+  }
+
+  /* Spec Section Cards */
+  section.spec-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 26px 28px;
+    box-shadow: var(--shadow);
+    scroll-margin-top: 80px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 20px;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-num {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--brass);
+    background: var(--brass-soft);
+    border: 1px solid #fcd34d;
+    padding: 2px 8px;
+    border-radius: 6px;
+  }
+  h3 {
+    margin: 22px 0 10px;
+    font-size: 15.5px;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+  p { margin: 0 0 12px; }
+  ul, ol { margin: 0 0 14px; padding-left: 22px; }
+  li { margin-bottom: 5px; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #9a3412;
+  }
+
+  /* Callouts */
+  .callout {
+    border: 1px solid var(--line-strong);
+    border-left: 4px solid var(--brass);
+    background: #fffbeb;
+    border-radius: 8px;
+    padding: 13px 16px;
+    margin: 14px 0 18px;
+    font-size: 14px;
+  }
+  .callout strong { color: #92400e; }
+  .callout-blue {
+    border-left-color: #0284c7;
+    background: #f0f9ff;
+  }
+  .callout-blue strong { color: #075985; }
+  .callout-green {
+    border-left-color: #15803d;
+    background: #f0fdf4;
+  }
+  .callout-green strong { color: #166534; }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    margin: 12px 0 18px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    text-align: left;
+  }
+  thead th {
+    background: var(--paper);
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 10px 13px;
+    border-bottom: 1px solid var(--line-strong);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 13px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: #faf9f5; }
+
+  /* Two-column mini grid */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin: 12px 0 18px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: 12px 0 18px;
+  }
+  .mini-card {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 14px 15px;
+  }
+  .mini-card h4 {
+    margin: 0 0 6px;
+    font-size: 13.5px;
+    font-family: var(--font-mono);
+    color: var(--ink);
+  }
+  .mini-card p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-muted);
+  }
+
+  /* Code blocks with 1-click Copy */
+  .code-block {
+    position: relative;
+    margin: 12px 0 18px;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid #292524;
+    background: var(--code-bg);
+  }
+  .code-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    background: #292524;
+    border-bottom: 1px solid #3f3a36;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #d6d3d1;
+  }
+  .copy-btn {
+    appearance: none;
+    border: 1px solid #57534e;
+    background: #1c1917;
+    color: #f5f5f4;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .copy-btn:hover { border-color: #f59e0b; color: #fcd34d; }
+  .copy-btn.copied { background: #166534; border-color: #22c55e; color: #ffffff; }
+  .code-block pre {
+    margin: 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--code-fg);
+  }
+  .code-block pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+
+  /* FigJam Diagram container */
+  .diagram-frame {
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    overflow: hidden;
+    background: #faf9f5;
+    margin: 14px 0 20px;
+  }
+  .diagram-caption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 14px;
+    background: var(--paper);
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-family: var(--font-mono);
+  }
+  .diagram-frame svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  /* Interactive Ticket Explorer (§8) */
+  .filter-bar {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .filter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .filter-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-faint);
+    min-width: 72px;
+  }
+  .pill {
+    appearance: none;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    color: var(--ink-muted);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: all 0.12s;
+  }
+  .pill:hover { border-color: var(--brass); color: var(--brass); }
+  .pill.active {
+    background: var(--brass);
+    border-color: var(--brass);
+    color: #ffffff;
+  }
+  .explorer-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .ticket-count {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    font-weight: 600;
+  }
+  .ticket-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ticket-card {
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--card);
+    overflow: hidden;
+    transition: border-color 0.15s;
+  }
+  .ticket-card:hover { border-color: var(--brass-border); }
+  .ticket-header {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    padding: 13px 16px;
+    cursor: pointer;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    font-family: inherit;
+  }
+  .ticket-head-left {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ticket-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ticket-id {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 13px;
+    color: var(--brass);
+    background: var(--brass-soft);
+    border: 1px solid #fcd34d;
+    padding: 1px 7px;
+    border-radius: 5px;
+  }
+  .ticket-title {
+    font-weight: 700;
+    font-size: 14.5px;
+    color: var(--ink);
+  }
+  .ticket-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ticket-chevron {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--ink-faint);
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: var(--paper);
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .ticket-body {
+    display: none;
+    padding: 0 16px 16px;
+    border-top: 1px solid var(--line);
+    background: #fcfbf8;
+  }
+  .ticket-card.open .ticket-body { display: block; }
+  .ticket-scope {
+    margin: 12px 0;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .tiers-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .tier-box {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 9px 11px;
+    font-size: 12.5px;
+  }
+  .tier-tag {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--brass);
+    margin-bottom: 3px;
+  }
+  .empty-state {
+    padding: 28px;
+    text-align: center;
+    color: var(--ink-muted);
+    background: var(--paper);
+    border: 1px dashed var(--line-strong);
+    border-radius: 10px;
+    font-size: 14px;
+  }
+
+  /* Responsive */
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    .toc { position: static; }
+    .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-4, .tiers-grid { grid-template-columns: 1fr; }
+  }
+
+  /* Print / PDF */
+  @media print {
+    body { background: #ffffff; font-size: 11pt; }
+    .topbar, .toc, .filter-bar, .explorer-toolbar .btn, .copy-btn { display: none !important; }
+    .layout { display: block; padding: 0; max-width: 100%; }
+    section.spec-card, .hero { box-shadow: none; break-inside: avoid-page; border: 1px solid #d6d3cb; margin-bottom: 14pt; }
+    .ticket-body { display: block !important; }
+    .ticket-card { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">PX</div>
+      <div>
+        <div class="brand-title">Draft Spec &amp; MVP Ticket Plan · OwO Pixel (OwO-Workshop/owo-pixel)</div>
+        <div class="brand-sub">The OwO Line · Layer 2 Product · Apache-2.0 · Zero-WASM Canvas2D · 17 Tickets / 8 Waves</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="badge badge-brass">DRAFT SPEC v1</span>
+      <span class="badge badge-ok">CSP: script-src 'self'</span>
+      <button type="button" class="btn btn-primary" id="print-btn">Print / PDF</button>
+    </div>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="toc" aria-label="Table of Contents">
+    <div class="toc-title">Specification Sections</div>
+    <ul class="toc-list" id="toc-list">
+      <li><a class="toc-link active" href="#sec-1"><span class="toc-num">§1</span><span>Product &amp; Positioning</span></a></li>
+      <li><a class="toc-link" href="#sec-2"><span class="toc-num">§2</span><span>Identity &amp; Zero-WASM UI</span></a></li>
+      <li><a class="toc-link" href="#sec-3"><span class="toc-num">§3</span><span>Core Subset &amp; Architecture</span></a></li>
+      <li><a class="toc-link" href="#sec-4"><span class="toc-num">§4</span><span>Seeded Noise &amp; CLUT Gen</span></a></li>
+      <li><a class="toc-link" href="#sec-5"><span class="toc-num">§5</span><span>Live Agent Painting &amp; MCP</span></a></li>
+      <li><a class="toc-link" href="#sec-6"><span class="toc-num">§6</span><span>File Formats &amp; Interop</span></a></li>
+      <li><a class="toc-link" href="#sec-7"><span class="toc-num">§7</span><span>Security &amp; 4-Tier Testing</span></a></li>
+      <li><a class="toc-link" href="#sec-8"><span class="toc-num">§8</span><span>Interactive Ticket Plan</span></a></li>
+    </ul>
+    <div class="toc-meta">
+      <div><strong>Repos:</strong> <code>owo-spec</code>, <code>owo-pixel</code></div>
+      <div><strong>Daemon:</strong> <code>libexec/owo-pixeld</code></div>
+      <div><strong>MCP:</strong> <code>owo_pixel_*</code></div>
+      <div><strong>UI:</strong> <code>owo ui pixel</code></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="hero">
+      <div class="hero-kicker">OwO-Workshop / owo-pixel · Architecture &amp; Execution Blueprint</div>
+      <h1>OwO Pixel — Local-First Pixel Art, Sprite Animation &amp; PS1/N64 Retro Texture Editor</h1>
+      <p>
+        An Aseprite-inspired, deterministically reproducible pixel editor built for The OwO Line (Layer 2, Apache-2.0).
+        OwO Pixel realizes and supersedes <code>owo-texture</code> from <code>owo-engine</code> §6, pairs zero-WASM 120 Hz
+        Canvas2D rendering with an integer-exact Rust core, and streams live, watchable AI agent painting directly into
+        <code>owo ui pixel</code> with instant human takeover and single-keystroke batch undo.
+      </p>
+      <div class="stat-strip">
+        <div class="stat-box">
+          <div class="stat-label">Arithmetic Invariant</div>
+          <div class="stat-val">0 Floats (I16F16)</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Engine CLUT Targets</div>
+          <div class="stat-val">64² / 128² · 4/8-bit</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">WebView CSP Posture</div>
+          <div class="stat-val">Zero-WASM Canvas2D</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">MVP Execution Plan</div>
+          <div class="stat-val">17 Tickets · 8 Waves</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- §1 -->
+    <section class="spec-card" id="sec-1">
+      <div class="sec-head">
+        <h2><span class="sec-num">§1</span> Product Description &amp; Positioning</h2>
+        <span class="badge badge-neutral">Layer 2 · Apache-2.0</span>
+      </div>
+      <p>
+        <strong>OwO Pixel</strong> (<code>OwO-Workshop/owo-pixel</code>) is the local-first pixel art, sprite animation,
+        and PS1/N64-era retro texture studio of The OwO Line. It combines the tactile speed of Aseprite's core sprite
+        workflow with deterministic fixed-point procedural texture generation and first-class agentic collaboration over
+        the OwO 3-surface contract (CLI, MCP, and WebView UI).
+      </p>
+      <div class="callout">
+        <strong>Supersedes <code>owo-texture</code> (<code>owo-engine</code> §6):</strong>
+        Rather than shipping a standalone one-off texture CLI inside <code>owo-engine</code>, OwO Pixel realizes the full
+        <code>owo-texture</code> mandate—seamless tiled procedural generation, Bayer dithering, and hardware-accurate
+        4-bit/8-bit CLUT quantization—inside a dedicated Layer 2 product that also handles hand-painted sprites,
+        frame-by-frame animation, and <code>.aseprite</code> round-tripping.
+      </div>
+
+      <h3>Direct Ecosystem Composition</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>OwO Engine Composition</h4>
+          <p>
+            First-class presets and validators for <code>64×64</code> and <code>128×128</code> seamless textures in
+            <code>Indexed4</code> (16-color, 4-bit CLUT) and <code>Indexed8</code> (256-color, 8-bit CLUT) modes bound
+            to the canonical 256-entry Palette LUT. Export gates enforce power-of-two dimensions, CLUT budget caps,
+            and toroidal edge continuity before assets enter an engine build.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>OwO Spec Composition</h4>
+          <p>
+            Built-in <code>16×16</code> 2-color <strong>OwO Buddy</strong> sprite preset with exact palette locking,
+            animation tag conventions, and <code>owo-buddies.json</code> sprite-sheet export mode so every OwO product
+            can author and animate its canonical buddy sprites natively.
+          </p>
+        </div>
+      </div>
+
+      <h3>MVP Scope Boundaries</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>In Scope (MVP)</th>
+              <th>Explicitly Deferred (Post-MVP)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Indexed4</code>, <code>Indexed8</code>, <code>Rgba32</code> canvases; layers, groups, linked/sparse cels, tags, onion-skinning</td>
+              <td>Scripting VM (Lua/JS plugin runtime) — agents drive via <code>owo_pixel_*</code> MCP &amp; CLI instead</td>
+            </tr>
+            <tr>
+              <td>Pixel-perfect pencil, Bresenham/midpoint primitives, flood fill, Bayer dither brush, symmetry, tile-wrap mode</td>
+              <td>Vector paths, arbitrary floating-point rotation/skew (RotSprite), pressure-sensitive stylus curves</td>
+            </tr>
+            <tr>
+              <td>8 deterministic seeded biome texture generators (<code>.rock</code>..<code>.foliage</code>) with exact toroidal tiling</td>
+              <td>3D viewport UV painting (handled downstream in <code>OwO Engine</code> previewers)</td>
+            </tr>
+            <tr>
+              <td><code>.opix</code> native format, deterministic PNG/GIF/JSON sheets, <code>owo-engine</code> CLUT export, <code>.aseprite</code> R/W</td>
+              <td>Cloud sync, collaborative remote multiplayer, PSD/Krita/WebP/APNG importers</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- §2 -->
+    <section class="spec-card" id="sec-2">
+      <div class="sec-head">
+        <h2><span class="sec-num">§2</span> Canonical Identity &amp; Zero-WASM Canvas2D Choice</h2>
+        <span class="badge badge-info">owo-maker.md Contract</span>
+      </div>
+
+      <h3>Canonical Product Identity Table</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Identity Field</th>
+              <th>Canonical Value</th>
+              <th>Notes / Enforcement</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Product / Repo</strong></td>
+              <td><code>OwO Pixel</code> · <code>OwO-Workshop/owo-pixel</code></td>
+              <td>Layer 2 product, Apache-2.0, pinned <code>.owo-spec/</code></td>
+            </tr>
+            <tr>
+              <td><strong>CLI Entrypoint</strong></td>
+              <td><code>bin/owo pixel</code></td>
+              <td>Subcommand dispatch via core <code>owo</code> multiplexer</td>
+            </tr>
+            <tr>
+              <td><strong>Background Daemon</strong></td>
+              <td><code>libexec/owo-pixeld</code></td>
+              <td>Owns canvas state, undo stacks, <code>owod.sock</code> + <code>control.sock</code> (<code>0600</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>MCP Surface</strong></td>
+              <td><code>owo mcp --service pixel</code> · <code>owo_pixel_*</code></td>
+              <td>1:1 parity with CLI; fail-closed <code>services.pixel</code> policy</td>
+            </tr>
+            <tr>
+              <td><strong>UI Surface</strong></td>
+              <td><code>owo ui pixel</code></td>
+              <td>Headless WebView / hardened loopback tab, 9 OwO themes</td>
+            </tr>
+            <tr>
+              <td><strong>User Config</strong></td>
+              <td><code>~/.config/owo/pixel.toml</code></td>
+              <td>Validated against <code>schemas/v1/pixel.schema.json</code>; <code>local_only = true</code></td>
+            </tr>
+            <tr>
+              <td><strong>Component Manifest</strong></td>
+              <td><code>share/owo/components/pixel.json</code></td>
+              <td>Declares binaries, sockets, MCP tools, UI route, and icon</td>
+            </tr>
+            <tr>
+              <td><strong>Data / State Dir</strong></td>
+              <td><code>~/Library/Application Support/owo/pixel/</code></td>
+              <td>Mode <code>0700</code>; holds sockets, autosave WAL, recent index</td>
+            </tr>
+            <tr>
+              <td><strong>Packaging Dependency</strong></td>
+              <td><code>depends_on "owo"</code></td>
+              <td>Homebrew formula / OwO Control Plane installer requirement</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="code-block">
+          <div class="code-header">
+            <span>~/.config/owo/pixel.toml</span>
+            <button type="button" class="copy-btn" data-copy="cfg-toml">Copy</button>
+          </div>
+          <pre><code id="cfg-toml"># Validated by schemas/v1/pixel.schema.json
+local_only = true
+default_color_mode = "indexed8"
+default_canvas = [64, 64]
+tile_wrap_preview = true
+max_undo_batches = 256
+
+[agent]
+live_stream = true
+human_takeover_on_pointer_down = true
+human_takeover_on_escape = true</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>share/owo/components/pixel.json</span>
+            <button type="button" class="copy-btn" data-copy="comp-json">Copy</button>
+          </div>
+          <pre><code id="comp-json">{
+  "id": "pixel",
+  "name": "OwO Pixel",
+  "layer": 2,
+  "license": "Apache-2.0",
+  "cli": "bin/owo pixel",
+  "daemon": "libexec/owo-pixeld",
+  "mcp_service": "pixel",
+  "ui_surface": "pixel",
+  "depends_on": ["owo"]
+}</code></pre>
+        </div>
+      </div>
+
+      <h3>Why Zero-WASM Canvas2D?</h3>
+      <div class="callout callout-blue">
+        <strong>Strict CSP Preservation:</strong> <code>policies/security.md</code> mandates
+        <code>script-src 'self'</code> across all OwO WebViews with <strong>zero</strong>
+        <code>'wasm-unsafe-eval'</code> or <code>'unsafe-eval'</code> relaxations. Running the pixel engine natively in
+        <code>libexec/owo-pixeld</code> and streaming dirty rectangles to a pure Canvas2D viewport preserves the exact
+        security posture of the entire OwO Control Plane while hitting 120 Hz integer zoom.
+      </div>
+      <ul>
+        <li><strong>Crisp Nearest-Neighbor at 120 Hz:</strong> HTML5 Canvas2D with <code>ctx.imageSmoothingEnabled = false</code> renders integer zoom levels <code>1×..64×</code> with zero sub-pixel blur, crisp pixel-grid overlays (at <code>≥8×</code>), and instantaneous <code>3×3</code> tile-wrap ghosting around the active canvas bounds.</li>
+        <li><strong>Dirty-Rect Streaming:</strong> Because pixel canvases are compact (typically <code>16×16</code> to <code>512×512</code>), <code>owo-pixeld</code> pushes only changed <code>DirtyRect { x, y, w, h, rgba }</code> tiles over the local stream, keeping per-stroke IPC latency well under a single 8.3 ms frame budget.</li>
+        <li><strong>Cross-Target <code>wasm32</code> Sim Parity Still Enforced:</strong> Even though the production UI uses zero WASM, <code>owo-pixel-core</code> and <code>owo-pixel-procgen</code> remain <code>no_std</code>-friendly and compile cleanly to <code>wasm32-unknown-unknown</code> in CI so Tier-3 Sim tests prove bit-exact <code>blake3</code> canvas hashes across <code>aarch64-macos</code>, <code>x86_64-linux</code>, and <code>wasm32</code>.</li>
+      </ul>
+    </section>
+
+    <!-- §3 -->
+    <section class="spec-card" id="sec-3">
+      <div class="sec-head">
+        <h2><span class="sec-num">§3</span> Aseprite-Mirrored Core Subset &amp; Workspace Architecture</h2>
+        <span class="badge badge-brass">5 Crates · Transactional Bus</span>
+      </div>
+
+      <!-- FigJam-style inline SVG Architecture Diagram (RULE-049) -->
+      <div class="diagram-frame">
+        <svg viewBox="0 0 1040 432" role="img" aria-label="OwO Pixel FigJam Architecture Diagram">
+          <defs>
+            <pattern id="figjam-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+              <circle cx="2" cy="2" r="1.25" fill="#d6d3cb" />
+            </pattern>
+            <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="114%">
+              <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1c1917" flood-opacity="0.07" />
+            </filter>
+            <marker id="arrow-brass" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#b45309" />
+            </marker>
+            <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0369a1" />
+            </marker>
+            <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7e22ce" />
+            </marker>
+          </defs>
+
+          <!-- Dotted FigJam Canvas -->
+          <rect x="0" y="0" width="1040" height="432" fill="#faf9f5" />
+          <rect x="0" y="0" width="1040" height="432" fill="url(#figjam-dots)" />
+
+          <!-- Header pill on canvas -->
+          <rect x="28" y="14" width="356" height="24" rx="12" fill="#ffffff" stroke="#e7e5e0" stroke-width="1" />
+          <text x="42" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#57534e">OWO PIXEL · SYSTEM ARCHITECTURE (RULE-049)</text>
+
+          <!-- Card 1: OwO 3-Surface Contract (Top-Left) -->
+          <g filter="url(#card-shadow)">
+            <rect x="28" y="54" width="436" height="148" rx="14" fill="#fef3c7" stroke="#d97706" stroke-width="1.8" />
+            <rect x="44" y="68" width="128" height="22" rx="6" fill="#fde68a" />
+            <text x="53" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#92400e">SURFACE LAYER</text>
+            <text x="44" y="112" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#1c1917">OwO 3-Surface Contract</text>
+            <text x="44" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#44403c">• bin/owo pixel — deterministic CLI dispatch</text>
+            <text x="44" y="157" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#44403c">• owo_pixel_* MCP — 1:1 parity + Micro-Approvals</text>
+            <text x="44" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#44403c">• owo ui pixel — Canvas2D zero-CSP (120 Hz, 1×..64×)</text>
+          </g>
+
+          <!-- Card 2: libexec/owo-pixeld (Top-Right) -->
+          <g filter="url(#card-shadow)">
+            <rect x="576" y="54" width="436" height="148" rx="14" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.8" />
+            <rect x="592" y="68" width="136" height="22" rx="6" fill="#bae6fd" />
+            <text x="601" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#075985">CONTROL DAEMON</text>
+            <text x="592" y="112" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#1c1917">libexec/owo-pixeld</text>
+            <text x="592" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#334155">• 0600 AF_UNIX (owod.sock + control.sock)</text>
+            <text x="592" y="157" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#334155">• PixelCommand / PixelEvent transactional bus</text>
+            <text x="592" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#334155">• ActorId (Human | Agent) + Human Takeover Lock</text>
+          </g>
+
+          <!-- Card 3: owo-pixel-core & owo-pixel-procgen (Bottom-Right) -->
+          <g filter="url(#card-shadow)">
+            <rect x="576" y="264" width="436" height="148" rx="14" fill="#dcfce7" stroke="#15803d" stroke-width="1.8" />
+            <rect x="592" y="278" width="166" height="22" rx="6" fill="#bbf7d0" />
+            <text x="601" y="293" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#166534">INTEGER RUST ENGINE</text>
+            <text x="592" y="322" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#1c1917">owo-pixel-core &amp; owo-pixel-procgen</text>
+            <text x="592" y="346" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#1e293b">• #![deny(clippy::float_arithmetic)] (I16F16)</text>
+            <text x="592" y="367" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#1e293b">• Indexed4/8 CLUT, layers, cels, tags, tile-wrap</text>
+            <text x="592" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#1e293b">• Toroidal noise (8 biomes) &amp; Bayer 2/4/8 dither</text>
+          </g>
+
+          <!-- Card 4: Outputs & Interop (Bottom-Left) -->
+          <g filter="url(#card-shadow)">
+            <rect x="28" y="264" width="436" height="148" rx="14" fill="#f3e8ff" stroke="#7e22ce" stroke-width="1.8" />
+            <rect x="44" y="278" width="154" height="22" rx="6" fill="#e9d5ff" />
+            <text x="53" y="293" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#6b21a8">IO &amp; ECOSYSTEM</text>
+            <text x="44" y="322" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#1c1917">Outputs &amp; Interop (owo-pixel-io)</text>
+            <text x="44" y="346" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#3b0764">• .opix (lz4_flex + blake3), PNG, GIF, Sheet JSON</text>
+            <text x="44" y="367" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#3b0764">• OwO Engine 64×64/128×128 4/8-bit CLUT + LUT</text>
+            <text x="44" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#3b0764">• OwO Spec 16×16 Buddies · .aseprite binary R/W</text>
+          </g>
+
+          <!-- Arrow 1 <-> 2 (Horizontal bidirectional) -->
+          <path d="M 468 128 C 502 114, 538 114, 572 128" fill="none" stroke="#b45309" stroke-width="2.2" marker-start="url(#arrow-brass)" marker-end="url(#arrow-brass)" />
+          <rect x="480" y="96" width="80" height="19" rx="5" fill="#ffffff" stroke="#fcd34d" stroke-width="1" />
+          <text x="520" y="109" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#92400e">owo-ctl/v1</text>
+          <text x="520" y="144" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#78716c">dirty-rects</text>
+
+          <!-- Arrow 2 <-> 3 (Vertical bidirectional) -->
+          <path d="M 794 206 C 808 226, 808 240, 794 260" fill="none" stroke="#0369a1" stroke-width="2.2" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)" />
+          <rect x="814" y="222" width="132" height="20" rx="5" fill="#ffffff" stroke="#7dd3fc" stroke-width="1" />
+          <text x="880" y="236" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#075985">Transactional Ops</text>
+
+          <!-- Arrow 3 -> 4 (Horizontal unidirectional) -->
+          <path d="M 572 338 C 538 352, 502 352, 468 338" fill="none" stroke="#7e22ce" stroke-width="2.2" marker-end="url(#arrow-purple)" />
+          <rect x="476" y="313" width="88" height="19" rx="5" fill="#ffffff" stroke="#d8b4fe" stroke-width="1" />
+          <text x="520" y="326" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#6b21a8">atomic save</text>
+        </svg>
+        <div class="diagram-caption">
+          <span>Fig 1. OwO Pixel 3-Surface ↔ Daemon ↔ Integer Core ↔ IO Pipeline</span>
+          <span>Zero-WASM · Zone B1 Local-Only</span>
+        </div>
+      </div>
+
+      <h3>Workspace Crates &amp; UI Package (5 Modules)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Crate / Dir</th>
+              <th>Responsibility</th>
+              <th>Key Invariants</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>owo-pixel-core</code></td>
+              <td>Document model, canvas buffers, layers/groups, sparse &amp; linked cels, frames, tags, drawing/selection tools, transactional command/event bus, undo/redo</td>
+              <td><code>#![deny(clippy::float_arithmetic)]</code>; compiles on <code>aarch64-macos</code>, <code>x86_64-linux</code>, <code>wasm32</code></td>
+            </tr>
+            <tr>
+              <td><code>owo-pixel-procgen</code></td>
+              <td>Deterministic seeded noise (Value, Perlin, Simplex 2D, Worley, fBm/Ridged/Turbulence), toroidal tiling, Bayer dithering, CLUT quantization, 8 biome presets</td>
+              <td><code>I16F16</code> fixed-point + <code>ChaCha8Rng</code>/SplitMix64; zero platform variance</td>
+            </tr>
+            <tr>
+              <td><code>owo-pixel-io</code></td>
+              <td><code>.opix</code> native format, deterministic PNG/GIF/JSON sprite-sheet export, <code>owo-engine</code> 4/8-bit CLUT export, <code>.aseprite</code> binary importer/exporter</td>
+              <td>Atomic <code>mktemp</code>+<code>fsync</code>+<code>rename</code>; strict zip-bomb &amp; dimension caps</td>
+            </tr>
+            <tr>
+              <td><code>owo-pixeld</code></td>
+              <td>Local daemon (<code>libexec/owo-pixeld</code>), <code>0600</code> AF_UNIX sockets, peer UID auth, <code>owo-ctl/v1</code>, live event fan-out, Human Takeover Lock, CLI/MCP handlers</td>
+              <td>Zero outbound network; fail-closed <code>services.pixel</code> &amp; Micro-Approval gating</td>
+            </tr>
+            <tr>
+              <td><code>ui/</code></td>
+              <td><code>owo ui pixel</code> WebView shell built on OwO UI Kit (9 themes), Canvas2D 120 Hz viewport, <code>3×3</code> tile preview, palette/timeline/procgen docks, live agent overlay</td>
+              <td>Strict <code>script-src 'self'</code> CSP; zero WASM, zero external CDNs/fonts</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Document Model &amp; Transactional Bus</h3>
+      <ul>
+        <li><strong>Color Modes:</strong> <code>Indexed4</code> (16-color CLUT, index 0 optional transparency), <code>Indexed8</code> (256-color CLUT), and <code>Rgba32</code> (8-bit per channel premultiplied-free canonical RGBA).</li>
+        <li><strong>Layers, Groups &amp; Cels:</strong> Hierarchical layer tree with visibility, lock, opacity (<code>0..=255</code>), and integer-exact blend modes (<code>Normal</code>, <code>Multiply</code>, <code>Screen</code>, <code>Overlay</code>, <code>Add</code>, <code>Subtract</code>). Cels are stored sparsely (minimal bounding box) and support <em>linked cels</em> (shared cel ID across frames).</li>
+        <li><strong>Timeline &amp; Seamless Tile-Wrap:</strong> Frames carry <code>duration_ms: u32</code>; named animation tags define <code>[from, to]</code> ranges with <code>Forward</code>, <code>Reverse</code>, or <code>PingPong</code> playback and configurable onion-skinning (prev/next tint &amp; opacity). Document-level <code>wrap_x: bool</code> and <code>wrap_y: bool</code> wrap all brush strokes, flood fills, selections, and transforms seamlessly modulo canvas dimensions.</li>
+        <li><strong>Transactional Bus:</strong> Every state mutation enters as a validated <code>PixelCommand</code> tagged with <code>ActorId { Human | Agent(session_id) }</code> and <code>BatchId</code>, emitting ordered <code>PixelEvent</code> records (including minimal <code>DirtyRect</code> bounds) for live UI streaming and deterministic undo/redo replay.</li>
+      </ul>
+
+      <h3>Aseprite-Mirrored Core Tool Subset</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Tool / Operation</th>
+              <th>Deterministic Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Drawing</strong></td>
+              <td>Pixel-Perfect Pencil</td>
+              <td>Integer 1 px+ brush with real-time L-corner removal (removes 3-pixel right-angle jaggies)</td>
+            </tr>
+            <tr>
+              <td><strong>Drawing</strong></td>
+              <td>Eraser &amp; Eyedropper</td>
+              <td>Index-0 / alpha-0 erase; samples active cel or composited stack (respects palette index)</td>
+            </tr>
+            <tr>
+              <td><strong>Primitives</strong></td>
+              <td>Line, Rect, Midpoint Ellipse</td>
+              <td>Bresenham integer line, crisp rect (outline/fill), integer midpoint ellipse (outline/fill)</td>
+            </tr>
+            <tr>
+              <td><strong>Fill</strong></td>
+              <td>4/8-Connected Flood Fill</td>
+              <td>Iterative scanline fill with optional contiguous toggle and toroidal edge wrapping</td>
+            </tr>
+            <tr>
+              <td><strong>Shading</strong></td>
+              <td>Bayer Dither &amp; Ramp Brush</td>
+              <td>Ordered <code>2×2</code>, <code>4×4</code>, <code>8×8</code> Bayer matrices stepping cleanly across palette ramps</td>
+            </tr>
+            <tr>
+              <td><strong>Symmetry</strong></td>
+              <td>X / Y / Quad Mirror</td>
+              <td>Integer axis (pixel-center or pixel-edge) mirroring applied inside <code>PixelCommand</code></td>
+            </tr>
+            <tr>
+              <td><strong>Selection</strong></td>
+              <td>Rect, Lasso, Magic Wand</td>
+              <td>1-bit selection mask; wand supports 4/8-connectivity and contiguous/global index match</td>
+            </tr>
+            <tr>
+              <td><strong>Transform</strong></td>
+              <td>Flip, Rot90, Tile-Offset</td>
+              <td>Lossless integer H/V flip, 90°/180°/270° rotation, and cyclic <code>(dx, dy)</code> seam-shift</td>
+            </tr>
+            <tr>
+              <td><strong>Palette</strong></td>
+              <td>Swap, Remap, Quantize</td>
+              <td>Live index swap, palette-to-palette nearest-color remap, integer CLUT quantization</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- §4 -->
+    <section class="spec-card" id="sec-4">
+      <div class="sec-head">
+        <h2><span class="sec-num">§4</span> Deterministic Seeded Noise &amp; Retro Texture Generators</h2>
+        <span class="badge badge-ok">#![deny(clippy::float_arithmetic)]</span>
+      </div>
+      <p>
+        <code>owo-pixel-procgen</code> replaces floating-point noise libraries with a 100% integer and
+        <code>I16F16</code> fixed-point pipeline seeded by <code>ChaCha8Rng</code> / SplitMix64. Given identical
+        <code>(seed, preset, width, height, palette)</code>, output pixels are <strong>bit-exact</strong> across
+        <code>aarch64-macos</code>, <code>x86_64-linux</code>, and <code>wasm32</code>.
+      </p>
+
+      <h3>Noise Primitives &amp; Exact Toroidal Tiling</h3>
+      <ul>
+        <li><strong>Core Generators:</strong> Value noise, Perlin gradient noise (integer 8-direction unit lattice gradients), Simplex 2D (skewed fixed-point lattice), and Worley cellular noise (<code>F1</code>, <code>F2</code>, <code>F2 - F1</code> Euclidean-squared integer distance).</li>
+        <li><strong>Fractal Combinators:</strong> <code>fBm</code>, <code>Ridged</code>, and <code>Turbulence</code> with integer octave counts, lacunarity <code>2×</code> (bit-shift), and fixed-point persistence.</li>
+        <li><strong>Exact Toroidal Tiling (<code>wrap_x</code> / <code>wrap_y</code>):</strong> Lattice coordinates wrap via exact integer modulo <code>rem_euclid(period)</code> before hashing, guaranteeing mathematically zero seam discontinuity at tile borders without 4D projection drift.</li>
+        <li><strong>Dithering &amp; CLUT Quantization:</strong> Scalar height/material fields map through ordered <code>2×2</code>, <code>4×4</code>, or <code>8×8</code> Bayer threshold matrices and integer RGB distance matching directly into <code>Indexed4</code> (16-color) or <code>Indexed8</code> (256-color) CLUT palettes.</li>
+      </ul>
+
+      <h3>8 One-Shot Retro Biome Presets</h3>
+      <p>All 8 presets default to seamless <code>64×64</code> or <code>128×128</code> <code>Indexed4</code>/<code>Indexed8</code> canvases ready for direct <code>OwO Engine</code> ingestion:</p>
+      <div class="grid-4">
+        <div class="mini-card"><h4>.rock</h4><p>Worley <code>F2-F1</code> fractures + Ridged fBm crags, 4×4 Bayer slate CLUT</p></div>
+        <div class="mini-card"><h4>.sand</h4><p>Anisotropic Perlin wind ripples + fine Value grain, 2×2 Bayer warm ochre</p></div>
+        <div class="mini-card"><h4>.mud</h4><p>Low-frequency fBm puddles + Worley clods, glossy highlight ramp</p></div>
+        <div class="mini-card"><h4>.snow</h4><p>Soft Perlin drifts + sparse specular sparkle mask, cool blue shadow CLUT</p></div>
+        <div class="mini-card"><h4>.ice</h4><p>Sharp Worley <code>F2-F1</code> crystal veins + cyan/white 8×8 Bayer frost</p></div>
+        <div class="mini-card"><h4>.wood</h4><p>Stretched domain-warped rings + knot Worley cells, plank mortar option</p></div>
+        <div class="mini-card"><h4>.brick</h4><p>Integer running-bond mortar mask + per-brick Value tint &amp; chipped edges</p></div>
+        <div class="mini-card"><h4>.foliage</h4><p>Clustered Simplex leaf canopies + dark occlusion crevices, 4-bit green CLUT</p></div>
+      </div>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span>One-shot CLI / MCP deterministic texture generation</span>
+          <button type="button" class="copy-btn" data-copy="procgen-cli">Copy</button>
+        </div>
+        <pre><code id="procgen-cli"># Generate a bit-exact 64x64 4-bit CLUT seamless rock texture for OwO Engine
+owo pixel procgen --preset .rock --seed 0x0W0_5EED --size 64x64 \
+  --mode indexed4 --tile-wrap xy --dither bayer4x4 \
+  --export-engine ./assets/textures/rock_01.clut.png</code></pre>
+      </div>
+    </section>
+
+    <!-- §5 -->
+    <section class="spec-card" id="sec-5">
+      <div class="sec-head">
+        <h2><span class="sec-num">§5</span> Live Watchable Agent Painting &amp; 3-Surface MCP/CLI Contract</h2>
+        <span class="badge badge-warn">Human Takeover &amp; Micro-Approvals</span>
+      </div>
+      <p>
+        OwO Pixel turns AI sprite and texture authoring from a black-box image dump into a live, inspectable studio
+        session. Every agent tool call compiles into typed <code>PixelCommand</code> messages executed by
+        <code>owo-pixeld</code> and broadcast as <code>PixelEvent</code> frames into any attached <code>owo ui pixel</code>
+        viewport in real time.
+      </p>
+
+      <div class="grid-2">
+        <div class="callout callout-green" style="margin:0;">
+          <strong>Live Visual Telemetry:</strong>
+          <ul>
+            <li><strong>Animated Agent Cursor Badge:</strong> Shows tool icon, active color swatch, and agent session ID gliding across canvas coordinates.</li>
+            <li><strong>Dirty-Rect Pulse:</strong> Subtle brass highlight flashes around modified bounding boxes as strokes land.</li>
+            <li><strong>Live Action Feed:</strong> Collapsible dock listing each <code>PixelCommand</code> batch with pixel diff count and replay timestamp.</li>
+          </ul>
+        </div>
+        <div class="callout" style="margin:0;">
+          <strong>Human-in-Command Safety Guarantees:</strong>
+          <ul>
+            <li><strong>Instant Human Takeover Lock:</strong> Any <code>pointerdown</code> on the canvas or pressing <code>Esc</code> immediately acquires the takeover lock in <code>owo-pixeld</code>; subsequent agent writes fail fast with <code>HumanTakeoverActive</code> until the human releases control.</li>
+            <li><strong>Single-Keystroke Batch Undo:</strong> Pressing <code>Cmd+Z</code> atomically reverts the entire latest <code>ActorId::Agent</code> burst (grouped by <code>BatchId</code>) in one step.</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Complete <code>owo_pixel_*</code> MCP &amp; <code>bin/owo pixel</code> 1:1 Parity Table</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tier / Gate</th>
+              <th>MCP Tool</th>
+              <th>CLI Equivalent</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-ok">Read-Only</span></td>
+              <td><code>owo_pixel_inspect</code></td>
+              <td><code>owo pixel inspect &lt;doc&gt;</code></td>
+              <td>Returns dimensions, color mode, layers, frames, tags, palette, and <code>blake3</code> canvas hash</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-ok">Read-Only</span></td>
+              <td><code>owo_pixel_read_region</code></td>
+              <td><code>owo pixel read-region</code></td>
+              <td>Reads exact palette indices / RGBA grid for a bounded rectangle</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-ok">Read-Only</span></td>
+              <td><code>owo_pixel_list_presets</code></td>
+              <td><code>owo pixel presets</code></td>
+              <td>Lists the 8 biome procgen presets, OwO Engine CLUT specs, and 16×16 Buddy preset</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-ok">Read-Only</span></td>
+              <td><code>owo_pixel_render_preview</code></td>
+              <td><code>owo pixel preview</code></td>
+              <td>Renders flattened frame or <code>3×3</code> tiled preview PNG for visual verification</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_new</code></td>
+              <td><code>owo pixel new</code></td>
+              <td>Creates a new <code>.opix</code> document (supports <code>--preset engine-64</code>, <code>buddy-16</code>)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_draw</code></td>
+              <td><code>owo pixel draw</code></td>
+              <td>Executes batched strokes (pencil, line, rect, ellipse, fill, Bayer dither, mirror, tile-wrap)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_layer_op</code></td>
+              <td><code>owo pixel layer</code></td>
+              <td>Creates, reorders, groups, toggles visibility/opacity/blend mode, or links cels</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_timeline_op</code></td>
+              <td><code>owo pixel timeline</code></td>
+              <td>Adds/duplicates/removes frames, sets <code>duration_ms</code>, manages animation tags</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_palette_op</code></td>
+              <td><code>owo pixel palette</code></td>
+              <td>Sets CLUT entries, swaps indices, remaps, or quantizes to 16/256-color LUT</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_procgen</code></td>
+              <td><code>owo pixel procgen</code></td>
+              <td>Runs seeded toroidal noise &amp; biome presets into target layer/frame</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_undo_redo</code></td>
+              <td><code>owo pixel undo|redo</code></td>
+              <td>Reverts or reapplies a full <code>BatchId</code> transaction</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Workspace Write</span></td>
+              <td><code>owo_pixel_export</code></td>
+              <td><code>owo pixel export</code></td>
+              <td>Exports PNG, GIF, sprite-sheet JSON, <code>owo-engine</code> CLUT, or <code>.aseprite</code> inside workspace</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-danger">prompt-user</span></td>
+              <td><code>baseline_overwrite</code></td>
+              <td><code>--overwrite-baseline</code></td>
+              <td>Pillar 5 Micro-Approval Card before replacing a golden visual/CLUT baseline asset</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-danger">prompt-user</span></td>
+              <td><code>export_outside_workspace</code></td>
+              <td><code>--out &lt;external&gt;</code></td>
+              <td>Pillar 5 Micro-Approval Card before writing exported files outside the active workspace</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-danger">prompt-user</span></td>
+              <td><code>config_write</code></td>
+              <td><code>owo pixel config set</code></td>
+              <td>Pillar 5 Micro-Approval Card before mutating <code>~/.config/owo/pixel.toml</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- §6 -->
+    <section class="spec-card" id="sec-6">
+      <div class="sec-head">
+        <h2><span class="sec-num">§6</span> File Formats &amp; Interop</h2>
+        <span class="badge badge-purple">owo-pixel-io</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Format</th>
+              <th>Direction</th>
+              <th>Specification &amp; Safety Guarantees</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong><code>.opix</code></strong> (Native)</td>
+              <td>Read / Write</td>
+              <td>
+                Versioned binary container (magic <code>OPIX\0\1</code>) + canonical little-endian header +
+                <code>lz4_flex</code> compressed sparse cel payloads + trailing <code>blake3</code> integrity digest.
+                Persisted atomically via <code>mktemp</code> → <code>fsync</code> → <code>rename</code>. Enforces strict
+                zip-bomb bounds before decompression.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>.png</code> + Sprite-Sheet JSON</strong></td>
+              <td>Export (Import flat)</td>
+              <td>
+                Deterministic PNG encoder (fixed zlib compression, stripped timestamps/tEXt noise) paired with
+                Aseprite-compatible sprite-sheet JSON (<code>frames</code>, <code>meta.frameTags</code>, <code>slices</code>)
+                plus <code>owo-buddies.json</code> mode for <code>16×16</code> 2-color OwO Spec buddies.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>.gif</code></strong> (Animated)</td>
+              <td>Export</td>
+              <td>
+                Palette-exact GIF89a with transparent index preservation, integer <code>duration_ms → centiseconds</code>
+                rounding, and loop-count encoding matching tag playback mode.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>owo-engine</code> CLUT Texture</strong></td>
+              <td>Export</td>
+              <td>
+                Validates and emits <code>64×64</code> / <code>128×128</code> 4-bit (16-color) or 8-bit (256-color) indexed
+                textures + companion 256-entry Palette LUT sidecar, checking power-of-two size, CLUT budget, and
+                toroidal edge wrap.
+              </td>
+            </tr>
+            <tr>
+              <td><strong><code>.aseprite</code></strong> (Binary)</td>
+              <td>Import / Export</td>
+              <td>
+                Direct binary reader/writer supporting Layer (<code>0x2004</code>), Cel (<code>0x2005</code>, raw/compressed/linked),
+                Tags (<code>0x2018</code>), and Palette (<code>0x2019</code>) chunks with graceful warnings for unsupported
+                post-MVP chunks (tilesets, slices, user-data scripts).
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- §7 -->
+    <section class="spec-card" id="sec-7">
+      <div class="sec-head">
+        <h2><span class="sec-num">§7</span> Security Threat Model &amp; OwO 4-Tier Testing Contract</h2>
+        <span class="badge badge-danger">Zone B1 · RULE-030</span>
+      </div>
+
+      <h3>Zone B1 Local-Only Threat Model</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Zero-Network &amp; IPC Hardening</h4>
+          <p>
+            <code>local_only = true</code> by default; <code>owo-pixeld</code> opens zero TCP/UDP listeners and makes
+            zero outbound network calls. Sockets (<code>owod.sock</code>, <code>control.sock</code>) live inside
+            <code>0700</code> state directories with <code>0600</code> permissions and verify caller identity via
+            <code>getpeereid()</code> / <code>LOCAL_PEERTOKEN</code> on every connection.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Parser &amp; Policy Fail-Closed Caps</h4>
+          <p>
+            All file paths are canonicalized against the active workspace root to block <code>../</code> traversal and
+            symlink escapes. <code>.opix</code> and <code>.aseprite</code> decoders enforce hard pre-allocation limits
+            (max <code>2048×2048</code> canvas, max 256 layers, max 1024 frames, max 64 MiB decompressed cel budget).
+            <code>services.pixel</code> MCP policy fails closed on unknown tools or missing approvals.
+          </p>
+        </div>
+      </div>
+
+      <h3>OwO 4-Tier Testing Contract (<code>RULE-030</code>)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tier</th>
+              <th>Target Budget</th>
+              <th>Mandatory Gates &amp; Evidence</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-ok">Tier 1 · Unit</span></td>
+              <td><code>&lt; 1 s</code></td>
+              <td>
+                Integer primitives (L-corner removal, Bresenham, midpoint ellipse, flood fill), Bayer matrices, toroidal
+                <code>rem_euclid</code> wrap math, CLUT quantization, <code>PixelCommand</code> undo/redo invariants.
+              </td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Tier 2 · Integration</span></td>
+              <td><code>1–5 s</code></td>
+              <td>
+                Tile-seam continuity checks on all 8 biome presets, <code>owo-engine</code> 4/8-bit CLUT budget gates,
+                <code>.opix</code> atomic save &amp; zip-bomb rejection, <code>.aseprite</code> chunk round-trip,
+                <code>owo-pixeld</code> socket peer-auth &amp; MCP 1:1 parity tests.
+              </td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-purple">Tier 3 · Sim</span></td>
+              <td><code>2–10 s</code></td>
+              <td>
+                Cross-target determinism harness asserting identical <code>blake3</code> canvas hashes between
+                <code>aarch64-macos</code>, <code>x86_64-linux</code>, and <code>wasm32-unknown-unknown</code> across
+                seeded procgen + multi-layer scripted drawing replays.
+              </td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-warn">Tier 4 · Agent Fuzzing</span></td>
+              <td>Soak / Pre-Release</td>
+              <td>
+                <code>10,000+</code> randomized <code>PixelCommand</code> ops interleaved with concurrent human pointer
+                takeover locks, rapid <code>Cmd+Z</code> batch undos, malformed <code>.opix</code>/<code>.aseprite</code>
+                fuzz corpora, and path-traversal probes—zero panics, zero leaked locks.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- §8 -->
+    <section class="spec-card" id="sec-8">
+      <div class="sec-head">
+        <h2><span class="sec-num">§8</span> Interactive MVP Ticket Plan</h2>
+        <span class="badge badge-brass">17 Tickets · 8 Waves · 7 Categories</span>
+      </div>
+      <p>
+        Filter by <strong>Category</strong>, <strong>Repo</strong>, or <strong>Wave</strong>, and click any ticket to
+        inspect its dependency chain, scope, and 4-tier acceptance criteria.
+      </p>
+
+      <div class="filter-bar" id="filter-bar">
+        <div class="filter-row" data-group="category">
+          <span class="filter-label">Category</span>
+          <button type="button" class="pill active" data-val="All">All</button>
+          <button type="button" class="pill" data-val="specs">specs</button>
+          <button type="button" class="pill" data-val="bootstrap-ci">bootstrap-ci</button>
+          <button type="button" class="pill" data-val="core-canvas">core-canvas</button>
+          <button type="button" class="pill" data-val="tools-noise">tools-noise</button>
+          <button type="button" class="pill" data-val="animation-export">animation-export</button>
+          <button type="button" class="pill" data-val="control-plane-mcp">control-plane-mcp</button>
+          <button type="button" class="pill" data-val="editor-ui">editor-ui</button>
+        </div>
+        <div class="filter-row" data-group="repo">
+          <span class="filter-label">Repo</span>
+          <button type="button" class="pill active" data-val="All">All</button>
+          <button type="button" class="pill" data-val="owo-spec">owo-spec</button>
+          <button type="button" class="pill" data-val="owo-pixel">owo-pixel</button>
+        </div>
+        <div class="filter-row" data-group="wave">
+          <span class="filter-label">Wave</span>
+          <button type="button" class="pill active" data-val="All">All</button>
+          <button type="button" class="pill" data-val="W0">W0</button>
+          <button type="button" class="pill" data-val="W1">W1</button>
+          <button type="button" class="pill" data-val="W2">W2</button>
+          <button type="button" class="pill" data-val="W3">W3</button>
+          <button type="button" class="pill" data-val="W4">W4</button>
+          <button type="button" class="pill" data-val="W5">W5</button>
+          <button type="button" class="pill" data-val="W6">W6</button>
+          <button type="button" class="pill" data-val="W7">W7</button>
+        </div>
+      </div>
+
+      <div class="explorer-toolbar">
+        <div class="ticket-count" id="ticket-count">Showing 17 of 17 tickets</div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn" id="expand-all-btn">Expand All</button>
+          <button type="button" class="btn" id="collapse-all-btn">Collapse All</button>
+          <button type="button" class="btn" id="reset-filters-btn">Reset Filters</button>
+        </div>
+      </div>
+
+      <div class="ticket-list" id="ticket-list"></div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const TICKETS = [
+    {
+      id: "PIX-SPEC-01",
+      title: "products/owo-pixel.md & catalog registration",
+      wave: "W0",
+      repo: "owo-spec",
+      category: "specs",
+      size: "M",
+      deps: [],
+      scope: "Author canonical Layer 2 product spec products/owo-pixel.md (following owo-maker.md structure), register OwO Pixel in the product catalog, and document supersession of owo-texture from owo-engine §6.",
+      tiers: {
+        unit: "Spec linter validates required identity fields, CLI/MCP/UI routes, and Apache-2.0 metadata.",
+        integration: "Catalog cross-reference check verifies owo-engine §6 pointer and Layer 2 dependency on owo.",
+        sim: "N/A (spec-only); schema & doc build produces deterministic index output.",
+        fuzz: "Broken-link and duplicate-ID audit across all owo-spec product manifests."
+      }
+    },
+    {
+      id: "PIX-SPEC-02",
+      title: "schemas/v1/pixel.schema.json & services.pixel MCP policy",
+      wave: "W1",
+      repo: "owo-spec",
+      category: "specs",
+      size: "S",
+      deps: ["PIX-SPEC-01"],
+      scope: "Define JSON Schema for ~/.config/owo/pixel.toml (local_only = true default) and add fail-closed services.pixel MCP policy entries including Pillar 5 prompt-user Micro-Approval Cards.",
+      tiers: {
+        unit: "JSON Schema draft validation against valid and invalid pixel.toml fixtures.",
+        integration: "MCP policy evaluator rejects unknown owo_pixel_* tools and requires approval for baseline_overwrite, export_outside_workspace, config_write.",
+        sim: "Cross-platform schema validator determinism check.",
+        fuzz: "Fuzz malformed TOML/JSON config inputs to verify fail-closed rejection."
+      }
+    },
+    {
+      id: "PIX-SPEC-03",
+      title: "owo-pixel.svg icon, manifest & propagation",
+      wave: "W1",
+      repo: "owo-spec",
+      category: "specs",
+      size: "S",
+      deps: ["PIX-SPEC-01"],
+      scope: "Create canonical owo-pixel.svg icon asset, register share/owo/components/pixel.json template, and propagate spec bundle metadata for downstream repo sync.",
+      tiers: {
+        unit: "SVG hygiene check (no external URLs, valid viewBox, crisp grid alignment).",
+        integration: "Component manifest validates against owo-spec component schema and icon registry.",
+        sim: "Deterministic bundle checksum check on propagated spec artifacts.",
+        fuzz: "Asset pipeline negative tests (oversized SVG, forbidden script/href tags)."
+      }
+    },
+    {
+      id: "PIX-01",
+      title: "Repo governance, .owo-spec/ sync, pixel.json manifest & cross-target CI",
+      wave: "W2",
+      repo: "owo-pixel",
+      category: "bootstrap-ci",
+      size: "M",
+      deps: ["PIX-SPEC-01", "PIX-SPEC-02", "PIX-SPEC-03"],
+      scope: "Bootstrap OwO-Workshop/owo-pixel Cargo workspace (5 modules), pin .owo-spec/ sync, add share/owo/components/pixel.json, enforce #![deny(clippy::float_arithmetic)] in core/procgen, and configure CI for aarch64-macos, x86_64-linux, and wasm32-unknown-unknown.",
+      tiers: {
+        unit: "cargo check & clippy pass with float_arithmetic denied on core and procgen crates.",
+        integration: "Spec drift check passes against pinned .owo-spec/ and component manifest.",
+        sim: "CI builds wasm32-unknown-unknown target alongside native targets.",
+        fuzz: "CI workflow dry-run verifies zero external CDN/WASM CSP violations in ui/ scaffold."
+      }
+    },
+    {
+      id: "PIX-02",
+      title: "Deterministic Indexed4/Indexed8/RGBA32 canvas, layers, cels, frames & tags",
+      wave: "W3",
+      repo: "owo-pixel",
+      category: "core-canvas",
+      size: "L",
+      deps: ["PIX-01"],
+      scope: "Implement owo-pixel-core document model: Indexed4, Indexed8, Rgba32 buffers, layer/group hierarchy, integer blend modes & opacity, sparse & linked cels, frames (duration_ms), animation tags, and seamless tile-wrap flags.",
+      tiers: {
+        unit: "Unit tests for all 3 color modes, integer blend math, sparse cel bounds, and linked cel mutation.",
+        integration: "Composite stack rendering matches reference RGBA buffers across nested groups and tags.",
+        sim: "Native == wasm32 blake3 hash parity on multi-layer composited canvases.",
+        fuzz: "Property tests on arbitrary layer/frame insert, reorder, link, and delete sequences."
+      }
+    },
+    {
+      id: "PIX-03",
+      title: "Transactional PixelCommand/PixelEvent bus, batch undo/redo & ActorId attribution",
+      wave: "W4",
+      repo: "owo-pixel",
+      category: "core-canvas",
+      size: "M",
+      deps: ["PIX-02"],
+      scope: "Build transactional PixelCommand executor emitting minimal DirtyRect PixelEvents, ActorId (Human | Agent) attribution, BatchId grouping for single-keystroke agent burst undo, and bounded history compaction.",
+      tiers: {
+        unit: "Command -> inverse -> redo round-trip restores bit-exact blake3 canvas hash.",
+        integration: "Multi-command Agent BatchId reverts atomically on single Undo while preserving Human history.",
+        sim: "Event log replay produces identical document state on native and wasm32.",
+        fuzz: "10k random command/undo/redo interleavings with zero history corruption."
+      }
+    },
+    {
+      id: "PIX-04",
+      title: "Native .opix versioned format & atomic persistence",
+      wave: "W4",
+      repo: "owo-pixel",
+      category: "core-canvas",
+      size: "M",
+      deps: ["PIX-02"],
+      scope: "Implement .opix binary serializer/deserializer in owo-pixel-io with canonical header, lz4_flex compressed sparse cels, blake3 integrity hash, atomic mktemp+fsync+rename saves, and strict zip-bomb bounds.",
+      tiers: {
+        unit: "Round-trip encode/decode preserves every layer, linked cel, tag, palette, and metadata field.",
+        integration: "Atomic write survives simulated crash without corrupting existing file; corrupted blake3 rejected.",
+        sim: "Byte-for-byte identical .opix output across aarch64-macos and x86_64-linux.",
+        fuzz: "Fuzz decoder with truncated headers, forged lengths, and zip-bomb payloads (strictly rejected)."
+      }
+    },
+    {
+      id: "PIX-05",
+      title: "Aseprite core drawing & selection toolset (pixel-perfect, Bayer dither, mirror, tile-wrap)",
+      wave: "W4",
+      repo: "owo-pixel",
+      category: "tools-noise",
+      size: "L",
+      deps: ["PIX-02"],
+      scope: "Implement pixel-perfect pencil with L-corner removal, eraser, eyedropper, Bresenham line/rect/midpoint ellipse, 4/8-connected flood fill, 2×2/4×4/8×8 Bayer dither & ramp brush, X/Y/quad symmetry, rect/lasso/wand marquee, integer flip/rot90/tile-offset, and palette swap/remap/quantize.",
+      tiers: {
+        unit: "Golden pixel-grid assertions for L-corner removal, primitives, flood fill, Bayer patterns, and symmetry.",
+        integration: "Tile-wrap strokes and fills crossing canvas boundaries wrap seamlessly with zero seam artifacts.",
+        sim: "Scripted tool-chain replay yields identical blake3 canvas hashes on native and wasm32.",
+        fuzz: "Randomized out-of-bounds coordinates, zero-area marquees, and cyclic tile-offsets never panic."
+      }
+    },
+    {
+      id: "PIX-06",
+      title: "Deterministic seeded toroidal noise engine & CLUT quantization presets",
+      wave: "W4",
+      repo: "owo-pixel",
+      category: "tools-noise",
+      size: "M",
+      deps: ["PIX-02"],
+      scope: "Build owo-pixel-procgen using I16F16 + ChaCha8Rng/SplitMix64: Value, Perlin, Simplex 2D, Worley (F1/F2/F2-F1), fBm/Ridged/Turbulence, exact integer toroidal tiling, Bayer dithering, integer RGB CLUT quantization, and all 8 biome presets (.rock, .sand, .mud, .snow, .ice, .wood, .brick, .foliage).",
+      tiers: {
+        unit: "Zero-float compilation gate; exact lattice wrap continuity and Bayer threshold invariants.",
+        integration: "All 8 biome presets pass toroidal edge-seam continuity and 64×64/128×128 Indexed4/8 CLUT budget gates.",
+        sim: "Bit-exact blake3 parity across aarch64-macos, x86_64-linux, and wasm32 for all 8 presets.",
+        fuzz: "Extreme seeds, 1×1 to 512×512 dimensions, and degenerate palettes never overflow or panic."
+      }
+    },
+    {
+      id: "PIX-07",
+      title: "Animation timeline playback engine, tag looping & onion-skinning compositor",
+      wave: "W5",
+      repo: "owo-pixel",
+      category: "animation-export",
+      size: "M",
+      deps: ["PIX-02", "PIX-03"],
+      scope: "Implement deterministic integer-millisecond playback stepper supporting Forward, Reverse, and PingPong animation tags, plus configurable multi-frame onion-skinning tint compositor.",
+      tiers: {
+        unit: "Exact frame-index stepping across Forward, Reverse, and PingPong tag boundaries.",
+        integration: "Onion-skin compositor accurately blends previous/next frames without mutating source cels.",
+        sim: "Timeline playback state machine matches identically between native and wasm32.",
+        fuzz: "Zero-duration frames, overlapping tags, and live frame deletion during playback."
+      }
+    },
+    {
+      id: "PIX-08",
+      title: "PNG, animated GIF, sprite-sheet JSON & owo-engine 4-bit/8-bit CLUT exporter",
+      wave: "W5",
+      repo: "owo-pixel",
+      category: "animation-export",
+      size: "M",
+      deps: ["PIX-02", "PIX-04"],
+      scope: "Build deterministic PNG encoder, palette-exact animated GIF89a exporter, Aseprite-compatible + owo-buddies.json sprite-sheet JSON emitter, and owo-engine 64×64/128×128 4-bit/8-bit CLUT + 256-entry Palette LUT exporter.",
+      tiers: {
+        unit: "Deterministic PNG byte equality across repeated exports; GIF centisecond timing math.",
+        integration: "owo-engine CLUT export passes power-of-two, palette budget, and 16×16 Buddy JSON schema gates.",
+        sim: "Identical exported blake3 digests across macOS and Linux.",
+        fuzz: "Export stress tests with 256-color full palettes, single-frame sheets, and max-dimension strips."
+      }
+    },
+    {
+      id: "PIX-09",
+      title: ".aseprite binary importer & exporter interop",
+      wave: "W5",
+      repo: "owo-pixel",
+      category: "animation-export",
+      size: "M",
+      deps: ["PIX-02", "PIX-04"],
+      scope: "Implement direct .aseprite binary reader and writer in owo-pixel-io covering Layer (0x2004), Cel (0x2005, raw/zlib/linked), Tags (0x2018), and Palette (0x2019) chunks with safe bounds enforcement.",
+      tiers: {
+        unit: "Chunk parser/serializer unit tests for 0x2004, 0x2005, 0x2018, and 0x2019 binary layouts.",
+        integration: "Round-trip .aseprite -> .opix -> .aseprite preserves layers, linked cels, tags, and CLUT.",
+        sim: "Cross-target deterministic .aseprite export hashes.",
+        fuzz: "Corpus fuzzing with corrupted zlib streams, invalid chunk sizes, and cyclic linked cel refs."
+      }
+    },
+    {
+      id: "PIX-10",
+      title: "libexec/owo-pixeld daemon (owod.sock + control.sock, owo-ctl/v1, event stream)",
+      wave: "W5",
+      repo: "owo-pixel",
+      category: "control-plane-mcp",
+      size: "L",
+      deps: ["PIX-03", "PIX-04", "PIX-05", "PIX-06"],
+      scope: "Implement libexec/owo-pixeld managing active documents, 0600 AF_UNIX sockets (owod.sock + control.sock), getpeereid()/LOCAL_PEERTOKEN auth, owo-ctl/v1 health/status, live PixelEvent streaming, and Human Takeover Lock enforcement.",
+      tiers: {
+        unit: "Peer-auth token checks, takeover lock state transitions, and workspace path canonicalization.",
+        integration: "End-to-end socket IPC tests: concurrent readers, dirty-rect fan-out, and HumanTakeoverActive rejection.",
+        sim: "Deterministic daemon state replay from recorded owo-ctl/v1 session transcripts.",
+        fuzz: "10k+ concurrent client ops + disconnect/reconnect storms + path traversal probes."
+      }
+    },
+    {
+      id: "PIX-11",
+      title: "bin/owo pixel CLI dispatch, owo_pixel_* MCP 1:1 parity & Pillar 5 Micro-Approval Cards",
+      wave: "W6",
+      repo: "owo-pixel",
+      category: "control-plane-mcp",
+      size: "M",
+      deps: ["PIX-08", "PIX-09", "PIX-10"],
+      scope: "Wire bin/owo pixel CLI commands and owo mcp --service pixel (owo_pixel_*) with strict 1:1 parity, fail-closed services.pixel enforcement, and Pillar 5 prompt-user Micro-Approval Cards (baseline_overwrite, export_outside_workspace, config_write).",
+      tiers: {
+        unit: "CLI arg parser and MCP JSON schema 1:1 parity table verification.",
+        integration: "Every Read-Only, Workspace Write, and prompt-user gate tested against live owo-pixeld.",
+        sim: "Headless scripted CLI and MCP workflows produce identical output artifact hashes.",
+        fuzz: "Malformed MCP payloads, unauthorized external paths, and approval-bypass attempts."
+      }
+    },
+    {
+      id: "PIX-12",
+      title: "owo ui pixel WebView editor shell (UI Kit, 9 themes, Canvas2D integer-zoom, 3×3 tile preview, palette dock)",
+      wave: "W6",
+      repo: "owo-pixel",
+      category: "editor-ui",
+      size: "L",
+      deps: ["PIX-01", "PIX-05", "PIX-10"],
+      scope: "Build zero-WASM owo ui pixel WebView using OwO UI Kit (9 themes), 120 Hz Canvas2D viewport (imageSmoothingEnabled = false, integer zoom 1×..64×), 3×3 tile-wrap ghost preview, tool/layer/palette docks, and dirty-rect stream renderer.",
+      tiers: {
+        unit: "Viewport integer coordinate mapping, zoom clamp, and dirty-rect patch blit tests.",
+        integration: "Strict CSP check (script-src 'self', zero WASM/CDN) + theme switching across all 9 themes.",
+        sim: "Recorded dirty-rect stream renders pixel-exact canvas frames matching owo-pixeld blake3 hash.",
+        fuzz: "Rapid zoom/pan/resize and high-frequency pointer draw soak with zero dropped frames."
+      }
+    },
+    {
+      id: "PIX-13",
+      title: "Animation timeline dock, onion-skin controls & noise/CLUT generator panel",
+      wave: "W7",
+      repo: "owo-pixel",
+      category: "editor-ui",
+      size: "M",
+      deps: ["PIX-07", "PIX-08", "PIX-12"],
+      scope: "Add interactive animation timeline dock (frames, linked cels, tag bars, playback controls, onion-skinning toggles) and live seeded noise / 8-biome CLUT generator panel with one-click OwO Engine and 16×16 Buddy export dialogs.",
+      tiers: {
+        unit: "Timeline grid selection, tag range validation, and seed/preset parameter serialization.",
+        integration: "Live preview updates from procgen panel and end-to-end export triggers via owo-pixeld.",
+        sim: "Timeline scrubbing and tag loop playback stay locked to deterministic integer ms clock.",
+        fuzz: "Rapid seed scrubbing, bulk frame add/delete, and concurrent export clicks."
+      }
+    },
+    {
+      id: "PIX-14",
+      title: "Live Watchable Agent Painting (streaming strokes, atomic Cmd+Z batch undo & Instant Human Takeover Lock)",
+      wave: "W7",
+      repo: "owo-pixel",
+      category: "editor-ui",
+      size: "M",
+      deps: ["PIX-10", "PIX-11", "PIX-12"],
+      scope: "Implement live agent cursor badge, brass dirty-rect pulse, collapsible live action feed, pointer-down & Esc Instant Human Takeover Lock (surface HumanTakeoverActive status + release banner), and single-keystroke Cmd+Z atomic agent burst undo.",
+      tiers: {
+        unit: "Agent cursor interpolation, takeover lock state machine, and Cmd+Z batch boundary selection.",
+        integration: "Live MCP agent painting streams visibly into owo ui pixel; pointer-down/Esc immediately blocks next agent write.",
+        sim: "Full recorded agent painting burst + takeover + Cmd+Z undo restores exact pre-burst blake3 hash.",
+        fuzz: "10k+ rapid agent draw commands racing with human pointer-down, Esc, and Cmd+Z bursts."
+      }
+    }
+  ];
+
+  // Filter state
+  const state = {
+    category: "All",
+    repo: "All",
+    wave: "All",
+    openIds: new Set(["PIX-SPEC-01", "PIX-14"])
+  };
+
+  const listEl = document.getElementById("ticket-list");
+  const countEl = document.getElementById("ticket-count");
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function catBadgeClass(cat) {
+    switch (cat) {
+      case "specs": return "badge-purple";
+      case "bootstrap-ci": return "badge-neutral";
+      case "core-canvas": return "badge-info";
+      case "tools-noise": return "badge-ok";
+      case "animation-export": return "badge-warn";
+      case "control-plane-mcp": return "badge-danger";
+      case "editor-ui": return "badge-brass";
+      default: return "badge-neutral";
+    }
+  }
+
+  function getFiltered() {
+    return TICKETS.filter(function (t) {
+      if (state.category !== "All" && t.category !== state.category) return false;
+      if (state.repo !== "All" && t.repo !== state.repo) return false;
+      if (state.wave !== "All" && t.wave !== state.wave) return false;
+      return true;
+    });
+  }
+
+  function renderTickets() {
+    const items = getFiltered();
+    countEl.textContent = "Showing " + items.length + " of " + TICKETS.length + " tickets";
+
+    if (items.length === 0) {
+      listEl.innerHTML = '<div class="empty-state">No tickets match the current filter combination. Click <strong>Reset Filters</strong> to view all 17 MVP tickets.</div>';
+      return;
+    }
+
+    listEl.innerHTML = items.map(function (t) {
+      const isOpen = state.openIds.has(t.id);
+      const depsHtml = t.deps.length
+        ? t.deps.map(function (d) { return '<span class="badge badge-neutral">dep: ' + escapeHtml(d) + '</span>'; }).join("")
+        : '<span class="badge badge-ok">no deps</span>';
+
+      return (
+        '<article class="ticket-card' + (isOpen ? " open" : "") + '" data-id="' + escapeHtml(t.id) + '">' +
+          '<button type="button" class="ticket-header" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+            '<div class="ticket-head-left">' +
+              '<div class="ticket-title-row">' +
+                '<span class="ticket-id">' + escapeHtml(t.id) + '</span>' +
+                '<span class="ticket-title">' + escapeHtml(t.title) + '</span>' +
+              '</div>' +
+              '<div class="ticket-meta-row">' +
+                '<span class="badge badge-neutral">' + escapeHtml(t.wave) + '</span>' +
+                '<span class="badge badge-neutral">' + escapeHtml(t.repo) + '</span>' +
+                '<span class="badge ' + catBadgeClass(t.category) + '">' + escapeHtml(t.category) + '</span>' +
+                '<span class="badge badge-neutral">Size ' + escapeHtml(t.size) + '</span>' +
+                depsHtml +
+              '</div>' +
+            '</div>' +
+            '<span class="ticket-chevron">' + (isOpen ? "− Hide 4-Tier" : "+ 4-Tier AC") + '</span>' +
+          '</button>' +
+          '<div class="ticket-body">' +
+            '<p class="ticket-scope"><strong>Scope:</strong> ' + escapeHtml(t.scope) + '</p>' +
+            '<div class="tiers-grid">' +
+              '<div class="tier-box"><div class="tier-tag">Tier 1 · Unit (&lt;1 s)</div><div>' + escapeHtml(t.tiers.unit) + '</div></div>' +
+              '<div class="tier-box"><div class="tier-tag">Tier 2 · Integration (1–5 s)</div><div>' + escapeHtml(t.tiers.integration) + '</div></div>' +
+              '<div class="tier-box"><div class="tier-tag">Tier 3 · Sim (2–10 s)</div><div>' + escapeHtml(t.tiers.sim) + '</div></div>' +
+              '<div class="tier-box"><div class="tier-tag">Tier 4 · Agent Fuzzing</div><div>' + escapeHtml(t.tiers.fuzz) + '</div></div>' +
+            '</div>' +
+          '</div>' +
+        '</article>'
+      );
+    }).join("");
+  }
+
+  // Event delegation for ticket expand/collapse
+  listEl.addEventListener("click", function (e) {
+    const header = e.target.closest(".ticket-header");
+    if (!header) return;
+    const card = header.closest(".ticket-card");
+    if (!card) return;
+    const id = card.getAttribute("data-id");
+    if (state.openIds.has(id)) {
+      state.openIds.delete(id);
+    } else {
+      state.openIds.add(id);
+    }
+    renderTickets();
+  });
+
+  // Filter pill clicks
+  const filterBar = document.getElementById("filter-bar");
+  filterBar.addEventListener("click", function (e) {
+    const pill = e.target.closest(".pill");
+    if (!pill) return;
+    const row = pill.closest(".filter-row");
+    const group = row.getAttribute("data-group");
+    const val = pill.getAttribute("data-val");
+    state[group] = val;
+
+    row.querySelectorAll(".pill").forEach(function (btn) {
+      btn.classList.toggle("active", btn === pill);
+    });
+    renderTickets();
+  });
+
+  document.getElementById("expand-all-btn").addEventListener("click", function () {
+    getFiltered().forEach(function (t) { state.openIds.add(t.id); });
+    renderTickets();
+  });
+
+  document.getElementById("collapse-all-btn").addEventListener("click", function () {
+    state.openIds.clear();
+    renderTickets();
+  });
+
+  document.getElementById("reset-filters-btn").addEventListener("click", function () {
+    state.category = "All";
+    state.repo = "All";
+    state.wave = "All";
+    filterBar.querySelectorAll(".filter-row").forEach(function (row) {
+      row.querySelectorAll(".pill").forEach(function (btn) {
+        btn.classList.toggle("active", btn.getAttribute("data-val") === "All");
+      });
+    });
+    renderTickets();
+  });
+
+  // Print / PDF button
+  document.getElementById("print-btn").addEventListener("click", function () {
+    window.print();
+  });
+
+  // 1-click Copy buttons on code blocks
+  document.querySelectorAll(".copy-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const targetId = btn.getAttribute("data-copy");
+      const codeEl = document.getElementById(targetId);
+      if (!codeEl) return;
+      const text = codeEl.textContent || "";
+
+      function markCopied() {
+        const prev = btn.textContent;
+        btn.textContent = "Copied";
+        btn.classList.add("copied");
+        setTimeout(function () {
+          btn.textContent = prev;
+          btn.classList.remove("copied");
+        }, 1400);
+      }
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(markCopied, function () {
+          fallbackCopy(text, markCopied);
+        });
+      } else {
+        fallbackCopy(text, markCopied);
+      }
+    });
+  });
+
+  function fallbackCopy(text, onDone) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      onDone();
+    } catch (_err) {
+      // Clipboard unavailable in restricted context
+    }
+    document.body.removeChild(ta);
+  }
+
+  // Active-section scroll spy for sticky TOC
+  const sections = Array.from(document.querySelectorAll("section.spec-card[id]"));
+  const tocLinks = Array.from(document.querySelectorAll(".toc-link"));
+
+  function setActiveToc(id) {
+    tocLinks.forEach(function (link) {
+      link.classList.toggle("active", link.getAttribute("href") === "#" + id);
+    });
+  }
+
+  if ("IntersectionObserver" in window && sections.length > 0) {
+    const observer = new IntersectionObserver(
+      function (entries) {
+        const visible = entries
+          .filter(function (entry) { return entry.isIntersecting; })
+          .sort(function (a, b) { return a.boundingClientRect.top - b.boundingClientRect.top; });
+        if (visible.length > 0) {
+          setActiveToc(visible[0].target.id);
+        }
+      },
+      { rootMargin: "-15% 0px -70% 0px", threshold: 0 }
+    );
+    sections.forEach(function (sec) { observer.observe(sec); });
+  }
+
+  renderTickets();
+})();
+</script>
+</body>
+</html>

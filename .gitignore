@@ -1,0 +1,20 @@
+# Rust / Cargo
+/target/
+
+# Build / export / packaging outputs
+/dist/
+/.packaging-test-tmp/
+*.wasm
+
+# Editor / OS / env
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+
+# Tooling caches
+.venv/
+__pycache__/
+*.pyc
+node_modules/
