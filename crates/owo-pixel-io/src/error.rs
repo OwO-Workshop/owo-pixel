@@ -31,6 +31,8 @@ pub enum IoError {
     DecompressionFailed { context: &'static str },
     /// Path failed confinement validation (`..`, NUL byte, symlink escape, or outside root).
     PathRejected { reason: &'static str },
+    /// Export failed format, palette, dimension, or preset invariant validation.
+    ExportValidation { reason: &'static str },
 }
 
 impl fmt::Display for IoError {
@@ -63,6 +65,7 @@ impl fmt::Display for IoError {
                 write!(f, "lz4 decompression failed: {context}")
             }
             Self::PathRejected { reason } => write!(f, "path rejected: {reason}"),
+            Self::ExportValidation { reason } => write!(f, "export validation failed: {reason}"),
         }
     }
 }

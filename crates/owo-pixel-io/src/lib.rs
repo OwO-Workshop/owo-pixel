@@ -1,16 +1,41 @@
 //! File format codecs for OwO Pixel (`.opix`, PNG, GIF, JSON, CLUT, `.aseprite`).
 
+mod clut;
 mod error;
 mod fs;
+mod gif;
+mod json;
 mod opix;
+mod png;
+mod spritesheet;
 
+pub use clut::{
+    ClutExportOptions, ClutExportOutput, OWO_ENGINE_LUT_BYTES, encode_owo_engine_clut,
+    export_owo_engine_clut_atomic,
+};
 pub use error::IoError;
 pub use fs::{load_opix, resolve_confined_path, save_opix_atomic, write_atomic};
+pub use gif::{
+    GIF89A_HEADER, GifExportOptions, GifLoopCount, duration_ms_to_centiseconds, encode_gif,
+    export_gif_atomic,
+};
 pub use opix::{
     DEFAULT_MAX_DECOMPRESSED_CEL_BYTES, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_METADATA_BYTES,
     DEFAULT_MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_METADATA_VALUE_BYTES, MAX_NAME_BYTES,
     OPIX_MAGIC_V1, OpixDecodeLimits, OpixMetadata, OpixProject, decode_opix, encode_document,
     encode_opix,
+};
+pub use png::{
+    MAX_EXPORT_PIXELS, MAX_EXPORT_SHEET_DIM, PNG_SIGNATURE, SpriteSheetFrameRect,
+    SpriteSheetGeometry, SpriteSheetLayout, compute_spritesheet_geometry, encode_frame_png,
+    encode_png_indexed, encode_png_rgba, encode_spritesheet_png, export_png_atomic,
+    export_spritesheet_png_atomic,
+};
+pub use spritesheet::{
+    AsepriteJsonOptions, OWO_BUDDY_FRAMES_PER_POSE, OWO_BUDDY_LOGICAL_SIZE,
+    OWO_BUDDY_MAX_COLORS_PER_FRAME, OWO_BUDDY_POSE_COUNT, OWO_BUDDY_TOTAL_FRAMES, OwoBuddyOptions,
+    OwoBuddyValidation, SpriteSlice, SpriteSliceKey, encode_aseprite_json, encode_owo_buddy_json,
+    export_aseprite_spritesheet_atomic, export_owo_buddy_atomic, validate_owo_buddy,
 };
 
 /// Canonical 4-byte magic prefix for `.opix` project files.
