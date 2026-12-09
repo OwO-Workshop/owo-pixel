@@ -179,6 +179,23 @@ pub enum TagDirection {
     PingPong,
 }
 
+impl TagDirection {
+    /// Deterministic ordered frame indices for one cycle of `from_frame..=to_frame`.
+    pub(crate) fn frame_sequence(self, from_frame: usize, to_frame: usize) -> Vec<usize> {
+        match self {
+            TagDirection::Forward => (from_frame..=to_frame).collect(),
+            TagDirection::Reverse => (from_frame..=to_frame).rev().collect(),
+            TagDirection::PingPong => {
+                let mut seq: Vec<usize> = (from_frame..=to_frame).collect();
+                if to_frame.saturating_sub(from_frame) > 1 {
+                    seq.extend(((from_frame + 1)..to_frame).rev());
+                }
+                seq
+            }
+        }
+    }
+}
+
 /// Named animation range over the frame timeline (`from_frame..=to_frame`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimationTag {
@@ -191,17 +208,8 @@ pub struct AnimationTag {
 impl AnimationTag {
     /// Deterministic ordered frame indices for one cycle of this tag.
     pub fn frame_sequence(&self) -> Vec<usize> {
-        match self.direction {
-            TagDirection::Forward => (self.from_frame..=self.to_frame).collect(),
-            TagDirection::Reverse => (self.from_frame..=self.to_frame).rev().collect(),
-            TagDirection::PingPong => {
-                let mut seq: Vec<usize> = (self.from_frame..=self.to_frame).collect();
-                if self.to_frame.saturating_sub(self.from_frame) > 1 {
-                    seq.extend(((self.from_frame + 1)..self.to_frame).rev());
-                }
-                seq
-            }
-        }
+        self.direction
+            .frame_sequence(self.from_frame, self.to_frame)
     }
 }
 

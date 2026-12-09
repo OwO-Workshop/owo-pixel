@@ -236,3 +236,32 @@ fn onion_skin_rejects_excessive_frame_counts() {
         })
     );
 }
+
+#[test]
+fn onion_skin_loop_range_deduplicates_wrapped_ghosts() {
+    let mut doc = build_four_frame_doc();
+    doc.add_tag("pair", 1, 2, TagDirection::Forward)
+        .expect("add pair");
+
+    // 2-frame range (frames 1..=2), prev_frames=4 and next_frames=4 with loop_range=true:
+    // Frame 2 must be composited ONCE (nearest distance=1, prev_tint, opacity=120), never stacked.
+    let cfg = OnionSkinConfig {
+        prev_frames: 4,
+        next_frames: 4,
+        prev_tint: Rgba8::new(0, 0, 255, 255),
+        next_tint: Rgba8::new(0, 255, 0, 255),
+        tint_strength: 255,
+        base_opacity: 120,
+        opacity_step: 10,
+        loop_range: true,
+        placement: OnionSkinPlacement::Behind,
+    };
+    let out = composite_onion_skin_in_tag(&doc, 1, Some("pair"), &cfg).expect("dedup onion");
+    let expected = blend_pixel(
+        BlendMode::Normal,
+        Rgba8::TRANSPARENT,
+        Rgba8::new(0, 0, 255, 255),
+        120,
+    );
+    assert_eq!(out.get(2, 0).expect("f2 single ghost"), expected);
+}

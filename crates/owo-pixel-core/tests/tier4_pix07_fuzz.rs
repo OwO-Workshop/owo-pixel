@@ -30,10 +30,18 @@ fn fuzz_zero_duration_overlapping_tags_and_live_frame_deletion_100k_ops() {
 
     // Phase 1: 60,000 raw slice playback ops with zero-duration frames, overlapping/malformed tags,
     // empty slices, and extreme u64 deltas.
+    let mut seed_doc =
+        Document::new(CanvasSize::new(8, 8).expect("8x8"), ColorMode::Rgba32).expect("seed doc");
+    seed_doc
+        .add_tag("t0", 0, 0, TagDirection::Forward)
+        .expect("t0");
     let mut slice_player = TimelinePlayer::new();
     slice_player.play();
 
     for op in 0..60_000u32 {
+        if op % 7 == 0 {
+            let _ = slice_player.set_tag(&seed_doc, Some("t0"));
+        }
         let frame_count = rng.next_usize(12); // includes 0!
         let mut frames = Vec::with_capacity(frame_count);
         for i in 0..frame_count {

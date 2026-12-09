@@ -217,9 +217,41 @@ fn slice_api_handles_zero_duration_frames_and_empty_slices_safely() {
     assert_eq!(tick.frame_id, Some(FrameId(2)));
     assert_eq!(tick.loops_completed, 1);
 
-    // Empty frame slice never panics.
+    // Empty frame slice never panics; transitioning from Some(FrameId) -> None reports changed,
+    // and subsequent empty ticks report unchanged.
     let empty_tick = player.advance_frames_ms(&[], &[], 100);
     assert_eq!(empty_tick.frame_index, 0);
     assert_eq!(empty_tick.frame_id, None);
-    assert!(!empty_tick.frame_changed);
+    assert!(empty_tick.frame_changed);
+    let empty_tick2 = player.advance_frames_ms(&[], &[], 100);
+    assert!(!empty_tick2.frame_changed);
+}
+
+#[test]
+fn review_regressions_set_direction_preserves_active_tag_and_live_delete_updates_frame_id() {
+    let mut doc = doc_with_durations(&[100, 100, 100, 100]);
+    doc.add_tag("run", 1, 3, TagDirection::Forward)
+        .expect("add run");
+
+    let mut player = TimelinePlayer::new();
+    player.set_tag(&doc, Some("run")).expect("set run");
+    player.play();
+    let _ = player.advance_ms(&doc, 140); // now on frame 2, accumulated 40ms
+    assert_eq!(player.frame_index(), 2);
+    assert_eq!(player.accumulated_ms(), 40);
+
+    // Changing fallback direction must not restart an active tag.
+    player.set_direction(&doc, TagDirection::Reverse);
+    assert_eq!(player.frame_index(), 2);
+    assert_eq!(player.accumulated_ms(), 40);
+
+    // Deleting current frame 2 shifts frame 3 into index 2; sync must detect FrameId change
+    // and clear stale accumulated_ms.
+    let old_id = player.frame_id();
+    doc.remove_frame(2).expect("remove frame 2");
+    let tick = player.sync(&doc);
+    assert_eq!(tick.frame_index, 2);
+    assert_ne!(tick.frame_id, old_id);
+    assert!(tick.frame_changed);
+    assert_eq!(player.accumulated_ms(), 0);
 }

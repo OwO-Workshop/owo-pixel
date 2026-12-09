@@ -40,6 +40,7 @@ pub struct TimelinePlayer {
     looping: bool,
     sequence_pos: usize,
     frame_index: usize,
+    frame_id: Option<FrameId>,
     accumulated_ms: u64,
     completed_loops: u64,
 }
@@ -60,6 +61,7 @@ impl TimelinePlayer {
             looping: true,
             sequence_pos: 0,
             frame_index: 0,
+            frame_id: None,
             accumulated_ms: 0,
             completed_loops: 0,
         }
@@ -83,6 +85,10 @@ impl TimelinePlayer {
 
     pub const fn frame_index(&self) -> usize {
         self.frame_index
+    }
+
+    pub const fn frame_id(&self) -> Option<FrameId> {
+        self.frame_id
     }
 
     pub const fn sequence_pos(&self) -> usize {
@@ -126,9 +132,11 @@ impl TimelinePlayer {
     /// Set the playback direction used when no [`AnimationTag`] is active.
     pub fn set_direction(&mut self, doc: &Document, direction: TagDirection) {
         self.direction = direction;
-        self.sequence_pos = 0;
-        self.accumulated_ms = 0;
-        let _ = self.sync(doc);
+        if self.active_tag.is_none() {
+            self.sequence_pos = 0;
+            self.accumulated_ms = 0;
+            let _ = self.sync(doc);
+        }
     }
 
     /// Bind playback to a named [`AnimationTag`], or pass `None` to play the entire timeline.
@@ -179,6 +187,7 @@ impl TimelinePlayer {
         }
 
         let prev_frame = self.frame_index;
+        let prev_id = self.frame_id;
         let (seq, tag_valid) = self.resolve_sequence(len, doc.tags());
         if !tag_valid {
             self.active_tag = None;
@@ -196,13 +205,15 @@ impl TimelinePlayer {
         }
 
         self.frame_index = frame_index;
+        self.frame_id = doc.frames().get(self.frame_index).map(|f| f.id);
         self.accumulated_ms = 0;
 
         Ok(PlaybackTick {
             frame_index: self.frame_index,
-            frame_id: doc.frames().get(self.frame_index).map(|f| f.id),
+            frame_id: self.frame_id,
             sequence_pos: self.sequence_pos,
-            frame_changed: self.frame_index != prev_frame,
+            frame_changed: self.frame_index != prev_frame
+                || (prev_id.is_some() && self.frame_id != prev_id),
             loops_completed: 0,
             state: self.state,
         })
@@ -233,22 +244,12 @@ impl TimelinePlayer {
         tags: &[AnimationTag],
         delta_ms: u64,
     ) -> PlaybackTick {
-        if frames.is_empty() {
-            self.active_tag = None;
-            self.sequence_pos = 0;
-            self.frame_index = 0;
-            self.accumulated_ms = 0;
-            return PlaybackTick {
-                frame_index: 0,
-                frame_id: None,
-                sequence_pos: 0,
-                frame_changed: false,
-                loops_completed: 0,
-                state: self.state,
-            };
+        if frames.is_empty() || self.state != PlaybackState::Playing {
+            return self.sync_frames(frames, tags);
         }
 
         let prev_frame = self.frame_index;
+        let prev_id = self.frame_id;
         let (seq, tag_valid) = self.resolve_sequence(frames.len(), tags);
         if !tag_valid {
             self.active_tag = None;
@@ -257,16 +258,9 @@ impl TimelinePlayer {
             self.sequence_pos = seq.len() - 1;
         }
         self.frame_index = seq[self.sequence_pos];
-
-        if self.state != PlaybackState::Playing {
-            return PlaybackTick {
-                frame_index: self.frame_index,
-                frame_id: frames.get(self.frame_index).map(|f| f.id),
-                sequence_pos: self.sequence_pos,
-                frame_changed: self.frame_index != prev_frame,
-                loops_completed: 0,
-                state: self.state,
-            };
+        let synced_id = frames.get(self.frame_index).map(|f| f.id);
+        if prev_id.is_some() && synced_id != prev_id {
+            self.accumulated_ms = 0;
         }
 
         let mut remaining: u128 = u128::from(self.accumulated_ms) + u128::from(delta_ms);
@@ -310,14 +304,16 @@ impl TimelinePlayer {
         }
 
         self.frame_index = seq[self.sequence_pos];
+        self.frame_id = frames.get(self.frame_index).map(|f| f.id);
         self.accumulated_ms = u64::try_from(remaining).unwrap_or(u64::MAX);
         self.completed_loops = self.completed_loops.saturating_add(loops_delta);
 
         PlaybackTick {
             frame_index: self.frame_index,
-            frame_id: frames.get(self.frame_index).map(|f| f.id),
+            frame_id: self.frame_id,
             sequence_pos: self.sequence_pos,
-            frame_changed: self.frame_index != prev_frame,
+            frame_changed: self.frame_index != prev_frame
+                || (prev_id.is_some() && self.frame_id != prev_id),
             loops_completed: loops_delta,
             state: self.state,
         }
@@ -344,21 +340,24 @@ impl TimelinePlayer {
 
     fn sync_frames(&mut self, frames: &[Frame], tags: &[AnimationTag]) -> PlaybackTick {
         if frames.is_empty() {
+            let had_frame = self.frame_id.is_some();
             self.active_tag = None;
             self.sequence_pos = 0;
             self.frame_index = 0;
+            self.frame_id = None;
             self.accumulated_ms = 0;
             return PlaybackTick {
                 frame_index: 0,
                 frame_id: None,
                 sequence_pos: 0,
-                frame_changed: false,
+                frame_changed: had_frame,
                 loops_completed: 0,
                 state: self.state,
             };
         }
 
         let prev_frame = self.frame_index;
+        let prev_id = self.frame_id;
         let (seq, tag_valid) = self.resolve_sequence(frames.len(), tags);
         if !tag_valid {
             self.active_tag = None;
@@ -367,12 +366,17 @@ impl TimelinePlayer {
             self.sequence_pos = seq.len() - 1;
         }
         self.frame_index = seq[self.sequence_pos];
+        self.frame_id = frames.get(self.frame_index).map(|f| f.id);
+        let id_changed = prev_id.is_some() && self.frame_id != prev_id;
+        if id_changed {
+            self.accumulated_ms = 0;
+        }
 
         PlaybackTick {
             frame_index: self.frame_index,
-            frame_id: frames.get(self.frame_index).map(|f| f.id),
+            frame_id: self.frame_id,
             sequence_pos: self.sequence_pos,
-            frame_changed: self.frame_index != prev_frame,
+            frame_changed: self.frame_index != prev_frame || id_changed,
             loops_completed: 0,
             state: self.state,
         }
@@ -388,6 +392,7 @@ impl TimelinePlayer {
             return self.sync_frames(frames, tags);
         }
         let prev_frame = self.frame_index;
+        let prev_id = self.frame_id;
         let (seq, tag_valid) = self.resolve_sequence(frames.len(), tags);
         if !tag_valid {
             self.active_tag = None;
@@ -412,14 +417,16 @@ impl TimelinePlayer {
         }
 
         self.frame_index = seq[self.sequence_pos];
+        self.frame_id = frames.get(self.frame_index).map(|f| f.id);
         self.accumulated_ms = 0;
         self.completed_loops = self.completed_loops.saturating_add(loops_delta);
 
         PlaybackTick {
             frame_index: self.frame_index,
-            frame_id: frames.get(self.frame_index).map(|f| f.id),
+            frame_id: self.frame_id,
             sequence_pos: self.sequence_pos,
-            frame_changed: self.frame_index != prev_frame,
+            frame_changed: self.frame_index != prev_frame
+                || (prev_id.is_some() && self.frame_id != prev_id),
             loops_completed: loops_delta,
             state: self.state,
         }
@@ -438,28 +445,14 @@ impl TimelinePlayer {
             let from = tag.from_frame.min(last);
             let to = tag.to_frame.min(last);
             if from <= to {
-                return (build_sequence(from, to, tag.direction), true);
+                return (tag.direction.frame_sequence(from, to), true);
             }
         }
 
         (
-            build_sequence(0, last, self.direction),
+            self.direction.frame_sequence(0, last),
             self.active_tag.is_none(),
         )
-    }
-}
-
-fn build_sequence(from_frame: usize, to_frame: usize, direction: TagDirection) -> Vec<usize> {
-    match direction {
-        TagDirection::Forward => (from_frame..=to_frame).collect(),
-        TagDirection::Reverse => (from_frame..=to_frame).rev().collect(),
-        TagDirection::PingPong => {
-            let mut seq: Vec<usize> = (from_frame..=to_frame).collect();
-            if to_frame.saturating_sub(from_frame) > 1 {
-                seq.extend(((from_frame + 1)..to_frame).rev());
-            }
-            seq
-        }
     }
 }
 
@@ -566,7 +559,8 @@ pub fn composite_onion_skin(
 /// Composite `frame_index` with multi-frame onion-skinning, optionally scoped to `tag_name`.
 ///
 /// When `tag_name` is `Some(name)` and resolves to a tag containing `frame_index`, ghost frame
-/// lookup and `loop_range` wrapping stay within `tag.from_frame..=tag.to_frame`.
+/// lookup and `loop_range` wrapping stay within `tag.from_frame..=tag.to_frame`. Each distinct
+/// ghost frame is composited at most once (nearest distance wins when `loop_range` wraps).
 pub fn composite_onion_skin_in_tag(
     doc: &Document,
     frame_index: usize,
@@ -597,67 +591,51 @@ pub fn composite_onion_skin_in_tag(
         _ => (0, frame_count - 1),
     };
 
-    let mut out =
-        Rgba32Buffer::new_filled(doc.size().width(), doc.size().height(), Rgba8::TRANSPARENT)?;
-
-    if config.placement == OnionSkinPlacement::InFront {
-        let current = doc.composite_frame(frame_index)?;
-        composite_opaque_layer(&current, &mut out)?;
-    }
-
-    // Previous ghosts: farthest -> nearest so closer ghosts draw on top of farther ones.
-    for dist in (1..=config.prev_frames).rev() {
+    // Collect deduplicated ghost frames nearest-first (at most 32 entries), then draw farthest-first.
+    let mut ghosts: Vec<(usize, Rgba8, u8)> = Vec::new();
+    let max_dist = config.prev_frames.max(config.next_frames);
+    for dist in 1..=max_dist {
         let opacity = config.ghost_opacity(dist);
         if opacity == 0 {
             continue;
         }
-        if let Some(ghost_idx) = resolve_ghost_index(
-            frame_index,
-            range_start,
-            range_end,
-            -(dist as isize),
-            config.loop_range,
-        ) && ghost_idx != frame_index
-        {
-            let ghost = doc.composite_frame(ghost_idx)?;
-            composite_tinted_ghost(
-                &ghost,
-                config.prev_tint,
-                config.tint_strength,
-                opacity,
-                &mut out,
-            )?;
+        for (limit, sign, tint) in [
+            (config.prev_frames, -1isize, config.prev_tint),
+            (config.next_frames, 1isize, config.next_tint),
+        ] {
+            if dist > limit {
+                continue;
+            }
+            if let Some(ghost_idx) = resolve_ghost_index(
+                frame_index,
+                range_start,
+                range_end,
+                sign * (dist as isize),
+                config.loop_range,
+            ) && ghost_idx != frame_index
+                && !ghosts.iter().any(|&(seen, _, _)| seen == ghost_idx)
+            {
+                ghosts.push((ghost_idx, tint, opacity));
+            }
         }
     }
 
-    // Next ghosts: farthest -> nearest.
-    for dist in (1..=config.next_frames).rev() {
-        let opacity = config.ghost_opacity(dist);
-        if opacity == 0 {
-            continue;
+    let mut out = match config.placement {
+        OnionSkinPlacement::InFront => doc.composite_frame(frame_index)?,
+        OnionSkinPlacement::Behind => {
+            Rgba32Buffer::new_filled(doc.size().width(), doc.size().height(), Rgba8::TRANSPARENT)?
         }
-        if let Some(ghost_idx) = resolve_ghost_index(
-            frame_index,
-            range_start,
-            range_end,
-            dist as isize,
-            config.loop_range,
-        ) && ghost_idx != frame_index
-        {
-            let ghost = doc.composite_frame(ghost_idx)?;
-            composite_tinted_ghost(
-                &ghost,
-                config.next_tint,
-                config.tint_strength,
-                opacity,
-                &mut out,
-            )?;
-        }
+    };
+
+    // Composite farthest ghosts first so nearer ghosts layer on top.
+    for &(ghost_idx, tint, opacity) in ghosts.iter().rev() {
+        let ghost = doc.composite_frame(ghost_idx)?;
+        composite_tinted_ghost(&ghost, tint, config.tint_strength, opacity, &mut out)?;
     }
 
     if config.placement == OnionSkinPlacement::Behind {
         let current = doc.composite_frame(frame_index)?;
-        composite_opaque_layer(&current, &mut out)?;
+        composite_tinted_ghost(&current, Rgba8::TRANSPARENT, 0, 255, &mut out)?;
     }
 
     Ok(out)
@@ -671,9 +649,6 @@ fn resolve_ghost_index(
     loop_range: bool,
 ) -> Option<usize> {
     let span = range_end.checked_sub(range_start)?.checked_add(1)?;
-    if span == 0 {
-        return None;
-    }
     let rel = (frame_index.checked_sub(range_start)?) as isize;
     let target = rel.checked_add(offset)?;
     if loop_range {
@@ -718,24 +693,6 @@ fn composite_tinted_ghost(
             let tinted = apply_tint(src, tint, tint_strength);
             let dst = target.get(x, y)?;
             let blended = blend_pixel(BlendMode::Normal, dst, tinted, opacity);
-            target.set(x, y, blended)?;
-        }
-    }
-    Ok(())
-}
-
-fn composite_opaque_layer(
-    src_buf: &Rgba32Buffer,
-    target: &mut Rgba32Buffer,
-) -> Result<(), CoreError> {
-    for y in 0..src_buf.height() {
-        for x in 0..src_buf.width() {
-            let src = src_buf.get(x, y)?;
-            if src.is_transparent() {
-                continue;
-            }
-            let dst = target.get(x, y)?;
-            let blended = blend_pixel(BlendMode::Normal, dst, src, 255);
             target.set(x, y, blended)?;
         }
     }
