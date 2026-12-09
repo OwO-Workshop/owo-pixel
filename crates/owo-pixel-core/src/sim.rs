@@ -626,3 +626,91 @@ pub fn toolset_replay_parity_hash() -> [u8; 32] {
 
     *hasher.finalize().as_bytes()
 }
+
+/// Deterministic `PIX-07` Tier 3 Sim scenario: exercises integer-ms timeline playback across
+/// `Forward`, `Reverse`, and `PingPong` tags, live frame deletion, `u64::MAX` delta wrapping,
+/// and multi-frame onion-skin compositing, returning a single cross-target BLAKE3 digest.
+pub fn timeline_playback_parity_hash() -> [u8; 32] {
+    use crate::{OnionSkinConfig, OnionSkinPlacement, TimelinePlayer, composite_onion_skin_in_tag};
+
+    let mut doc =
+        Document::new(CanvasSize::new(16, 16).expect("16x16"), ColorMode::Rgba32).expect("doc");
+    let layer = doc.root_layers()[0];
+    doc.set_frame_duration(0, 60).expect("d0");
+    let f0 = doc.frame_id(0).expect("f0");
+    let f1 = doc.add_frame(80).expect("f1");
+    let f2 = doc.add_frame(120).expect("f2");
+    let f3 = doc.add_frame(40).expect("f3");
+    let f4 = doc.add_frame(100).expect("f4");
+
+    let frames_and_colors = [
+        (f0, Rgba8::new(255, 64, 64, 255)),
+        (f1, Rgba8::new(64, 255, 64, 255)),
+        (f2, Rgba8::new(64, 64, 255, 255)),
+        (f3, Rgba8::new(255, 255, 64, 255)),
+        (f4, Rgba8::new(255, 64, 255, 255)),
+    ];
+    for (idx, (fid, color)) in frames_and_colors.iter().enumerate() {
+        let x = (idx as i32) * 2 + 2;
+        doc.set_pixel(layer, *fid, x, 4, PixelValue::Rgba(*color))
+            .expect("px1");
+        doc.set_pixel(layer, *fid, 8, 8, PixelValue::Rgba(*color))
+            .expect("px2");
+    }
+
+    doc.add_tag("fwd", 0, 3, TagDirection::Forward)
+        .expect("fwd");
+    doc.add_tag("rev", 1, 4, TagDirection::Reverse)
+        .expect("rev");
+    doc.add_tag("pp", 0, 4, TagDirection::PingPong).expect("pp");
+
+    let mut hasher = blake3::Hasher::new();
+    let mut player = TimelinePlayer::new();
+    let onion_behind = OnionSkinConfig::default();
+    let onion_front = OnionSkinConfig {
+        prev_frames: 2,
+        next_frames: 2,
+        loop_range: true,
+        placement: OnionSkinPlacement::InFront,
+        ..OnionSkinConfig::default()
+    };
+
+    for (tag_name, deltas) in [
+        ("fwd", &[30u64, 40, 150, 999, u64::MAX][..]),
+        ("rev", &[50u64, 70, 200, 1_234, 80][..]),
+        ("pp", &[60u64, 80, 120, 40, 100, 100, 40, 120, 500][..]),
+    ] {
+        player.set_tag(&doc, Some(tag_name)).expect("set tag");
+        player.play();
+        for &d in deltas {
+            let tick = player.advance_ms(&doc, d);
+            hasher.update(&(tick.frame_index as u64).to_le_bytes());
+            hasher.update(&(tick.sequence_pos as u64).to_le_bytes());
+            hasher.update(&tick.loops_completed.to_le_bytes());
+            hasher.update(&player.accumulated_ms().to_le_bytes());
+            let frame_buf = player
+                .render_current_frame(&doc, Some(&onion_behind))
+                .expect("render behind");
+            hasher.update(&frame_buf.blake3_hash());
+        }
+        let front_buf =
+            composite_onion_skin_in_tag(&doc, player.frame_index(), Some(tag_name), &onion_front)
+                .expect("render front");
+        hasher.update(&front_buf.blake3_hash());
+    }
+
+    // Live frame deletion during active playback.
+    player.set_tag(&doc, Some("pp")).expect("set pp");
+    player.play();
+    let _ = player.advance_ms(&doc, 300);
+    doc.remove_frame(2).expect("remove frame 2");
+    let post_del = player.advance_ms(&doc, 150);
+    hasher.update(&(post_del.frame_index as u64).to_le_bytes());
+    hasher.update(&post_del.loops_completed.to_le_bytes());
+    let final_buf = player
+        .render_current_frame(&doc, Some(&onion_behind))
+        .expect("final render");
+    hasher.update(&final_buf.blake3_hash());
+
+    *hasher.finalize().as_bytes()
+}

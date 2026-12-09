@@ -21,6 +21,7 @@ mod document;
 mod selection;
 #[cfg(feature = "sim")]
 pub mod sim;
+mod timeline;
 mod tools;
 
 pub(crate) use blend::div255;
@@ -36,6 +37,10 @@ pub use document::{
     LayerKind, TagDirection,
 };
 pub use selection::{Connectivity, SelectionMask, SelectionOp};
+pub use timeline::{
+    MAX_ONION_SKIN_FRAMES, OnionSkinConfig, OnionSkinPlacement, PlaybackState, PlaybackTick,
+    TimelinePlayer, composite_onion_skin, composite_onion_skin_in_tag,
+};
 pub use tools::{
     BayerMatrix, BrushFill, FlipAxis, MirrorMode, RampAxis, Rotate90, ShapeFillMode, ToolOptions,
     bresenham_line, draw_ellipse, draw_eraser, draw_line, draw_pencil, draw_rect, eyedropper_cel,
