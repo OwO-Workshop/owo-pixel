@@ -300,9 +300,7 @@ function initEditorShell() {
     renderLayers();
   });
 
-  function applyPointerTool(clientX, clientY) {
-    const rect = canvas.getBoundingClientRect();
-    const pt = screenToCanvas(clientX - rect.left, clientY - rect.top, renderer.viewportState());
+  function applyPointerToolAt(pt) {
     if (hudCoords) {
       hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
@@ -328,15 +326,30 @@ function initEditorShell() {
     }
   }
 
+  function canvasPointFromEvent(ev) {
+    const rect = canvas.getBoundingClientRect();
+    return screenToCanvas(ev.clientX - rect.left, ev.clientY - rect.top, renderer.viewportState());
+  }
+
+  function endPointerGesture() {
+    state.drawing = false;
+    state.panning = false;
+    state.lastPointer = null;
+  }
+
   canvas.addEventListener("pointerdown", (ev) => {
-    canvas.setPointerCapture?.(ev.pointerId);
-    if (ev.button === 1 || state.activeTool === "pan") {
+    if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
+      canvas.setPointerCapture?.(ev.pointerId);
       state.panning = true;
       state.lastPointer = { x: ev.clientX, y: ev.clientY };
       return;
     }
+    if (ev.button !== 0) {
+      return;
+    }
+    canvas.setPointerCapture?.(ev.pointerId);
     state.drawing = true;
-    applyPointerTool(ev.clientX, ev.clientY);
+    applyPointerToolAt(canvasPointFromEvent(ev));
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -346,21 +359,17 @@ function initEditorShell() {
       renderer.scheduleRender();
       return;
     }
-    const rect = canvas.getBoundingClientRect();
-    const pt = screenToCanvas(ev.clientX - rect.left, ev.clientY - rect.top, renderer.viewportState());
-    if (hudCoords) {
-      hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
-    }
+    const pt = canvasPointFromEvent(ev);
     if (state.drawing) {
-      applyPointerTool(ev.clientX, ev.clientY);
+      applyPointerToolAt(pt);
+    } else if (hudCoords) {
+      hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
   });
 
-  canvas.addEventListener("pointerup", () => {
-    state.drawing = false;
-    state.panning = false;
-    state.lastPointer = null;
-  });
+  canvas.addEventListener("pointerup", endPointerGesture);
+  canvas.addEventListener("pointercancel", endPointerGesture);
+  canvas.addEventListener("lostpointercapture", endPointerGesture);
 
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
@@ -372,6 +381,9 @@ function initEditorShell() {
   }, { passive: false });
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) {
+      return;
+    }
     if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
       return;
     }
@@ -415,5 +427,9 @@ function initEditorShell() {
 }
 
 if (typeof document !== "undefined") {
-  document.addEventListener("DOMContentLoaded", initEditorShell);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initEditorShell);
+  } else {
+    initEditorShell();
+  }
 }

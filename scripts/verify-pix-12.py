@@ -16,7 +16,6 @@ import argparse
 import importlib.util
 import json
 import os
-import re
 import struct
 import subprocess
 import time
@@ -35,8 +34,6 @@ EXPECTED_THEMES = (
     "slate_light",
     "monochrome_light",
 )
-
-LIGHT_THEMES = {"slate_light", "monochrome_light"}
 
 # --- Pure-Python stdlib BLAKE3 (RFC / official reference, zero external deps) ---
 
@@ -167,7 +164,10 @@ def _find_node() -> str:
     ):
         if not candidate:
             continue
-        proc = subprocess.run([candidate, "--version"], capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run([candidate, "--version"], capture_output=True, text=True, check=False)
+        except OSError:
+            continue
         if proc.returncode == 0:
             return candidate
     raise RuntimeError("node runtime not found; required for PIX-12 JS/Canvas2D verification")
@@ -270,10 +270,12 @@ assert.deepEqual(Array.from(fb.slice(off, off + 4)), [255, 0, 0, 255]);
 const off2 = (2 * 4 + 2) * 4;
 assert.deepEqual(Array.from(fb.slice(off2, off2 + 4)), [255, 255, 0, 255]);
 
-// Fail closed on truncated patch
+// Fail closed on truncated patch & non-finite rect coordinates
 assert.throws(() => applyDirtyPatch(fb, 4, 4, { x: 0, y: 0, w: 2, h: 2 }, new Uint8ClampedArray(4)));
+assert.equal(clampDirtyRect({ x: NaN, y: 0, w: 2, h: 2 }, 4, 4), null);
+assert.equal(applyDirtyPatch(fb, 4, 4, { x: NaN, y: 0, w: 2, h: 2 }, new Uint8ClampedArray(16)), 0);
 
-// 6. Canvas2DRenderer smoothing=false, grid, and 3x3 tile wrap
+// 6. Canvas2DRenderer smoothing=false, grid, getPixel guard, and 3x3 tile wrap
 const calls = [];
 const mockCtx = {
   imageSmoothingEnabled: true,
@@ -302,20 +304,33 @@ const renderer = new Canvas2DRenderer({
 renderer.applyPatch({ x: 0, y: 0, w: 1, h: 1 }, new Uint8ClampedArray([200, 168, 107, 255]));
 renderer.renderNow();
 assert.equal(mockCtx.imageSmoothingEnabled, false);
+assert.equal(renderer.getPixel(NaN, 0), null);
+assert.equal(renderer.getPixel(1.5, 0), null);
 assert.ok(calls.some((c) => c[0] === 'stroke'), 'pixel grid must draw at zoom >= 8');
 
-// 7. DirtyRectStreamClient monotonicity & coalescing
+// 7. DirtyRectStreamClient monotonicity, daemon topic parity, and truncated-patch rejection
 const received = [];
+const locks = [];
+const docs = [];
 const stream = new DirtyRectStreamClient({
   onDirtyRect: (ev) => received.push(ev),
+  onLockChanged: (ev) => locks.push(ev),
+  onDocChanged: (ev) => docs.push(ev),
 });
 assert.equal(stream.ingestEvent({ topic: 'pixel.dirty_rect', seq: 2, revision: 2, dirty_rect: { x: 0, y: 0, w: 1, h: 1 } }), true);
 assert.equal(stream.ingestEvent({ topic: 'pixel.dirty_rect', seq: 2, revision: 2, dirty_rect: { x: 0, y: 0, w: 1, h: 1 } }), false);
 assert.equal(stream.ingestEvent({ topic: 'pixel.dirty_rect', seq: 1, revision: 1, dirty_rect: { x: 0, y: 0, w: 1, h: 1 } }), false);
+// Truncated rgba payload must fail closed without advancing lastSeq
+assert.equal(stream.ingestEvent({ topic: 'pixel.dirty_rect', seq: 3, revision: 3, dirty_rect: { x: 0, y: 0, w: 2, h: 2 }, rgba: [1, 2, 3, 4] }), false);
+assert.equal(stream.lastSeq, 2);
 assert.equal(stream.ingestEvent({ topic: 'pixel.dirty_rect', seq: 3, revision: 3, dirty_rect: { x: 1, y: 1, w: 2, h: 2 } }), true);
+assert.equal(stream.ingestEvent({ topic: 'pixel.lock.changed', seq: 4, revision: 3, takeover_active: true }), true);
+assert.equal(stream.ingestEvent({ topic: 'pixel.doc.changed', seq: 5, revision: 4 }), true);
 assert.equal(received.length, 2);
+assert.equal(locks.length, 1);
+assert.equal(docs.length, 1);
 
-console.log(JSON.stringify({ ok: true, unit_assertions: 28 }));
+console.log(JSON.stringify({ ok: true, unit_assertions: 37 }));
 """
     proc = _run_node(js, repo_root)
     return {

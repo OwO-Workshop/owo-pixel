@@ -2,8 +2,8 @@
 // Matches crates/owo-pixeld/src/engine.rs PixelEventNotification envelopes.
 
 export const TOPIC_DIRTY_RECT = "pixel.dirty_rect";
-export const TOPIC_DOC_CHANGED = "pixel.doc_changed";
-export const TOPIC_LOCK_CHANGED = "pixel.lock_changed";
+export const TOPIC_DOC_CHANGED = "pixel.doc.changed";
+export const TOPIC_LOCK_CHANGED = "pixel.lock.changed";
 
 /** Validate and normalize a PixelEventNotification payload; returns null if malformed. */
 export function parsePixelEvent(raw) {
@@ -33,6 +33,14 @@ export function parsePixelEvent(raw) {
     rgba = raw.rgba;
   } else if (Array.isArray(raw.rgba)) {
     rgba = new Uint8ClampedArray(raw.rgba);
+  }
+  if (rgba !== null) {
+    if (!dirtyRect || dirtyRect.w <= 0 || dirtyRect.h <= 0) {
+      return null;
+    }
+    if (rgba.length < dirtyRect.w * dirtyRect.h * 4) {
+      return null;
+    }
   }
 
   return {
@@ -119,14 +127,18 @@ export class DirtyRectStreamClient {
       return false;
     }
     const source = new globalThis.EventSource(endpoint);
-    source.addEventListener("message", (msg) => {
+    const onMessage = (msg) => {
       try {
         const parsed = JSON.parse(msg.data);
         this.ingestEvent(parsed);
       } catch (_err) {
         this.eventsDropped += 1;
       }
-    });
+    };
+    source.addEventListener("message", onMessage);
+    source.addEventListener(TOPIC_DIRTY_RECT, onMessage);
+    source.addEventListener(TOPIC_DOC_CHANGED, onMessage);
+    source.addEventListener(TOPIC_LOCK_CHANGED, onMessage);
     source.addEventListener("open", () => this._emitStatus("live"));
     source.addEventListener("error", () => this._emitStatus("reconnecting"));
     this._eventSource = source;

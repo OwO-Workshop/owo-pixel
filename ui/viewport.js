@@ -94,10 +94,18 @@ export function clampDirtyRect(rect, canvasWidth, canvasHeight) {
   if (!Number.isInteger(canvasWidth) || !Number.isInteger(canvasHeight) || canvasWidth <= 0 || canvasHeight <= 0) {
     return null;
   }
-  const rx = Number.isFinite(rect.x) ? Math.trunc(rect.x) : 0;
-  const ry = Number.isFinite(rect.y) ? Math.trunc(rect.y) : 0;
-  const rw = Number.isFinite(rect.w) ? Math.trunc(rect.w) : 0;
-  const rh = Number.isFinite(rect.h) ? Math.trunc(rect.h) : 0;
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return null;
+  }
+  const rx = Math.trunc(rect.x);
+  const ry = Math.trunc(rect.y);
+  const rw = Math.trunc(rect.w);
+  const rh = Math.trunc(rect.h);
   if (rw <= 0 || rh <= 0) {
     return null;
   }
@@ -127,8 +135,18 @@ export function applyDirtyPatch(framebuffer, canvasWidth, canvasHeight, rect, rg
     return 0;
   }
 
-  const rawW = Number.isFinite(rect.w) ? Math.trunc(rect.w) : 0;
-  const rawH = Number.isFinite(rect.h) ? Math.trunc(rect.h) : 0;
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h)
+  ) {
+    return 0;
+  }
+  const rawX = Math.trunc(rect.x);
+  const rawY = Math.trunc(rect.y);
+  const rawW = Math.trunc(rect.w);
+  const rawH = Math.trunc(rect.h);
   if (rawW <= 0 || rawH <= 0) {
     return 0;
   }
@@ -142,8 +160,8 @@ export function applyDirtyPatch(framebuffer, canvasWidth, canvasHeight, rect, rg
     return 0;
   }
 
-  const srcOffsetX = clamped.x - Math.trunc(rect.x);
-  const srcOffsetY = clamped.y - Math.trunc(rect.y);
+  const srcOffsetX = clamped.x - rawX;
+  const srcOffsetY = clamped.y - rawY;
 
   for (let row = 0; row < clamped.h; row += 1) {
     const srcStart = ((srcOffsetY + row) * rawW + srcOffsetX) * 4;
@@ -195,6 +213,8 @@ export class Canvas2DRenderer {
         this._stagingCanvas = stage;
         this._stagingCtx = sctx;
         this._stagingImage = sctx.createImageData(this.canvasWidth, this.canvasHeight);
+        // Share staging backing buffer so applyPatch stays O(dirty_rect) with zero full-frame copies.
+        this.framebuffer = this._stagingImage.data;
       }
     }
   }
@@ -266,6 +286,9 @@ export class Canvas2DRenderer {
   }
 
   getPixel(x, y) {
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      return null;
+    }
     if (x < 0 || y < 0 || x >= this.canvasWidth || y >= this.canvasHeight) {
       return null;
     }
@@ -283,7 +306,6 @@ export class Canvas2DRenderer {
     if (patched > 0) {
       this.pendingDirtyCount += 1;
       if (this._stagingCtx && this._stagingImage) {
-        this._stagingImage.data.set(this.framebuffer);
         const clamped = clampDirtyRect(rect, this.canvasWidth, this.canvasHeight);
         if (clamped) {
           this._stagingCtx.putImageData(
