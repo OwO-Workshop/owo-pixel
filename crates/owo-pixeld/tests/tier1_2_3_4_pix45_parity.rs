@@ -26,14 +26,11 @@ fn temp_test_dir(tag: &str) -> PathBuf {
     } else {
         std::env::temp_dir()
     };
-    let dir = base.join(format!(
-        "owo-pixel-pix45-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("p45-{tag}-{}-{nonce:x}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -100,9 +97,9 @@ fn start_daemon(
     std::sync::Arc<owo_pixeld::control::DaemonState>,
     thread::JoinHandle<()>,
 ) {
-    let state_dir = root.join("state");
-    let sock_path = root.join("control.sock");
-    let workspace = root.join("workspace");
+    let state_dir = root.join("s");
+    let sock_path = root.join("c.sock");
+    let workspace = root.join("w");
     fs::create_dir_all(&workspace).expect("create workspace");
 
     let opts = DaemonOptions {
@@ -336,7 +333,7 @@ fn tier1_cli_parses_all_new_parity_subcommands() {
 #[test]
 fn tier2_end_to_end_daemon_cli_mcp_parity_and_security_boundaries() {
     let dir = temp_test_dir("tier2");
-    let workspace = dir.join("workspace");
+    let workspace = dir.join("w");
     let (sock, state, handle) = start_daemon(&dir);
     let mcp = McpServer::new(sock.clone(), McpPolicy::default_open(), None);
 
