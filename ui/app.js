@@ -53,6 +53,7 @@ import {
   sampleDitherColor,
   stampBrush,
 } from "./selection.js";
+import { mountEmbeddedStudio } from "./embedded.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -446,37 +447,25 @@ function initEditorShell() {
     renderer.scheduleRender();
   }
 
+  let embeddedStudio = null;
+
   function updateViewportHud() {
-    if (zoomReadout) {
-      zoomReadout.textContent = `${renderer.zoom}×`;
-    }
-    if (gridBadge) {
-      const active = shouldDrawPixelGrid(renderer.zoom);
-      gridBadge.textContent = active ? "Grid: ON" : "Grid: ≥8×";
-    }
+    if (zoomReadout) zoomReadout.textContent = `${renderer.zoom}×`;
+    embeddedStudio?.syncZoom(renderer.zoom);
+    if (gridBadge) gridBadge.textContent = shouldDrawPixelGrid(renderer.zoom) ? "Grid: ON" : "Grid: ≥8×";
     if (tileToggle) {
       tileToggle.setAttribute("aria-pressed", String(renderer.tileWrap));
       tileToggle.classList.toggle("pixel-btn-active", renderer.tileWrap);
     }
-    if (hudCanvas) {
-      hudCanvas.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} · CLUT-${state.palette.length}`;
-    }
-    if (canvasSizeOpenBtn) {
-      canvasSizeOpenBtn.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} ▾`;
-    }
-    if (exportSizeCanvasOpt) {
-      exportSizeCanvasOpt.textContent = `Active Canvas (${renderer.canvasWidth}×${renderer.canvasHeight})`;
-    }
+    if (hudCanvas) hudCanvas.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} · CLUT-${state.palette.length}`;
+    if (canvasSizeOpenBtn) canvasSizeOpenBtn.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} ▾`;
+    if (exportSizeCanvasOpt) exportSizeCanvasOpt.textContent = `Active Canvas (${renderer.canvasWidth}×${renderer.canvasHeight})`;
     if (hudFrame) {
       const cur = timeline.frames[timeline.activeFrameIndex];
       hudFrame.textContent = `Frame ${timeline.activeFrameIndex + 1}/${timeline.frames.length} · ${cur ? cur.durationMs : 100}ms`;
     }
-    if (hudDirty) {
-      hudDirty.textContent = `Rev: ${state.revision} · Events: ${stream.eventsApplied}`;
-    }
-    if (selReadout) {
-      selReadout.textContent = selection.hasSelection() ? `${selection.selectedCount}px` : "None";
-    }
+    if (hudDirty) hudDirty.textContent = `Rev: ${state.revision} · Events: ${stream.eventsApplied}`;
+    if (selReadout) selReadout.textContent = selection.hasSelection() ? `${selection.selectedCount}px` : "None";
     if (wandContiguousToggle) {
       wandContiguousToggle.textContent = state.wandContiguous ? "Wand: Contig" : "Wand: Global";
       wandContiguousToggle.setAttribute("aria-pressed", String(state.wandContiguous));
@@ -489,12 +478,9 @@ function initEditorShell() {
   }
 
   function renderTools() {
-    if (canvas) {
-      canvas.dataset.tool = state.activeTool;
-    }
-    if (!toolList) {
-      return;
-    }
+    if (canvas) canvas.dataset.tool = state.activeTool;
+    embeddedStudio?.renderTools();
+    if (!toolList) return;
     toolList.replaceChildren();
     for (const tool of TOOLS) {
       const btn = document.createElement("button");
@@ -1386,12 +1372,11 @@ function initEditorShell() {
       lockBadge.textContent = snap.active ? "Takeover Lock" : "Lock: Ready";
       setPillState(lockBadge, snap.active ? "working" : "idle");
     }
-    if (takeoverBanner) {
-      takeoverBanner.hidden = !snap.active;
-    }
+    if (takeoverBanner) takeoverBanner.hidden = !snap.active;
     if (takeoverBannerText && snap.active) {
       takeoverBannerText.textContent = `Human Takeover Active (${snap.reason || "human"}) · Agent writes blocked`;
     }
+    embeddedStudio?.syncTakeover(snap.active);
   }
 
   function renderAgentFeed() {
@@ -1702,12 +1687,11 @@ function initEditorShell() {
   }
 
   function syncHistoryButtons() {
-    if (undoBtn instanceof HTMLButtonElement) {
-      undoBtn.disabled = !history.canUndo();
-    }
-    if (redoBtn instanceof HTMLButtonElement) {
-      redoBtn.disabled = !history.canRedo();
-    }
+    const canUndo = history.canUndo();
+    const canRedo = history.canRedo();
+    if (undoBtn instanceof HTMLButtonElement) undoBtn.disabled = !canUndo;
+    if (redoBtn instanceof HTMLButtonElement) redoBtn.disabled = !canRedo;
+    embeddedStudio?.syncHistory(canUndo, canRedo);
   }
 
   const history = new UnifiedHistoryStack({
@@ -3791,6 +3775,17 @@ function initEditorShell() {
   }
   window.addEventListener("resize", syncCanvasSize);
 
+  embeddedStudio = mountEmbeddedStudio({
+    doc: document, tools: TOOLS, createIcon: createSvgIcon,
+    getActiveTool: () => state.activeTool,
+    onSelectTool: (id) => { if (state.drawing) endPointerGesture(null); state.activeTool = id; renderTools(); },
+    onZoomStep: (delta) => zoomAtViewportCenter(delta),
+    onZoomFit: () => { renderer.centerCanvas(); updateViewportHud(); renderer.scheduleRender(); },
+    onUndo: () => { undoUnified(); },
+    onRedo: () => { redoUnified(); },
+    onToggleTakeover: () => (liveAgent.takeover.snapshot().active ? liveAgent.releaseTakeover("human") : liveAgent.engageTakeover("manual_lock")),
+    onEmbeddedChange: () => syncCanvasSize(),
+  });
   renderer.refreshThemePalette();
   renderTools();
   renderLayers();
