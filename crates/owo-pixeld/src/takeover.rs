@@ -51,6 +51,11 @@ impl HumanTakeoverLock {
         }
     }
 
+    /// Update `idle_release_secs` while preserving any active takeover lock.
+    pub fn set_idle_release_secs(&mut self, idle_release_secs: u64) {
+        self.idle_release_secs = idle_release_secs;
+    }
+
     /// Evaluate idle auto-release (`idle_release_secs == 0` disables auto-release).
     /// Returns `true` if the lock transitioned from active to released.
     pub fn tick_idle(&mut self, now_ms: u64) -> bool {

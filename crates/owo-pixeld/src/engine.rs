@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
-    ActorId, CanvasSize, ColorMode, CommandBus, DirtyRect, Document, FrameId, LayerId, LayerKind,
-    PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8, TagDirection,
+    ActorId, CanvasSize, ColorMode, CommandBus, DirtyRect, Document, FrameId, Indexed8Buffer,
+    LayerId, LayerKind, PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind,
+    PixelValue, Rgba8, Rgba32Buffer, TagDirection,
 };
 use owo_pixel_io::{
     OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
@@ -223,6 +224,7 @@ impl PixelEngine {
             "pixel.approval_list" => self.cmd_approval_list(),
             "pixel.approval_confirm" => self.cmd_approval_confirm(args, now_ms),
             "pixel.approval_deny" => self.cmd_approval_deny(args, now_ms),
+            "pixel.approved_invoke" => self.cmd_approved_invoke(args, now_ms),
             other => Err(DaemonError::MethodNotFound(other.to_owned())),
         }
     }
@@ -488,9 +490,18 @@ impl PixelEngine {
         let biomes: Vec<&str> = BiomePreset::ALL.iter().map(|p| p.id()).collect();
         json!({
             "biomes": biomes,
+            "procgen_biomes": biomes,
             "clut_presets": ["engine_clut4_64", "engine_clut8_64", "engine_clut4_128", "engine_clut8_128"],
             "buddy_presets": ["owo_buddy_16x16"],
             "ambient_presets": ["owo_mux_ambient"],
+            "procgen_dithers": ["none", "bayer2x2", "bayer4x4", "bayer8x8"],
+            "procgen_clut_bits": [4, 8],
+            "preset_scopes": {
+                "biomes": "procgen",
+                "clut_presets": "canvas_template",
+                "buddy_presets": "canvas_template",
+                "ambient_presets": "export_format",
+            },
         })
     }
 
@@ -847,7 +858,9 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let preset_str = req_str(args, "preset")?;
         let preset = BiomePreset::parse(preset_str).ok_or_else(|| {
-            DaemonError::InvalidParams(format!("unknown biome preset '{preset_str}'"))
+            DaemonError::InvalidParams(format!(
+                "unknown biome preset '{preset_str}' (procgen accepts biomes: rock, sand, mud, snow, ice, wood, brick, foliage; clut_presets/buddy_presets/ambient_presets are canvas/export templates)"
+            ))
         })?;
         let seed = args
             .get("seed")
@@ -855,19 +868,51 @@ impl PixelEngine {
             .ok_or_else(|| DaemonError::InvalidParams("seed must be an unsigned integer".into()))?;
         let layer_id = LayerId(req_u32_default(args, "layer_id", 1)?);
         let frame_id = FrameId(req_u32_default(args, "frame_id", 1)?);
-
-        let (width, height, color_mode) = {
+        let (dither_name, dither) = match args.get("dither") {
+            None => ("bayer4x4", BayerMatrix::Bayer4x4),
+            Some(Value::String(raw)) => match raw.as_str() {
+                "none" => ("none", BayerMatrix::None),
+                "bayer2x2" => ("bayer2x2", BayerMatrix::Bayer2x2),
+                "bayer4x4" => ("bayer4x4", BayerMatrix::Bayer4x4),
+                "bayer8x8" => ("bayer8x8", BayerMatrix::Bayer8x8),
+                other => {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "invalid dither '{other}' (expected 'none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')"
+                    )));
+                }
+            },
+            Some(_) => {
+                return Err(DaemonError::InvalidParams(
+                    "dither must be a string ('none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')"
+                        .into(),
+                ));
+            }
+        };
+        let (width, height, doc_mode) = {
             let doc = self.get_doc(&doc_id)?.doc();
             (doc.size().width(), doc.size().height(), doc.color_mode())
         };
-        let generated = generate_preset(
-            preset,
-            seed,
-            width,
-            height,
-            color_mode,
-            BayerMatrix::Bayer4x4,
-        )?;
+        let (clut_bits, gen_mode) = match args.get("clut_bits") {
+            None => (None, doc_mode),
+            Some(v) => match v.as_u64() {
+                Some(4) => (Some(4u8), ColorMode::Indexed4),
+                Some(8) => {
+                    if doc_mode == ColorMode::Indexed4 {
+                        return Err(DaemonError::InvalidParams(
+                            "clut_bits 8 exceeds document color_mode 'indexed4' (max 4-bit)".into(),
+                        ));
+                    }
+                    (Some(8u8), ColorMode::Indexed8)
+                }
+                _ => {
+                    return Err(DaemonError::InvalidParams(
+                        "clut_bits must be 4 or 8".into(),
+                    ));
+                }
+            },
+        };
+        let generated = generate_preset(preset, seed, width, height, gen_mode, dither)?;
+        let cel_buffer = adapt_generated_buffer(generated.buffer, &generated.palette, doc_mode)?;
 
         let bus = self.get_doc_mut(&doc_id)?;
         let (batch_id, _) =
@@ -889,7 +934,7 @@ impl PixelEngine {
                         frame_id,
                         x: 0,
                         y: 0,
-                        buffer: generated.buffer,
+                        buffer: cel_buffer,
                     },
                 )
             });
@@ -914,6 +959,8 @@ impl PixelEngine {
                 "doc_id": doc_id,
                 "preset": preset.id(),
                 "seed": seed,
+                "dither": dither_name,
+                "clut_bits": clut_bits,
                 "batch_id": batch_id.0,
                 "revision": revision,
                 "dirty_rect": commit_ev.dirty_rect.map(DirtyRectJson::from),
@@ -1243,7 +1290,7 @@ impl PixelEngine {
         &mut self,
         action: &'static str,
         args: &Map<String, Value>,
-        content_blake3: &str,
+        content_blake3: Option<&str>,
         diff_preview: Value,
         actor: &ActorId,
         now_ms: u64,
@@ -1252,7 +1299,7 @@ impl PixelEngine {
             let card = self.approvals.stage(
                 action,
                 args,
-                Some(content_blake3),
+                content_blake3,
                 diff_preview,
                 &format_actor(actor),
                 now_ms,
@@ -1267,7 +1314,7 @@ impl PixelEngine {
         };
         let card =
             self.approvals
-                .verify_and_consume(action, args, Some(content_blake3), token, now_ms)?;
+                .verify_and_consume(action, args, content_blake3, token, now_ms)?;
         Ok(card.approval_id)
     }
 
@@ -1324,7 +1371,7 @@ impl PixelEngine {
         let approval_id = self.require_or_consume_approval(
             action,
             args,
-            &after_blake3,
+            Some(&after_blake3),
             diff_preview,
             &actor,
             now_ms,
@@ -1369,8 +1416,16 @@ impl PixelEngine {
         let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let config_toml = req_str(args, "config_toml")?;
-        // Fail-closed: validate proposed config against schemas/v1/pixel.schema.json before staging or writing.
+        // Fail-closed: validate proposed config and expand allowed_roots BEFORE staging/writing
+        // so on-disk pixel.toml and in-memory daemon state can never diverge on error.
         let parsed_cfg = PixelConfig::parse_toml(config_toml)?;
+        let next_allowed_roots = match parsed_cfg.export.allowed_roots {
+            Some(ref roots) => roots
+                .iter()
+                .map(|r| expand_tilde(r))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
 
         let target = match args.get("path").and_then(Value::as_str) {
             Some(raw) => validate_privileged_target_path(Path::new(raw))?,
@@ -1397,7 +1452,7 @@ impl PixelEngine {
         let approval_id = self.require_or_consume_approval(
             "config_write",
             args,
-            &after_blake3,
+            Some(&after_blake3),
             diff_preview,
             &actor,
             now_ms,
@@ -1405,14 +1460,11 @@ impl PixelEngine {
         write_atomic(&target, config_toml.as_bytes(), None)?;
 
         // Refresh derived engine state from the newly persisted config.
-        if let Some(ref roots) = parsed_cfg.export.allowed_roots {
-            let expanded = roots
-                .iter()
-                .map(|r| expand_tilde(r))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.allowed_roots = expanded;
-        }
-        self.takeover = HumanTakeoverLock::new(parsed_cfg.takeover_lock.idle_release_secs);
+        // Removing export.allowed_roots resets in-memory roots to empty (fail-closed);
+        // any active Instant Human Takeover Lock is preserved (updating only idle_release_secs).
+        self.allowed_roots = next_allowed_roots;
+        self.takeover
+            .set_idle_release_secs(parsed_cfg.takeover_lock.idle_release_secs);
         self.config = parsed_cfg;
 
         let notif = PixelEventNotification {
@@ -1440,6 +1492,71 @@ impl PixelEngine {
             }),
             vec![notif],
         ))
+    }
+
+    fn cmd_approved_invoke(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let command = req_str(args, "command")?;
+        let action = req_str(args, "action")?;
+        let Some(inner_args) = args.get("arguments").and_then(Value::as_object) else {
+            return Err(DaemonError::InvalidParams(
+                "approved_invoke requires object 'arguments'".into(),
+            ));
+        };
+        let Some(spec) = crate::parity::find_by_ctl_command(command) else {
+            return Err(DaemonError::MethodNotFound(command.to_owned()));
+        };
+        if spec.tier != crate::parity::ToolTier::WorkspaceWrite || spec.id != action {
+            return Err(DaemonError::PolicyDenied {
+                reason: "approved_invoke_scope_mismatch",
+                detail: format!(
+                    "approved_invoke only wraps WorkspaceWrite parity tools (got command='{command}', action='{action}')"
+                ),
+            });
+        }
+        crate::cli::validate_arguments_against_schema(spec, inner_args)?;
+        let actor = parse_actor(inner_args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        // Bind target document revision (when doc exists) so post-staging mutations invalidate the token.
+        let doc_rev_binding = inner_args
+            .get("doc_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.docs.get(id))
+            .map(|bus| format!("rev:{}", bus.revision()));
+        let mut preview = Map::new();
+        preview.insert("command".into(), Value::String(spec.ctl_command.to_owned()));
+        preview.insert("action".into(), Value::String(spec.id.to_owned()));
+        for key in [
+            "doc_id",
+            "path",
+            "format",
+            "op",
+            "preset",
+            "seed",
+            "width",
+            "height",
+            "dither",
+            "clut_bits",
+        ] {
+            if let Some(val) = inner_args.get(key) {
+                preview.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(edits) = inner_args.get("edits").and_then(Value::as_array) {
+            preview.insert("edits_count".into(), Value::from(edits.len()));
+        }
+        let _approval_id = self.require_or_consume_approval(
+            spec.id,
+            inner_args,
+            doc_rev_binding.as_deref(),
+            Value::Object(preview),
+            &actor,
+            now_ms,
+        )?;
+        self.dispatch_command(spec.ctl_command, inner_args, now_ms)
     }
 
     fn cmd_approval_list(&self) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
@@ -1762,4 +1879,50 @@ fn hash_existing_file_bounded(target: &Path) -> Result<Option<String>, DaemonErr
         });
     }
     Ok(Some(blake3::hash(&buf).to_hex().to_string()))
+}
+
+/// Adapt a generated CLUT buffer to match the target document's `ColorMode` when `clut_bits`
+/// requests a lower-bit CLUT quantization (e.g. 4-bit CLUT into an `Indexed8` or `Rgba32` doc).
+fn adapt_generated_buffer(
+    buf: PixelBuffer,
+    palette: &owo_pixel_core::Palette,
+    target_mode: ColorMode,
+) -> Result<PixelBuffer, DaemonError> {
+    if buf.color_mode() == target_mode {
+        return Ok(buf);
+    }
+    let w = buf.width();
+    let h = buf.height();
+    match (buf, target_mode) {
+        (PixelBuffer::Indexed4(src), ColorMode::Indexed8) => {
+            let mut dst = Indexed8Buffer::new_filled(w, h, 0)?;
+            for y in 0..h {
+                for x in 0..w {
+                    dst.set(x, y, src.get(x, y)?)?;
+                }
+            }
+            Ok(PixelBuffer::Indexed8(dst))
+        }
+        (PixelBuffer::Indexed4(src), ColorMode::Rgba32) => {
+            let mut dst = Rgba32Buffer::new_filled(w, h, Rgba8::TRANSPARENT)?;
+            for y in 0..h {
+                for x in 0..w {
+                    dst.set(x, y, palette.resolve(src.get(x, y)?))?;
+                }
+            }
+            Ok(PixelBuffer::Rgba32(dst))
+        }
+        (PixelBuffer::Indexed8(src), ColorMode::Rgba32) => {
+            let mut dst = Rgba32Buffer::new_filled(w, h, Rgba8::TRANSPARENT)?;
+            for y in 0..h {
+                for x in 0..w {
+                    dst.set(x, y, palette.resolve(src.get(x, y)?))?;
+                }
+            }
+            Ok(PixelBuffer::Rgba32(dst))
+        }
+        _ => Err(DaemonError::InvalidParams(
+            "cannot adapt generated procgen buffer to document color_mode".into(),
+        )),
+    }
 }

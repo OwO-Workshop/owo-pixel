@@ -425,6 +425,7 @@ fn serve_daemon(
 
     let opts = DaemonOptions {
         config,
+        config_path: Some(cfg_path),
         state_dir,
         control_socket_path,
         owod_socket_path,

@@ -1,7 +1,8 @@
 use owo_pixel_core::{
-    AnimationTag, BlendMode, CanvasSize, ColorMode, CoreError, Document, DocumentLimits,
-    Indexed4Buffer, Indexed8Buffer, LayerKind, Palette, PixelBuffer, PixelValue, Rgba8,
-    Rgba32Buffer, TagDirection, blend_channel, blend_pixel,
+    AnimationTag, BlendMode, BrushFill, CanvasSize, ColorMode, CoreError, Document, DocumentLimits,
+    FlipAxis, Indexed4Buffer, Indexed8Buffer, LayerKind, Palette, PixelBuffer, PixelValue, Rgba8,
+    Rgba32Buffer, Rotate90, SelectionMask, ShapeFillMode, TagDirection, ToolOptions, blend_channel,
+    blend_pixel, draw_ellipse, draw_rect, flip_cel, rotate_cel_90,
 };
 
 #[test]
@@ -391,4 +392,151 @@ fn review_regressions_limits_palette_overflow_and_canonical_nibbles() {
         direction: TagDirection::PingPong,
     };
     assert_eq!(extreme_tag.frame_sequence(), vec![usize::MAX]);
+}
+
+#[test]
+fn rgba32_palette_rejects_over_256_entries() {
+    let ok_pal = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 256], None);
+    assert!(ok_pal.is_ok(), "256 entries must be accepted in Rgba32");
+
+    let too_big = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None);
+    assert_eq!(
+        too_big,
+        Err(CoreError::PaletteSizeExceeded {
+            max_entries: 256,
+            len: 257,
+        })
+    );
+}
+
+#[test]
+fn flip_and_rotate_clip_strictly_to_non_rectangular_selection_mask() {
+    let size = CanvasSize::new(8, 8).expect("8x8");
+    let mut doc = Document::new(size, ColorMode::Rgba32).expect("doc");
+    let l0 = doc.root_layers()[0];
+    let f0 = doc.frame_id(0).expect("f0");
+
+    let red = PixelValue::Rgba(Rgba8::new(255, 0, 0, 255));
+    let sentinel = PixelValue::Rgba(Rgba8::new(0, 255, 0, 255));
+
+    // L-shaped non-rectangular selection inside bounding box (1..=3, 1..=3):
+    // selected: (1,1), (1,2), (1,3), (2,3), (3,3)
+    // unselected sentinel inside the bounding box: (3,1) and (2,1)
+    let mut mask = SelectionMask::new_empty(size);
+    for (x, y) in [(1, 1), (1, 2), (1, 3), (2, 3), (3, 3)] {
+        mask.set(x, y, true);
+        doc.set_pixel(l0, f0, x as i32, y as i32, red)
+            .expect("set red");
+    }
+    doc.set_pixel(l0, f0, 3, 1, sentinel).expect("set sentinel");
+    doc.set_pixel(l0, f0, 2, 1, sentinel).expect("set sentinel");
+
+    // Horizontal flip of L-shape maps (1,1) -> (3,1), which is UNSELECTED.
+    let mut flip_doc = doc.clone();
+    let _ = flip_cel(&mut flip_doc, l0, f0, FlipAxis::Horizontal, Some(&mask)).expect("flip");
+    assert_eq!(
+        flip_doc.get_pixel(l0, f0, 3, 1).expect("read (3,1)"),
+        sentinel,
+        "flip_cel must never overwrite unselected pixel (3,1)"
+    );
+    assert_eq!(
+        flip_doc.get_pixel(l0, f0, 2, 1).expect("read (2,1)"),
+        sentinel,
+        "flip_cel must never overwrite unselected pixel (2,1)"
+    );
+
+    // 90-degree CW rotation of L-shape maps (1,1) -> (3,1), which is UNSELECTED.
+    let mut rot_doc = doc.clone();
+    let _ = rotate_cel_90(&mut rot_doc, l0, f0, Rotate90::Cw90, Some(&mask)).expect("rot");
+    assert_eq!(
+        rot_doc.get_pixel(l0, f0, 3, 1).expect("read (3,1)"),
+        sentinel,
+        "rotate_cel_90 must never overwrite unselected pixel (3,1)"
+    );
+    assert_eq!(
+        rot_doc.get_pixel(l0, f0, 2, 1).expect("read (2,1)"),
+        sentinel,
+        "rotate_cel_90 must never overwrite unselected pixel (2,1)"
+    );
+
+    // Non-square rectangular selection (1..=5, 2..=3): CW90 extends outside vertical bounds.
+    let mut ns_doc = Document::new(size, ColorMode::Rgba32).expect("doc");
+    let nl0 = ns_doc.root_layers()[0];
+    let nf0 = ns_doc.frame_id(0).expect("f0");
+    let mut rect_mask = SelectionMask::new_empty(size);
+    for y in 2..=3u16 {
+        for x in 1..=5u16 {
+            rect_mask.set(x, y, true);
+            ns_doc
+                .set_pixel(nl0, nf0, x as i32, y as i32, red)
+                .expect("set");
+        }
+    }
+    // Unselected sentinels directly above and below the non-square selection.
+    ns_doc
+        .set_pixel(nl0, nf0, 3, 0, sentinel)
+        .expect("top sentinel");
+    ns_doc
+        .set_pixel(nl0, nf0, 3, 1, sentinel)
+        .expect("top2 sentinel");
+    ns_doc
+        .set_pixel(nl0, nf0, 3, 4, sentinel)
+        .expect("bot sentinel");
+    ns_doc
+        .set_pixel(nl0, nf0, 3, 5, sentinel)
+        .expect("bot2 sentinel");
+    let _ = rotate_cel_90(&mut ns_doc, nl0, nf0, Rotate90::Cw90, Some(&rect_mask)).expect("rot ns");
+    for (sx, sy) in [(3, 0), (3, 1), (3, 4), (3, 5)] {
+        assert_eq!(
+            ns_doc.get_pixel(nl0, nf0, sx, sy).expect("read"),
+            sentinel,
+            "rotate_cel_90 must preserve unselected pixel ({sx},{sy}) outside non-square mask"
+        );
+    }
+}
+
+#[test]
+fn oob_filled_rect_and_ellipse_fast_exit_in_o1() {
+    let mut doc =
+        Document::new(CanvasSize::new(32, 32).expect("32x32"), ColorMode::Rgba32).expect("doc");
+    let l0 = doc.root_layers()[0];
+    let f0 = doc.frame_id(0).expect("f0");
+    let fill = BrushFill::Solid(PixelValue::Rgba(Rgba8::WHITE));
+    let opts = ToolOptions::default();
+
+    // Large completely out-of-bounds shapes (4096x4096 off-canvas, repeated 32x).
+    for _ in 0..32 {
+        let d_rect = draw_rect(
+            &mut doc,
+            l0,
+            f0,
+            10_000,
+            10_000,
+            14_096,
+            14_096,
+            ShapeFillMode::Filled,
+            &fill,
+            &opts,
+        )
+        .expect("oob rect");
+        let d_ellipse = draw_ellipse(
+            &mut doc,
+            l0,
+            f0,
+            -14_096,
+            -14_096,
+            -10_000,
+            -10_000,
+            ShapeFillMode::Filled,
+            &fill,
+            &opts,
+        )
+        .expect("oob ellipse");
+        assert_eq!(d_rect, None);
+        assert_eq!(d_ellipse, None);
+    }
+    assert!(
+        doc.cel(l0, f0).is_none(),
+        "OOB shapes must not allocate a cel"
+    );
 }

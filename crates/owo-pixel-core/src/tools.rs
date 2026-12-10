@@ -468,11 +468,12 @@ pub fn draw_rect(
         let by0 = min_y.max(0);
         let bx1 = max_x.min(cw - 1);
         let by1 = max_y.min(ch - 1);
-        if bx0 <= bx1 && by0 <= by1 {
-            doc.ensure_cel_bounds(
-                layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
-            )?;
+        if bx0 > bx1 || by0 > by1 {
+            return Ok(None);
         }
+        doc.ensure_cel_bounds(
+            layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
+        )?;
     }
 
     let mut dirty = None;
@@ -585,11 +586,12 @@ pub fn draw_ellipse(
         let by0 = ya.max(0);
         let bx1 = xb.min(cw - 1);
         let by1 = yb.min(ch - 1);
-        if bx0 <= bx1 && by0 <= by1 {
-            doc.ensure_cel_bounds(
-                layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
-            )?;
+        if bx0 > bx1 || by0 > by1 {
+            return Ok(None);
         }
+        doc.ensure_cel_bounds(
+            layer_id, frame_id, bx0 as u16, by0 as u16, bx1 as u16, by1 as u16,
+        )?;
     }
 
     let mut dirty = None;
@@ -852,10 +854,12 @@ pub fn flip_cel(
     }
 
     for (dx, dy, val) in lifted {
-        dirty = DirtyRect::union_opt(
-            dirty,
-            write_pixel_if_changed(doc, layer_id, frame_id, dx, dy, val)?,
-        );
+        if selection.is_none_or(|mask| mask.contains(dx, dy)) {
+            dirty = DirtyRect::union_opt(
+                dirty,
+                write_pixel_if_changed(doc, layer_id, frame_id, dx, dy, val)?,
+            );
+        }
     }
     Ok(dirty)
 }
@@ -926,7 +930,9 @@ pub fn rotate_cel_90(
     }
 
     for (dx, dy, val) in lifted {
-        if let Ok((rx, ry)) = doc.resolve_canvas_point(i64::from(dx), i64::from(dy)) {
+        if let Ok((rx, ry)) = doc.resolve_canvas_point(i64::from(dx), i64::from(dy))
+            && selection.is_none_or(|mask| mask.contains(rx, ry))
+        {
             dirty = DirtyRect::union_opt(
                 dirty,
                 write_pixel_if_changed(doc, layer_id, frame_id, rx, ry, val)?,

@@ -262,23 +262,23 @@ impl McpServer {
             return mcp_tool_error(id, err.code(), &err.to_string(), None);
         }
 
-        // Under `mode = "prompt-user"`, fail closed on WorkspaceWrite tools (daemon-side
-        // Micro-Approval Cards govern the 3 Pillar 5 PromptUser tools).
-        if let PolicyDecision::RequireApproval { reason } = decision
+        // Under `mode = "prompt-user"`, route WorkspaceWrite tools through the daemon's
+        // Pillar 5 Micro-Approval Card gate so unapproved calls stage a card and replay
+        // with a human-confirmed `approval_token` succeeds atomically.
+        let dispatch_res = if matches!(decision, PolicyDecision::RequireApproval { .. })
             && spec.tier == ToolTier::WorkspaceWrite
         {
-            return mcp_tool_error(
-                id,
-                "APPROVAL_REQUIRED",
-                &format!(
-                    "services.pixel policy ({reason}) blocks unapproved workspace write '{tool_name}'"
-                ),
-                None,
-            );
-        }
+            let mut wrapper = Map::new();
+            wrapper.insert("command".into(), Value::String(spec.ctl_command.to_owned()));
+            wrapper.insert("action".into(), Value::String(spec.id.to_owned()));
+            wrapper.insert("arguments".into(), Value::Object(args));
+            self.invoke_daemon("pixel.approved_invoke", wrapper)
+        } else {
+            self.invoke_daemon(spec.ctl_command, args)
+        };
 
         // Forward to live `owo-pixeld` over `0600` `AF_UNIX` `control.sock`.
-        match self.invoke_daemon(spec.ctl_command, args) {
+        match dispatch_res {
             Ok(output) => {
                 let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_owned());
                 json!({

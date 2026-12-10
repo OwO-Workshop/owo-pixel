@@ -73,7 +73,8 @@ impl ParityToolSpec {
                     "width": { "type": "integer", "minimum": 8, "maximum": 2048 },
                     "height": { "type": "integer", "minimum": 8, "maximum": 2048 },
                     "color_mode": { "type": "string", "enum": ["rgba32", "indexed4", "indexed8"] },
-                    "actor": { "type": "string" }
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
                 }),
                 &["width", "height"],
             ),
@@ -84,7 +85,8 @@ impl ParityToolSpec {
                     "label": { "type": "string", "maxLength": 128 },
                     "layer_id": { "type": "integer", "minimum": 1 },
                     "frame_id": { "type": "integer", "minimum": 1 },
-                    "edits": { "type": "array", "minItems": 1, "maxItems": 4096 }
+                    "edits": { "type": "array", "minItems": 1, "maxItems": 4096 },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "edits"],
             ),
@@ -97,7 +99,8 @@ impl ParityToolSpec {
                     "layer_id": { "type": "integer", "minimum": 1 },
                     "visible": { "type": "boolean" },
                     "locked": { "type": "boolean" },
-                    "opacity": { "type": "integer", "minimum": 0, "maximum": 255 }
+                    "opacity": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],
             ),
@@ -111,7 +114,8 @@ impl ParityToolSpec {
                     "name": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "from_frame": { "type": "integer", "minimum": 0 },
                     "to_frame": { "type": "integer", "minimum": 0 },
-                    "direction": { "type": "string", "enum": ["forward", "reverse", "pingpong"] }
+                    "direction": { "type": "string", "enum": ["forward", "reverse", "pingpong"] },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],
             ),
@@ -120,7 +124,8 @@ impl ParityToolSpec {
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
                     "index": { "type": "integer", "minimum": 0, "maximum": 255 },
-                    "rgba": { "type": "array", "minItems": 4, "maxItems": 4 }
+                    "rgba": { "type": "array", "minItems": 4, "maxItems": 4 },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "index", "rgba"],
             ),
@@ -131,7 +136,10 @@ impl ParityToolSpec {
                     "preset": { "type": "string" },
                     "seed": { "type": "integer", "minimum": 0 },
                     "layer_id": { "type": "integer", "minimum": 1 },
-                    "frame_id": { "type": "integer", "minimum": 1 }
+                    "frame_id": { "type": "integer", "minimum": 1 },
+                    "dither": { "type": "string", "enum": ["none", "bayer2x2", "bayer4x4", "bayer8x8"] },
+                    "clut_bits": { "type": "integer", "enum": [4, 8] },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "preset", "seed"],
             ),
@@ -139,7 +147,8 @@ impl ParityToolSpec {
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
-                    "op": { "type": "string", "enum": ["undo", "redo"] }
+                    "op": { "type": "string", "enum": ["undo", "redo"] },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],
             ),
@@ -154,7 +163,8 @@ impl ParityToolSpec {
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
                     "tag": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "loop": { "type": "boolean" },
-                    "gif_preview": { "type": "boolean" }
+                    "gif_preview": { "type": "boolean" },
+                    "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "path"],
             ),

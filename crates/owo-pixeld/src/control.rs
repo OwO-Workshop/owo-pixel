@@ -39,6 +39,8 @@ pub const SUBSCRIBER_QUEUE_CAP: usize = 64;
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub config: PixelConfig,
+    /// Optional explicit `pixel.toml` path (e.g. from `--config <path>`) used as default target for `pixel.config_write`.
+    pub config_path: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub control_socket_path: PathBuf,
     pub owod_socket_path: Option<PathBuf>,
@@ -269,7 +271,7 @@ impl DaemonServer {
             options.config,
             allowed_roots,
             &state_dir,
-            None,
+            options.config_path,
         )?;
 
         let listener = bind_secure_unix_listener(&options.control_socket_path)?;
