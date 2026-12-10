@@ -9,12 +9,13 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 pub use owo_ctl::{
-    ClientIdentity, CtlError, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
-    HelloResult, HelloSnapshot, LEGACY_V1_VERSION_STR, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS,
-    MAX_FRAME_BYTES, MAX_JSON_DEPTH, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole,
-    ProtocolCompat, ProtocolVersion, RESERVED_HEALTH_SLOTS, ServerConfig, ThemePreset,
-    UnsupportedVersionData, WRITE_TIMEOUT_MS, is_valid_topic_pattern, negotiate, negotiate_hello,
+    ClientIdentity, CtlError, Envelope, ErrorCode, ErrorObject, EventLaggedParams,
+    HANDSHAKE_TIMEOUT_MS, HelloParams, HelloResult, HelloSnapshot, LEGACY_V1_VERSION_STR,
+    LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, MAX_JSON_DEPTH, MIN_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat, ProtocolVersion, RESERVED_HEALTH_SLOTS,
+    ServerConfig, ThemePreset, UnsupportedVersionData, WRITE_TIMEOUT_MS, is_valid_topic_pattern,
+    negotiate, negotiate_hello,
 };
 
 use crate::error::DaemonError;

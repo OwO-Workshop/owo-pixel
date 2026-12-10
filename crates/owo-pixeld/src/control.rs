@@ -4,13 +4,13 @@
 //! - Live-watchable `PixelEvent` / `DirtyRect` fan-out to subscribed `owo ui pixel` clients.
 //! - Fail-closed `256 KiB` frame cap, `4 KiB` event cap, `64`-depth JSON cap, and bounded concurrency.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,12 +19,12 @@ use serde_json::{Map, Value, json};
 use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest_with_approvals};
 use crate::config::PixelConfig;
 use crate::ctl::{
-    ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
-    HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat, RESERVED_HEALTH_SLOTS, ServerConfig,
-    ThemePreset, WRITE_TIMEOUT_MS, is_valid_topic_pattern, negotiate_hello_params, read_frame,
-    write_frame,
+    ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, EventLaggedParams,
+    HANDSHAKE_TIMEOUT_MS, HelloParams, HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat,
+    RESERVED_HEALTH_SLOTS, ServerConfig, ThemePreset, WRITE_TIMEOUT_MS, is_valid_topic_pattern,
+    negotiate_hello_params, read_frame, write_frame,
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
@@ -53,10 +53,126 @@ pub struct DaemonOptions {
     pub approval_requirements: ApprovalRequirements,
 }
 
+/// Outcome counts returned by [`EventHub::publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishReport {
+    pub delivered: usize,
+    pub dropped_lagged: usize,
+    pub dropped_disconnected: usize,
+}
+
+impl PublishReport {
+    /// Total subscribers dropped during this publish call.
+    #[must_use]
+    pub const fn dropped(&self) -> usize {
+        self.dropped_lagged + self.dropped_disconnected
+    }
+}
+
+#[derive(Debug)]
+struct SubscriberQueue {
+    queue: VecDeque<Envelope>,
+    cap: usize,
+    lag_notice: Option<Envelope>,
+    closed: bool,
+}
+
+/// Race-free bounded subscriber notification queue supporting out-of-band `event.lagged` delivery.
+#[derive(Debug, Clone)]
+struct SubscriberChannel {
+    inner: Arc<(Mutex<SubscriberQueue>, Condvar)>,
+}
+
+impl SubscriberChannel {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(SubscriberQueue {
+                    queue: VecDeque::with_capacity(cap),
+                    cap,
+                    lag_notice: None,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Push a notification, or on overflow drop stale queued frames and enqueue canonical `event.lagged`.
+    fn try_push(&self, env: Envelope, seq: u64, ts_ms: u64) -> Result<(), TrySendError<()>> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Err(TrySendError::Disconnected(()));
+        }
+        if state.queue.len() >= state.cap {
+            let stale_dropped = state.queue.len() as u64;
+            state.queue.clear();
+            let lag_params = EventLaggedParams {
+                dropped_count: stale_dropped.saturating_add(1),
+                next_seq: seq,
+            };
+            let params_map = match serde_json::to_value(&lag_params) {
+                Ok(Value::Object(map)) => map,
+                _ => {
+                    let mut map = Map::new();
+                    map.insert(
+                        "dropped_count".into(),
+                        Value::from(lag_params.dropped_count),
+                    );
+                    map.insert("next_seq".into(), Value::from(lag_params.next_seq));
+                    map
+                }
+            };
+            state.lag_notice = Some(Envelope::Notify {
+                method: "event.lagged".to_owned(),
+                params: params_map,
+                seq: Some(seq),
+                ts_ms: Some(ts_ms),
+            });
+            cvar.notify_one();
+            return Err(TrySendError::Full(()));
+        }
+        state.queue.push_back(env);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn recv_next(&self) -> Option<Envelope> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(lag) = state.lag_notice.take() {
+                return Some(lag);
+            }
+            if let Some(env) = state.queue.pop_front() {
+                return Some(env);
+            }
+            if state.closed {
+                return None;
+            }
+            state = cvar.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        cvar.notify_all();
+    }
+}
+
+#[derive(Debug)]
+enum SubscriberSink {
+    Channel(SubscriberChannel),
+    Sync(SyncSender<Envelope>),
+}
+
 #[derive(Debug)]
 struct SubscriberEntry {
     topics: BTreeSet<String>,
-    tx: SyncSender<Envelope>,
+    sink: SubscriberSink,
 }
 
 /// Bounded live fan-out hub delivering `PixelEvent` notifications to subscribed clients.
@@ -64,6 +180,9 @@ struct SubscriberEntry {
 pub struct EventHub {
     subscribers: Mutex<BTreeMap<u64, SubscriberEntry>>,
     dropped_total: AtomicU64,
+    lagged_evictions_total: AtomicU64,
+    disconnected_evictions_total: AtomicU64,
+    publish_errors_total: AtomicU64,
 }
 
 impl EventHub {
@@ -73,6 +192,24 @@ impl EventHub {
         sub_id: u64,
         topics: &[String],
         tx: SyncSender<Envelope>,
+    ) -> Result<Vec<String>, DaemonError> {
+        self.subscribe_sink(sub_id, topics, SubscriberSink::Sync(tx))
+    }
+
+    fn subscribe_channel(
+        &self,
+        sub_id: u64,
+        topics: &[String],
+        channel: SubscriberChannel,
+    ) -> Result<Vec<String>, DaemonError> {
+        self.subscribe_sink(sub_id, topics, SubscriberSink::Channel(channel))
+    }
+
+    fn subscribe_sink(
+        &self,
+        sub_id: u64,
+        topics: &[String],
+        sink: SubscriberSink,
     ) -> Result<Vec<String>, DaemonError> {
         for pat in topics {
             if !is_valid_topic_pattern(pat) {
@@ -87,7 +224,7 @@ impl EventHub {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = guard.entry(sub_id).or_insert_with(|| SubscriberEntry {
             topics: BTreeSet::new(),
-            tx,
+            sink,
         });
         for pat in topics {
             entry.topics.insert(pat.clone());
@@ -139,9 +276,33 @@ impl EventHub {
         self.dropped_total.load(Ordering::Relaxed)
     }
 
+    /// Total subscribers evicted because their bounded notification queue was full.
+    #[must_use]
+    pub fn lagged_evictions_total(&self) -> u64 {
+        self.lagged_evictions_total.load(Ordering::Relaxed)
+    }
+
+    /// Total subscribers evicted because their channel disconnected.
+    #[must_use]
+    pub fn disconnected_evictions_total(&self) -> u64 {
+        self.disconnected_evictions_total.load(Ordering::Relaxed)
+    }
+
+    /// Total event publish errors (e.g. serialization or payload-cap rejection).
+    #[must_use]
+    pub fn publish_errors_total(&self) -> u64 {
+        self.publish_errors_total.load(Ordering::Relaxed)
+    }
+
+    /// Record a publish failure for observability in `health.get`.
+    pub fn record_publish_error(&self) {
+        self.publish_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Non-blocking fan-out of a [`PixelEventNotification`] to all matching subscribers.
-    pub fn publish(&self, notif: &PixelEventNotification) -> Result<usize, DaemonError> {
+    pub fn publish(&self, notif: &PixelEventNotification) -> Result<PublishReport, DaemonError> {
         let payload = notif.to_payload_map()?;
+        let ts_ms = now_epoch_ms();
         let mut params_map = Map::new();
         params_map.insert("topic".into(), Value::String(notif.topic.clone()));
         params_map.insert(
@@ -154,15 +315,15 @@ impl EventHub {
             method: "event.emit".to_owned(),
             params: params_map,
             seq: Some(notif.seq),
-            ts_ms: Some(now_epoch_ms()),
+            ts_ms: Some(ts_ms),
         };
 
         let mut guard = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut evict = Vec::new();
-        let mut delivered = 0usize;
+        let mut evict: Vec<(u64, &'static str)> = Vec::new();
+        let mut report = PublishReport::default();
 
         for (&sub_id, entry) in guard.iter() {
             if !entry
@@ -172,18 +333,51 @@ impl EventHub {
             {
                 continue;
             }
-            match entry.tx.try_send(env.clone()) {
-                Ok(()) => delivered += 1,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            let send_res = match &entry.sink {
+                SubscriberSink::Channel(ch) => ch.try_push(env.clone(), notif.seq, ts_ms),
+                SubscriberSink::Sync(tx) => tx.try_send(env.clone()).map_err(|err| match err {
+                    TrySendError::Full(_) => TrySendError::Full(()),
+                    TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+                }),
+            };
+            match send_res {
+                Ok(()) => report.delivered += 1,
+                Err(TrySendError::Full(())) => {
                     self.dropped_total.fetch_add(1, Ordering::Relaxed);
-                    evict.push(sub_id);
+                    self.lagged_evictions_total.fetch_add(1, Ordering::Relaxed);
+                    report.dropped_lagged += 1;
+                    evict.push((sub_id, "lagged"));
+                }
+                Err(TrySendError::Disconnected(())) => {
+                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    self.disconnected_evictions_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    report.dropped_disconnected += 1;
+                    evict.push((sub_id, "disconnected"));
                 }
             }
         }
-        for id in evict {
+        for &(id, _) in &evict {
             guard.remove(&id);
         }
-        Ok(delivered)
+        drop(guard);
+
+        for (sub_id, reason) in evict {
+            eprintln!(
+                "{}",
+                json!({
+                    "component": "owo-pixeld",
+                    "subsystem": "event_hub",
+                    "event": "subscriber_evicted",
+                    "reason": reason,
+                    "sub_id": sub_id,
+                    "topic": notif.topic,
+                    "seq": notif.seq,
+                    "queue_cap": SUBSCRIBER_QUEUE_CAP,
+                })
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -431,13 +625,11 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                                 }
                             }
                             Ok(Envelope::Req { id, method, params }) => {
-                                let (dummy_tx, _dummy_rx) = mpsc::sync_channel(1);
+                                let dummy_ch = SubscriberChannel::new(1);
                                 let reply =
-                                    match handle_request(&method, params, 0, &dummy_tx, &state) {
+                                    match handle_request(&method, params, 0, &dummy_ch, &state) {
                                         Ok((result, events)) => {
-                                            for ev in &events {
-                                                let _ = state.hub.publish(ev);
-                                            }
+                                            publish_events(&state.hub, &events, "owod_bridge");
                                             Envelope::ResOk { id, result }
                                         }
                                         Err(err) => Envelope::ResErr {
@@ -573,16 +765,18 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     };
     let write_lock = Arc::new(Mutex::new(write_stream_clone));
 
-    let (tx, rx) = mpsc::sync_channel::<Envelope>(SUBSCRIBER_QUEUE_CAP);
+    let channel = SubscriberChannel::new(SUBSCRIBER_QUEUE_CAP);
     let writer_stream = Arc::clone(&write_lock);
+    let writer_channel = channel.clone();
     let Ok(writer_handle) = thread::Builder::new()
         .name("owo-pixeld-ev".into())
         .spawn(move || {
-            while let Ok(env) = rx.recv() {
+            while let Some(env) = writer_channel.recv_next() {
                 let mut guard = writer_stream
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if write_frame(&mut *guard, &env, max_frame_bytes).is_err() {
+                    writer_channel.close();
                     break;
                 }
             }
@@ -599,7 +793,7 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     while !state.shutdown.load(Ordering::SeqCst) {
         match read_frame(&mut stream, max_frame_bytes) {
             Ok(env) => {
-                if !dispatch_envelope(env, seq, &tx, &write_lock, max_frame_bytes, &state) {
+                if !dispatch_envelope(env, seq, &channel, &write_lock, max_frame_bytes, &state) {
                     break;
                 }
             }
@@ -613,14 +807,14 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     }
 
     state.hub.remove(seq);
-    drop(tx);
+    channel.close();
     let _ = writer_handle.join();
 }
 
 fn dispatch_envelope(
     env: Envelope,
     sub_id: u64,
-    tx: &SyncSender<Envelope>,
+    channel: &SubscriberChannel,
     write_lock: &Arc<Mutex<UnixStream>>,
     max_frame_bytes: usize,
     state: &Arc<DaemonState>,
@@ -630,7 +824,7 @@ fn dispatch_envelope(
             write_env(write_lock, &Envelope::Pong { ts_ms }, max_frame_bytes).is_ok()
         }
         Envelope::Req { id, method, params } => {
-            match handle_request(&method, params, sub_id, tx, state) {
+            match handle_request(&method, params, sub_id, channel, state) {
                 Ok((result_map, events)) => {
                     let ok = write_env(
                         write_lock,
@@ -641,9 +835,7 @@ fn dispatch_envelope(
                         max_frame_bytes,
                     )
                     .is_ok();
-                    for ev in &events {
-                        let _ = state.hub.publish(ev);
-                    }
+                    publish_events(&state.hub, &events, "control_sock");
                     ok
                 }
                 Err(err) => write_env(
@@ -661,11 +853,31 @@ fn dispatch_envelope(
     }
 }
 
+fn publish_events(hub: &EventHub, events: &[PixelEventNotification], source: &str) {
+    for ev in events {
+        if let Err(err) = hub.publish(ev) {
+            hub.record_publish_error();
+            eprintln!(
+                "{}",
+                json!({
+                    "component": "owo-pixeld",
+                    "subsystem": "event_hub",
+                    "event": "publish_error",
+                    "source": source,
+                    "topic": ev.topic,
+                    "seq": ev.seq,
+                    "error": err.to_string(),
+                })
+            );
+        }
+    }
+}
+
 fn handle_request(
     method: &str,
     params: Map<String, Value>,
     sub_id: u64,
-    tx: &SyncSender<Envelope>,
+    channel: &SubscriberChannel,
     state: &Arc<DaemonState>,
 ) -> Result<(Map<String, Value>, Vec<PixelEventNotification>), DaemonError> {
     match method {
@@ -723,7 +935,9 @@ fn handle_request(
         }
         "event.subscribe" => {
             let topics = extract_topics(&params)?;
-            let subscribed = state.hub.subscribe(sub_id, &topics, tx.clone())?;
+            let subscribed = state
+                .hub
+                .subscribe_channel(sub_id, &topics, channel.clone())?;
             Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
         }
         "event.unsubscribe" => {
@@ -815,7 +1029,14 @@ fn build_subsystems(state: &DaemonState) -> Value {
         {
             "name": "event_hub",
             "status": "healthy",
-            "detail": format!("subscribers={} dropped={}", state.hub.subscriber_count(), state.hub.dropped_total()),
+            "detail": format!(
+                "subscribers={} dropped={} lagged={} disconnected={} publish_errors={}",
+                state.hub.subscriber_count(),
+                state.hub.dropped_total(),
+                state.hub.lagged_evictions_total(),
+                state.hub.disconnected_evictions_total(),
+                state.hub.publish_errors_total()
+            ),
         },
         {
             "name": "owod_bridge",

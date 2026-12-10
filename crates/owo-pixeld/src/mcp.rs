@@ -46,7 +46,8 @@ impl McpServer {
             return None;
         }
         let resp = self.handle_raw_bytes(trimmed.as_bytes())?;
-        serde_json::to_string(&resp).ok()
+        let id = resp.get("id").cloned().unwrap_or(Value::Null);
+        Some(serialize_jsonrpc_value(id, &resp))
     }
 
     /// Process a raw JSON-RPC 2.0 payload with strict size (`256 KiB`) and depth (`64`) bounds.
@@ -381,9 +382,9 @@ impl McpServer {
                     self.handle_raw_bytes(trimmed)
                 }
             };
-            if let Some(val) = resp
-                && let Ok(serialized) = serde_json::to_string(&val)
-            {
+            if let Some(val) = resp {
+                let id = val.get("id").cloned().unwrap_or(Value::Null);
+                let serialized = serialize_jsonrpc_value(id, &val);
                 writer.write_all(serialized.as_bytes())?;
                 writer.write_all(b"\n")?;
                 writer.flush()?;
@@ -409,6 +410,26 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
+}
+
+/// Serialize a JSON-RPC 2.0 response, falling back to a structured `-32603` `INTERNAL_ERROR`
+/// frame instead of silently dropping the response if serialization fails.
+#[must_use]
+pub fn serialize_jsonrpc_value<T: serde::Serialize>(id: Value, value: &T) -> String {
+    match serde_json::to_string(value) {
+        Ok(serialized) => serialized,
+        Err(err) => {
+            let fallback = jsonrpc_error(
+                id,
+                -32603,
+                "INTERNAL_ERROR",
+                format!("failed to serialize JSON-RPC response: {err}"),
+            );
+            serde_json::to_string(&fallback).unwrap_or_else(|_| {
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"failed to serialize JSON-RPC response","data":{"error_code":"INTERNAL_ERROR"}}}"#.to_owned()
+            })
+        }
+    }
 }
 
 fn jsonrpc_error(id: Value, code: i32, error_code: &str, message: String) -> Value {
