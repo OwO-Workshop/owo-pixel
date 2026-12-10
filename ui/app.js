@@ -10,6 +10,7 @@ import { DirtyRectStreamClient } from "./stream.js";
 import { TimelineController } from "./timeline.js";
 import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
 import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
+import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -165,6 +166,15 @@ function initEditorShell() {
   const exportFormatSelect = document.getElementById("export-format-select");
   const exportPathInput = document.getElementById("export-path-input");
   const exportStatus = document.getElementById("export-status");
+
+  // Live agent painting & Instant Human Takeover Lock DOM elements
+  const takeoverBanner = document.getElementById("takeover-banner");
+  const takeoverBannerText = document.getElementById("takeover-banner-text");
+  const takeoverReleaseBtn = document.getElementById("takeover-release-btn");
+  const agentUndoBtn = document.getElementById("agent-undo-btn");
+  const agentFeedToggle = document.getElementById("agent-feed-toggle");
+  const agentFeedCount = document.getElementById("agent-feed-count");
+  const agentFeedList = document.getElementById("agent-feed-list");
 
   function compositeActiveFrameToCanvas() {
     const vis = visibleLayerSet();
@@ -453,14 +463,104 @@ function initEditorShell() {
     }
   }
 
+  // Live-watchable agent painting controller, takeover lock & atomic Cmd+Z batch undo
+  let agentOverlayRafId = null;
+  let agentCursorHideTimer = null;
+
+  function renderTakeoverUi() {
+    const snap = liveAgent.takeover.snapshot();
+    state.takeoverActive = snap.active;
+    if (lockBadge) {
+      lockBadge.textContent = snap.active ? "Lock: Human Takeover" : "Lock: Ready";
+    }
+    if (takeoverBanner) {
+      takeoverBanner.hidden = !snap.active;
+    }
+    if (takeoverBannerText && snap.active) {
+      takeoverBannerText.textContent = `Human Takeover Active (${snap.reason || "human"}) · Agent writes blocked`;
+    }
+  }
+
+  function renderAgentFeed() {
+    if (agentFeedCount) {
+      agentFeedCount.textContent = `${liveAgent.feed.length} ops`;
+    }
+    if (!agentFeedList) {
+      return;
+    }
+    agentFeedList.replaceChildren();
+    const recent = liveAgent.feed.slice(-40).reverse();
+    for (const item of recent) {
+      const li = document.createElement("li");
+      li.className = "pixel-feed-item";
+      li.dataset.kind = item.kind;
+      li.dataset.undone = String(Boolean(item.undone));
+
+      const title = document.createElement("span");
+      const batchTag = item.batchId !== null && item.batchId >= 0 ? ` #${item.batchId}` : "";
+      title.textContent = `${item.actor}${batchTag} · ${item.label}`;
+
+      const meta = document.createElement("span");
+      meta.className = "pixel-feed-meta";
+      const diffSpan = document.createElement("span");
+      diffSpan.textContent = `${item.pixelDiffCount}px`;
+      const tsSpan = document.createElement("span");
+      tsSpan.textContent = `${item.timestampMs}ms`;
+      meta.append(diffSpan, tsSpan);
+
+      li.append(title, meta);
+      agentFeedList.appendChild(li);
+    }
+  }
+
+  function stepAgentOverlayAnimation() {
+    agentOverlayRafId = null;
+    ensureAgentOverlayAnimation();
+  }
+
+  function ensureAgentOverlayAnimation() {
+    if (agentCursorHideTimer !== null) {
+      clearTimeout(agentCursorHideTimer);
+      agentCursorHideTimer = null;
+    }
+    const overlay = liveAgent.getOverlayState();
+    renderer.setAgentOverlay(overlay);
+    renderer.scheduleRender();
+    if (
+      overlay.hasActiveAnimations &&
+      agentOverlayRafId === null &&
+      typeof globalThis.requestAnimationFrame === "function"
+    ) {
+      agentOverlayRafId = globalThis.requestAnimationFrame(stepAgentOverlayAnimation);
+    } else if (overlay.cursor && !overlay.hasActiveAnimations) {
+      const remaining = Math.max(16, CURSOR_IDLE_HIDE_MS - (liveAgent.nowMs() - liveAgent.cursor.updatedAtMs) + 16);
+      agentCursorHideTimer = setTimeout(() => {
+        agentCursorHideTimer = null;
+        ensureAgentOverlayAnimation();
+      }, remaining);
+    }
+  }
+
+  const liveAgent = new LiveAgentController({
+    docId: state.docId,
+    renderer,
+    onRestoreFramebuffer: () => {
+      state.revision += 1;
+      renderer.scheduleRender();
+      updateViewportHud();
+    },
+    onChange: () => {
+      renderTakeoverUi();
+      renderAgentFeed();
+      ensureAgentOverlayAnimation();
+    },
+  });
+
   // DirtyRect stream subscription to owo-pixeld
   const stream = new DirtyRectStreamClient({
     onDirtyRect: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
-      if (ev.dirty_rect && ev.rgba) {
-        renderer.applyPatch(ev.dirty_rect, ev.rgba);
-        renderer.scheduleRender();
-      }
+      liveAgent.handlePixelEvent(ev);
       updateViewportHud();
     },
     onDocChanged: (ev) => {
@@ -468,12 +568,7 @@ function initEditorShell() {
       updateViewportHud();
     },
     onLockChanged: (ev) => {
-      if (typeof ev.takeover_active === "boolean") {
-        state.takeoverActive = ev.takeover_active;
-        if (lockBadge) {
-          lockBadge.textContent = state.takeoverActive ? "Lock: Human Takeover" : "Lock: Ready";
-        }
-      }
+      liveAgent.syncLockFromDaemon(ev);
     },
     onStatus: (status) => {
       if (streamBadge) {
@@ -788,6 +883,22 @@ function initEditorShell() {
     state.lastPointer = null;
   }
 
+  // Instant Human Takeover Lock release, atomic Cmd+Z undo button & collapsible live feed
+  takeoverReleaseBtn?.addEventListener("click", () => {
+    void liveAgent.releaseTakeover("human");
+  });
+  agentUndoBtn?.addEventListener("click", () => {
+    void liveAgent.undoLatestAgentBatch();
+  });
+  agentFeedToggle?.addEventListener("click", () => {
+    if (!agentFeedList) {
+      return;
+    }
+    const nextHidden = !agentFeedList.hidden;
+    agentFeedList.hidden = nextHidden;
+    agentFeedToggle.setAttribute("aria-expanded", String(!nextHidden));
+  });
+
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
       canvas.setPointerCapture?.(ev.pointerId);
@@ -798,9 +909,12 @@ function initEditorShell() {
     if (ev.button !== 0) {
       return;
     }
+    // Capture pointer coordinate BEFORE showing #takeover-banner so layout shift cannot offset the stroke.
+    const pt = canvasPointFromEvent(ev);
+    void liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
     state.drawing = true;
-    applyPointerToolAt(canvasPointFromEvent(ev));
+    applyPointerToolAt(pt);
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -832,6 +946,18 @@ function initEditorShell() {
   }, { passive: false });
 
   document.addEventListener("keydown", (ev) => {
+    // Single-keystroke Cmd+Z / Ctrl+Z atomic ActorId::Agent batch undo
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "z") {
+      if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
+        return;
+      }
+      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      ev.preventDefault();
+      void liveAgent.undoLatestAgentBatch();
+      return;
+    }
     if (ev.metaKey || ev.ctrlKey || ev.altKey) {
       return;
     }
@@ -839,6 +965,11 @@ function initEditorShell() {
       return;
     }
     if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      void liveAgent.engageTakeover("escape_key");
       return;
     }
     const upper = ev.key.toUpperCase();
@@ -876,6 +1007,8 @@ function initEditorShell() {
   renderLayers();
   renderPalette();
   renderTimeline();
+  renderTakeoverUi();
+  renderAgentFeed();
   compositeActiveFrameToCanvas();
   syncCanvasSize();
   updateViewportHud();
@@ -889,6 +1022,7 @@ function initEditorShell() {
     timeline,
     procgen,
     exporter,
+    liveAgent,
   });
 }
 

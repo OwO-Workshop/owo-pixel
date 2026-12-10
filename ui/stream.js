@@ -43,6 +43,11 @@ export function parsePixelEvent(raw) {
     }
   }
 
+  let cursor = null;
+  if (raw.cursor && typeof raw.cursor === "object" && Number.isInteger(raw.cursor.x) && Number.isInteger(raw.cursor.y)) {
+    cursor = { x: raw.cursor.x, y: raw.cursor.y };
+  }
+
   return {
     topic,
     seq,
@@ -56,6 +61,11 @@ export function parsePixelEvent(raw) {
     kind: typeof raw.kind === "string" ? raw.kind : "",
     label: typeof raw.label === "string" ? raw.label : null,
     takeover_active: typeof raw.takeover_active === "boolean" ? raw.takeover_active : null,
+    tool: typeof raw.tool === "string" ? raw.tool : null,
+    color: typeof raw.color === "string" || Array.isArray(raw.color) ? raw.color : null,
+    cursor,
+    pixel_diff_count: Number.isInteger(raw.pixel_diff_count) && raw.pixel_diff_count >= 0 ? raw.pixel_diff_count : null,
+    ts_ms: Number.isFinite(raw.ts_ms) ? Math.trunc(raw.ts_ms) : null,
     rgba,
   };
 }
