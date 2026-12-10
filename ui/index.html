@@ -68,6 +68,29 @@
         <div id="tool-list" class="pixel-tool-grid" role="radiogroup" aria-label="Drawing tools"></div>
       </section>
 
+      <section id="tool-options-panel" class="pixel-panel" aria-label="Tool options">
+        <div class="pixel-dock-header">
+          <h2>Options</h2>
+        </div>
+        <div class="pixel-modifier-stack">
+          <div class="pixel-inline-row pixel-nowrap-row">
+            <label class="pixel-field-label" for="brush-size-input">Size</label>
+            <input id="brush-size-input" type="number" class="pixel-input pixel-input-xs owo-mono" min="1" max="16" step="1" value="1" aria-label="Brush size in pixels">
+          </div>
+          <button id="pixel-perfect-toggle" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false" title="Toggle pixel-perfect L-corner removal">Pixel Perfect</button>
+          <label class="pixel-field-label" for="shape-mode-select">Shape</label>
+          <select id="shape-mode-select" class="pixel-select" aria-label="Shape fill mode">
+            <option value="outline">Outline</option>
+            <option value="filled">Filled</option>
+          </select>
+          <label class="pixel-field-label" for="fill-connectivity-select">Fill</label>
+          <select id="fill-connectivity-select" class="pixel-select" aria-label="Flood fill connectivity">
+            <option value="4">4-way</option>
+            <option value="8">8-way</option>
+          </select>
+        </div>
+      </section>
+
       <section id="modifiers-panel" class="pixel-panel" aria-label="Drawing modifiers">
         <div class="pixel-dock-header">
           <h2>Modifiers</h2>
