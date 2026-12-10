@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer, write_raw_frame};
 use owo_pixeld::ctl::{
-    ClientIdentity, CtlClient, HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole,
+    ClientIdentity, CtlClient, Envelope, ErrorCode, HelloParams, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, read_frame, write_frame,
 };
 use owo_pixeld::engine::PixelEngine;
 use owo_pixeld::paths::resolve_workspace_path;
@@ -42,7 +42,8 @@ fn connect_hello(sock: &Path, id: &str) -> CtlClient {
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: None,
@@ -305,6 +306,70 @@ fn fuzz_10k_concurrent_ops_storms_and_traversal_probes() {
         0,
         "leaked subscribers after storm"
     );
+
+    // Fuzz HelloParams SemVer edge cases (leading zeros, huge numbers, incompatible major, legacy min_version).
+    for (pv, min_pv, extra_legacy, expected) in [
+        (
+            json!("02.0.0"),
+            json!("2.0.0"),
+            false,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            json!("65536.0.0"),
+            json!("2.0.0"),
+            false,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            json!("2.0.0"),
+            json!("2.0.0"),
+            true,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            json!("3.0.0"),
+            json!("3.0.0"),
+            false,
+            ErrorCode::UnsupportedVersion,
+        ),
+    ] {
+        let mut raw = UnixStream::connect(&sock).expect("connect semver fuzz");
+        raw.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let Value::Object(mut params) = json!({
+            "protocol": PROTOCOL_NAME,
+            "protocol_version": pv,
+            "min_protocol_version": min_pv,
+            "role": "client",
+            "client": {
+                "version": "0.1.0",
+                "pid": std::process::id(),
+                "instance_id": "semver-fuzz",
+            },
+            "max_frame_bytes": MAX_FRAME_BYTES,
+            "capabilities": ["commands"],
+        }) else {
+            unreachable!()
+        };
+        if extra_legacy {
+            params.insert("min_version".into(), json!(1));
+        }
+        write_frame(
+            &mut raw,
+            &Envelope::Req {
+                id: 1,
+                method: "hello".into(),
+                params,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .expect("write semver fuzz");
+        match read_frame(&mut raw, MAX_FRAME_BYTES).expect("read semver fuzz") {
+            Envelope::ResErr { error, .. } => assert_eq!(error.code, expected),
+            other => panic!("expected ResErr({expected:?}), got {other:?}"),
+        }
+    }
 
     // Daemon must remain healthy after the storm.
     let mut check = connect_hello(&sock, "post-storm");

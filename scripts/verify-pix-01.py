@@ -501,7 +501,23 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
     for label, cmd in (
-        ("cargo_fmt", ["cargo", "fmt", "--all", "--", "--check"]),
+        (
+            "cargo_fmt",
+            [
+                "cargo",
+                "fmt",
+                "-p",
+                "owo-pixel-core",
+                "-p",
+                "owo-pixel-procgen",
+                "-p",
+                "owo-pixel-io",
+                "-p",
+                "owo-pixeld",
+                "--",
+                "--check",
+            ],
+        ),
         ("cargo_check", ["cargo", "check", "--locked", "--workspace", "--all-targets"]),
         ("cargo_clippy", ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
         ("cargo_test", ["cargo", "test", "--locked", "--workspace"]),

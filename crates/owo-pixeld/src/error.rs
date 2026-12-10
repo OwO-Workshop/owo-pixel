@@ -6,7 +6,7 @@ use owo_pixel_core::CoreError;
 use owo_pixel_io::IoError;
 use owo_pixel_procgen::ProcgenError;
 
-/// Structured daemon error mapped onto `owo-ctl/v1` error objects.
+/// Structured daemon error mapped onto `owo-ctl` SemVer 2.0.0 error objects.
 #[derive(Debug)]
 pub enum DaemonError {
     /// Agent write rejected while Instant Human Takeover Lock is held.
@@ -48,7 +48,7 @@ pub enum DaemonError {
     InvalidUtf8,
     /// Wire frame JSON nesting depth exceeded `64`.
     JsonDepthExceeded { max_depth: usize },
-    /// Remote `owo-ctl/v1` error returned by a daemon/peer.
+    /// Remote `owo-ctl` error returned by a daemon/peer.
     #[cfg(unix)]
     Remote(crate::ctl::ErrorObject),
     /// Core document/command bus error.
@@ -62,7 +62,7 @@ pub enum DaemonError {
 }
 
 impl DaemonError {
-    /// Stable machine-readable error code for logs, CLI output, and `owo-ctl/v1` responses.
+    /// Stable machine-readable error code for logs, CLI output, and `owo-ctl` responses.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -89,7 +89,7 @@ impl DaemonError {
         }
     }
 
-    /// Map into a normative `owo-ctl/v1` [`crate::ctl::ErrorObject`].
+    /// Map into a normative `owo-ctl` [`crate::ctl::ErrorObject`].
     #[cfg(unix)]
     #[must_use]
     pub fn to_error_object(&self) -> crate::ctl::ErrorObject {
@@ -291,5 +291,29 @@ impl From<ProcgenError> for DaemonError {
 impl From<std::io::Error> for DaemonError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
+    }
+}
+
+#[cfg(unix)]
+impl From<owo_ctl::CtlError> for DaemonError {
+    fn from(value: owo_ctl::CtlError) -> Self {
+        match value {
+            owo_ctl::CtlError::InvalidFrame(msg) => Self::InvalidFrame(msg),
+            owo_ctl::CtlError::FrameTooLarge { len, max } => Self::FrameTooLarge {
+                limit: max,
+                actual: len,
+            },
+            owo_ctl::CtlError::JsonDepthExceeded { max_depth } => {
+                Self::JsonDepthExceeded { max_depth }
+            }
+            owo_ctl::CtlError::InvalidUtf8(_) => Self::InvalidUtf8,
+            owo_ctl::CtlError::InvalidParams(msg) => Self::InvalidParams(msg),
+            owo_ctl::CtlError::Remote(obj) => Self::Remote(obj),
+            owo_ctl::CtlError::Io { source, .. } => Self::Io(source),
+            owo_ctl::CtlError::Timeout(msg) => {
+                Self::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))
+            }
+            other => Self::Remote(other.to_error_object()),
+        }
     }
 }

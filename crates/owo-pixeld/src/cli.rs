@@ -1,4 +1,4 @@
-//! CLI argument parser and `owo-ctl/v1` client dispatcher for `bin/owo pixel <subcommand>`
+//! CLI argument parser and `owo-ctl` SemVer 2.0.0 client dispatcher for `bin/owo pixel <subcommand>`
 //! (`owo-pixeld cli <subcommand> ...`) maintaining strict 1:1 parity with `owo_pixel_*` MCP tools.
 
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use crate::error::DaemonError;
 use crate::parity::{ParityToolSpec, ToolTier, find_by_cli_subcommand};
 use crate::paths::{default_control_socket_path, reject_traversal_or_control};
 
-/// Parsed CLI invocation ready to dispatch over `owo-ctl/v1`.
+/// Parsed CLI invocation ready to dispatch over `owo-ctl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
     pub socket_path: Option<PathBuf>,
@@ -321,14 +321,15 @@ pub fn invoke_daemon_command(
     use crate::control::DAEMON_VERSION;
     use crate::ctl::{
         ClientIdentity, CtlClient, HANDSHAKE_TIMEOUT_MS, HelloParams, MAX_FRAME_BYTES,
-        PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
+        MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
     };
 
     let mut client = CtlClient::connect(socket_path, Duration::from_millis(HANDSHAKE_TIMEOUT_MS))?;
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: Some("pixel".to_owned()),

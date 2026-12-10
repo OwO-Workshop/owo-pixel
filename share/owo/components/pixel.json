@@ -1,5 +1,7 @@
 {
   "schema_version": 1,
+  "protocol_version": "2.0.0",
+  "min_protocol_version": "2.0.0",
   "service_id": "pixel",
   "display_name": "OwO Pixel",
   "binary_path": "libexec/owo-pixeld",
@@ -13,6 +15,8 @@
     "bundle_dir": "share/owo/ui/pixel",
     "icon": "owo-pixel"
   },
+  "csp_opt_in": [],
+  "supports_mux_metal_stage": false,
   "default_policy_tier": "read-only",
   "purge_metadata": {
     "runtime_dir": "pixel",
