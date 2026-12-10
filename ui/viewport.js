@@ -280,6 +280,26 @@ export function readDocumentStagePalette() {
   });
 }
 
+/** Pure-integer cool-blue (prev) / warm-amber (next) tint into dstRgba for onion-skin staging canvas. */
+export function tintOnionGhostRgba(srcRgba, dstRgba, role) {
+  const isPrev = role !== "next";
+  const len = Math.min(srcRgba.length, dstRgba.length);
+  for (let off = 0; off < len; off += 4) {
+    const a = srcRgba[off + 3];
+    if (a === 0) {
+      dstRgba[off] = 0;
+      dstRgba[off + 1] = 0;
+      dstRgba[off + 2] = 0;
+      dstRgba[off + 3] = 0;
+      continue;
+    }
+    dstRgba[off] = isPrev ? (srcRgba[off] >> 1) : Math.min(255, srcRgba[off] + 40);
+    dstRgba[off + 1] = (srcRgba[off + 1] * 3) >> 2;
+    dstRgba[off + 2] = isPrev ? Math.min(255, srcRgba[off + 2] + 64) : (srcRgba[off + 2] >> 1);
+    dstRgba[off + 3] = a;
+  }
+}
+
 export class Canvas2DRenderer {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
@@ -308,6 +328,9 @@ export class Canvas2DRenderer {
     this._stagingCanvas = null;
     this._stagingCtx = null;
     this._stagingImage = null;
+    this._onionCanvas = null;
+    this._onionCtx = null;
+    this._onionImage = null;
     this._initStaging();
   }
 
@@ -405,6 +428,9 @@ export class Canvas2DRenderer {
     this._stagingCanvas = null;
     this._stagingCtx = null;
     this._stagingImage = null;
+    this._onionCanvas = null;
+    this._onionCtx = null;
+    this._onionImage = null;
     this.framebuffer = null;
     this._initStaging();
     if (!this.framebuffer) {
@@ -740,8 +766,48 @@ export class Canvas2DRenderer {
     }
   }
 
+  _ensureOnionStaging() {
+    if (
+      this._onionCanvas &&
+      this._onionCtx &&
+      this._onionImage &&
+      this._onionCanvas.width === this.canvasWidth &&
+      this._onionCanvas.height === this.canvasHeight
+    ) {
+      return true;
+    }
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const stage = document.createElement("canvas");
+      stage.width = this.canvasWidth;
+      stage.height = this.canvasHeight;
+      const sctx = stage.getContext("2d");
+      if (sctx && typeof sctx.createImageData === "function" && typeof sctx.putImageData === "function") {
+        sctx.imageSmoothingEnabled = false;
+        this._onionCanvas = stage;
+        this._onionCtx = sctx;
+        this._onionImage = sctx.createImageData(this.canvasWidth, this.canvasHeight);
+        return true;
+      }
+    }
+    return false;
+  }
+
   _drawOnionOverlays(ctx, originX, originY) {
     const z = this.zoom;
+    const drawW = this.canvasWidth * z;
+    const drawH = this.canvasHeight * z;
+    if (typeof ctx.drawImage === "function" && this._ensureOnionStaging()) {
+      for (const overlay of this.onionOverlays) {
+        tintOnionGhostRgba(overlay.rgba, this._onionImage.data, overlay.role);
+        this._onionCtx.putImageData(this._onionImage, 0, 0);
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.globalAlpha = overlay.alpha;
+        ctx.drawImage(this._onionCanvas, originX, originY, drawW, drawH);
+        ctx.restore();
+      }
+      return;
+    }
     for (const overlay of this.onionOverlays) {
       ctx.save();
       ctx.globalAlpha = overlay.alpha;

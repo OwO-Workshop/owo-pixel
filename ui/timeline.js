@@ -8,6 +8,8 @@ export const MAX_ONION_SKIN_FRAMES = 16;
 export const MIN_FRAME_DURATION_MS = 1;
 export const MAX_FRAME_DURATION_MS = 60000;
 export const DEFAULT_FRAME_DURATION_MS = 100;
+export const MIN_FPS = 1;
+export const MAX_FPS = 1000;
 export const TAG_DIRECTIONS = Object.freeze(["forward", "reverse", "ping_pong"]);
 export const BLEND_MODES = Object.freeze(["normal", "multiply", "screen", "overlay", "add", "subtract"]);
 
@@ -102,6 +104,61 @@ export function blendPixel(mode, dstR, dstG, dstB, dstA, srcR, srcG, srcB, srcA,
 /** Clamp a frame duration to an integer millisecond value in [1, 60000]. */
 export function clampFrameDurationMs(raw) {
   return clampInt(raw, MIN_FRAME_DURATION_MS, MAX_FRAME_DURATION_MS, DEFAULT_FRAME_DURATION_MS);
+}
+
+/** Strictly parse a frame duration in integer milliseconds [1, 60000]; rejects empty/NaN/floats/out-of-range. */
+export function parseStrictFrameDurationMs(raw) {
+  let n;
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw)) {
+      return { ok: false, error: "frame duration must be an integer in 1..60000" };
+    }
+    n = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, error: "frame duration must be an integer in 1..60000" };
+    }
+    n = Number(trimmed);
+  } else {
+    return { ok: false, error: "frame duration must be an integer in 1..60000" };
+  }
+  if (!Number.isInteger(n) || n < MIN_FRAME_DURATION_MS || n > MAX_FRAME_DURATION_MS) {
+    return {
+      ok: false,
+      error: `frame duration ${n} out of range (${MIN_FRAME_DURATION_MS}..${MAX_FRAME_DURATION_MS})`,
+    };
+  }
+  return { ok: true, durationMs: n };
+}
+
+/** Convert a frame duration in ms to an integer FPS readout (1..1000). */
+export function durationMsToFps(durationMs) {
+  const dur = clampFrameDurationMs(durationMs);
+  return Math.max(MIN_FPS, Math.min(MAX_FPS, Math.round(1000 / dur)));
+}
+
+/** Strictly parse integer FPS in [1, 1000] and convert to integer frame duration in ms. */
+export function fpsToDurationMs(rawFps) {
+  let fps;
+  if (typeof rawFps === "number") {
+    if (!Number.isInteger(rawFps)) {
+      return { ok: false, error: "FPS must be an integer in 1..1000" };
+    }
+    fps = rawFps;
+  } else if (typeof rawFps === "string") {
+    const trimmed = rawFps.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, error: "FPS must be an integer in 1..1000" };
+    }
+    fps = Number(trimmed);
+  } else {
+    return { ok: false, error: "FPS must be an integer in 1..1000" };
+  }
+  if (!Number.isInteger(fps) || fps < MIN_FPS || fps > MAX_FPS) {
+    return { ok: false, error: `FPS ${fps} out of range (${MIN_FPS}..${MAX_FPS})` };
+  }
+  return { ok: true, fps, durationMs: clampFrameDurationMs(Math.round(1000 / fps)) };
 }
 
 /** Validate an animation tag range against the current frame count. */
@@ -343,6 +400,40 @@ export class TimelineController {
     return frame;
   }
 
+  /** Insert a frame at atIndex (0..frames.length), shifting later tags and expanding enclosing/adjacent activeTag. */
+  insertFrame(atIndex, durationMs = DEFAULT_FRAME_DURATION_MS, cloneFromIndex = null) {
+    const idx = Number.isInteger(atIndex) ? Math.max(0, Math.min(this.frames.length, atIndex)) : this.frames.length;
+    const frame = {
+      id: this._nextFrameId,
+      durationMs: clampFrameDurationMs(durationMs),
+    };
+    this._nextFrameId += 1;
+    const srcFrame =
+      Number.isInteger(cloneFromIndex) && cloneFromIndex >= 0 && cloneFromIndex < this.frames.length
+        ? this.frames[cloneFromIndex]
+        : null;
+
+    this.frames.splice(idx, 0, frame);
+    for (const layerId of this.layerIds) {
+      const srcCel = srcFrame ? this._cels.get(this._celRefs.get(celKey(layerId, srcFrame.id))) : null;
+      const cel = this._allocCel(srcCel ? srcCel.rgba : null);
+      this._celRefs.set(celKey(layerId, frame.id), cel.celId);
+    }
+
+    // Reconcile tag ranges against the inserted frame index.
+    this.tags = this.tags.map((tag) => {
+      if (idx <= tag.from) {
+        return { ...tag, from: tag.from + 1, to: tag.to + 1 };
+      }
+      if (idx <= tag.to || (this.activeTag === tag.name && idx === tag.to + 1)) {
+        return { ...tag, to: tag.to + 1 };
+      }
+      return tag;
+    });
+    this.sync();
+    return frame;
+  }
+
   deleteFrame(frameIndex) {
     if (this.frames.length <= 1) {
       return false;
@@ -375,6 +466,7 @@ export class TimelineController {
       }
     }
     this.tags = nextTags;
+    this.accumulatedMs = 0;
     this.sync();
     return true;
   }
@@ -383,7 +475,11 @@ export class TimelineController {
     if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
       return false;
     }
-    this.frames[frameIndex].durationMs = clampFrameDurationMs(durationMs);
+    const parsed = parseStrictFrameDurationMs(durationMs);
+    if (!parsed.ok) {
+      return false;
+    }
+    this.frames[frameIndex].durationMs = parsed.durationMs;
     return true;
   }
 
@@ -485,6 +581,59 @@ export class TimelineController {
     return { ok: true, tag: entry };
   }
 
+  /** Edit an existing tag's name, frame range, or direction, keeping activeTag synchronized. */
+  updateTag(oldName, tagSpec) {
+    const targetName = typeof oldName === "string" ? oldName.trim() : "";
+    const existingIdx = this.tags.findIndex((t) => t.name === targetName);
+    if (existingIdx < 0) {
+      return { ok: false, error: `tag not found: ${targetName}` };
+    }
+    const check = validateTagRange(tagSpec, this.frames.length);
+    if (!check.ok) {
+      return check;
+    }
+    const { name, from, to, direction } = check.value;
+    if (name !== targetName && this.tags.some((t, idx) => idx !== existingIdx && t.name === name)) {
+      return { ok: false, error: `tag already exists: ${name}` };
+    }
+    const entry = { name, from, to, direction };
+    this.tags[existingIdx] = entry;
+    if (this.activeTag === targetName) {
+      this.activeTag = name;
+      this.accumulatedMs = 0;
+    }
+    this.sync();
+    return { ok: true, tag: entry };
+  }
+
+  /** Delete an animation tag by name, clearing activeTag if it was active. */
+  deleteTag(tagName) {
+    const targetName = typeof tagName === "string" ? tagName.trim() : "";
+    const existingIdx = this.tags.findIndex((t) => t.name === targetName);
+    if (existingIdx < 0) {
+      return false;
+    }
+    this.tags.splice(existingIdx, 1);
+    if (this.activeTag === targetName) {
+      this.activeTag = null;
+      this.sequencePos = 0;
+      this.accumulatedMs = 0;
+    }
+    this.sync();
+    return true;
+  }
+
+  /** Return the effective playback direction (active tag's direction if a tag is active, else global). */
+  effectiveDirection() {
+    if (this.activeTag !== null) {
+      const tag = this.tags.find((t) => t.name === this.activeTag);
+      if (tag) {
+        return tag.direction;
+      }
+    }
+    return this.direction;
+  }
+
   setActiveTag(tagName) {
     if (tagName === null || tagName === "") {
       this.activeTag = null;
@@ -510,17 +659,33 @@ export class TimelineController {
     if (!TAG_DIRECTIONS.includes(direction)) {
       return false;
     }
-    this.direction = direction;
-    if (this.activeTag === null) {
-      this.sequencePos = 0;
-      this.accumulatedMs = 0;
-      this.sync();
+    if (this.activeTag !== null) {
+      const tag = this.tags.find((t) => t.name === this.activeTag);
+      if (tag) {
+        tag.direction = direction;
+        this.sequencePos = 0;
+        this.accumulatedMs = 0;
+        this.sync();
+        return true;
+      }
+      this.activeTag = null;
     }
+    this.direction = direction;
+    this.sequencePos = 0;
+    this.accumulatedMs = 0;
+    this.sync();
     return true;
   }
 
   play() {
+    const seq = this.activeSequence();
+    if (this.state === "stopped" && !this.looping && seq.length > 0 && this.sequencePos >= seq.length - 1) {
+      this.sequencePos = 0;
+      this.accumulatedMs = 0;
+      this.activeFrameIndex = seq[0];
+    }
     this.state = "playing";
+    return this.sync();
   }
 
   pause() {
