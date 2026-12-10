@@ -425,7 +425,7 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicUsize>,
-    pub active_jobs: Arc<AtomicUsize>,
+    active_jobs: Arc<AtomicUsize>,
     pub owod_connected: Arc<AtomicBool>,
     pub engine: Mutex<PixelEngine>,
     pub hub: EventHub,
@@ -1215,6 +1215,23 @@ fn is_export_or_render_command(command: &str) -> bool {
     )
 }
 
+fn tracks_active_job(command: &str, arguments: &Map<String, Value>) -> bool {
+    is_export_or_render_command(command)
+        || (command == "pixel.approved_invoke"
+            && arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_export_or_render_command))
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(
+    method: &str,
+    params: Map<String, Value>,
+) -> Result<T, DaemonError> {
+    serde_json::from_value(Value::Object(params))
+        .map_err(|err| DaemonError::InvalidParams(format!("invalid {method} params: {err}")))
+}
+
 fn to_obj<T: serde::Serialize>(val: &T) -> Result<Map<String, Value>, DaemonError> {
     let json_val = serde_json::to_value(val)
         .map_err(|err| DaemonError::InvalidParams(format!("encode response: {err}")))?;
@@ -1284,25 +1301,16 @@ fn handle_request(
             )?))
         }
         "lifecycle.close_windows" => {
-            let req: LifecycleCloseWindowsParams = serde_json::from_value(Value::Object(params))
-                .map_err(|err| {
-                    DaemonError::InvalidParams(format!(
-                        "invalid lifecycle.close_windows params: {err}"
-                    ))
-                })?;
+            let req: LifecycleCloseWindowsParams = parse_params(method, params)?;
             req.validate()?;
             let res = LifecycleCloseWindowsResult {
                 closed_count: 0,
                 hidden: None,
             };
-            res.validate()?;
             Ok(RequestOutcome::ok(to_obj(&res)?))
         }
         "lifecycle.quit" => {
-            let req: LifecycleQuitParams =
-                serde_json::from_value(Value::Object(params)).map_err(|err| {
-                    DaemonError::InvalidParams(format!("invalid lifecycle.quit params: {err}"))
-                })?;
+            let req: LifecycleQuitParams = parse_params(method, params)?;
             req.validate()?;
             state.log(
                 LogLevel::Info,
@@ -1314,15 +1322,12 @@ fn handle_request(
                     "deadline_ms": req.deadline_ms,
                 })),
             );
-            let res = LifecycleQuitResult::ack();
-            res.validate()?;
-            Ok(RequestOutcome::shutdown(to_obj(&res)?))
+            Ok(RequestOutcome::shutdown(to_obj(
+                &LifecycleQuitResult::ack(),
+            )?))
         }
         "update.prepare" => {
-            let req: UpdatePrepareParams =
-                serde_json::from_value(Value::Object(params)).map_err(|err| {
-                    DaemonError::InvalidParams(format!("invalid update.prepare params: {err}"))
-                })?;
+            let req: UpdatePrepareParams = parse_params(method, params)?;
             req.validate()?;
             let force = req.force.unwrap_or(false);
             let res = if !force && state.active_jobs() > 0 {
@@ -1338,21 +1343,21 @@ fn handle_request(
                     retry_after_ms: None,
                 }
             };
-            res.validate()?;
             Ok(RequestOutcome::ok(to_obj(&res)?))
         }
         "update.drain" => {
-            let req: UpdateDrainParams =
-                serde_json::from_value(Value::Object(params)).map_err(|err| {
-                    DaemonError::InvalidParams(format!("invalid update.drain params: {err}"))
-                })?;
+            let req: UpdateDrainParams = parse_params(method, params)?;
             req.validate()?;
             let force = req.force.unwrap_or(false);
             let deadline_ms = req.effective_deadline_ms().unwrap_or(500);
             // Leave a 100ms margin to flush the drain ACK before the caller's deadline expires.
             let wait_until =
                 Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(100));
-            while !force && state.active_jobs() > 0 && Instant::now() < wait_until {
+            while !force
+                && state.active_jobs() > 0
+                && !state.shutdown.load(Ordering::SeqCst)
+                && Instant::now() < wait_until
+            {
                 thread::sleep(Duration::from_millis(10));
             }
             if !force && state.active_jobs() > 0 {
@@ -1362,7 +1367,6 @@ fn handle_request(
                     exiting: Some(false),
                     busy_reason: Some("active_export_or_render".into()),
                 };
-                res.validate()?;
                 return Ok(RequestOutcome::ok(to_obj(&res)?));
             }
             state.log(
@@ -1382,7 +1386,6 @@ fn handle_request(
                 exiting: Some(true),
                 busy_reason: None,
             };
-            res.validate()?;
             Ok(RequestOutcome::shutdown(to_obj(&res)?))
         }
         "event.subscribe" => {
@@ -1436,7 +1439,7 @@ fn handle_request(
                 .clone();
             let started = Instant::now();
             let _job_guard =
-                is_export_or_render_command(&command).then(|| state.begin_active_job());
+                tracks_active_job(&command, &arguments).then(|| state.begin_active_job());
             let (value, events) = {
                 let mut eng = state
                     .engine

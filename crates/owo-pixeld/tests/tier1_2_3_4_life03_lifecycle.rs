@@ -643,6 +643,52 @@ fn tier3_sim_drain_waits_for_inflight_job_then_flushes_and_exits() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn tier3_sim_drain_wait_exits_promptly_on_concurrent_shutdown() {
+    let dir = unique_tmp_dir("sim-quit");
+    let (sock, state, handle) = spawn_daemon(&dir, None);
+    let (mut drain_client, _) = connect_client(&sock);
+    let (mut quit_client, _) = connect_client(&sock);
+
+    let _job_guard = state.begin_active_job();
+    let started = Instant::now();
+    let drain_thread = thread::spawn(move || {
+        drain_client.call(
+            "update.drain",
+            obj(json!({ "target_version": "0.2.0", "deadline_ms": 60_000 })),
+        )
+    });
+
+    thread::sleep(Duration::from_millis(40));
+    let quit_res: LifecycleQuitResult = serde_json::from_value(Value::Object(
+        quit_client
+            .call(
+                "lifecycle.quit",
+                obj(json!({ "reason": "concurrent_quit" })),
+            )
+            .expect("lifecycle.quit flushes ACK"),
+    ))
+    .expect("decode quit ACK");
+    assert!(quit_res.accepted && quit_res.exiting);
+
+    let drain_reply = drain_thread
+        .join()
+        .expect("drain thread joins promptly")
+        .expect("drain returns busy result on concurrent shutdown");
+    let parsed: UpdateDrainResult =
+        serde_json::from_value(Value::Object(drain_reply)).expect("decode drain reply");
+    assert!(!parsed.ready);
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "drain wait must abort promptly on shutdown, took {:?}",
+        started.elapsed()
+    );
+
+    drop(quit_client);
+    handle.join().expect("daemon exits cleanly");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ============================================================================
 // Tier 4 (Fuzz / Adversarial): Fail-Closed Validation Across All 4 RPCs
 // ============================================================================
