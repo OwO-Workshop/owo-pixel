@@ -1,6 +1,8 @@
 // One-click export dialogs & fail-closed path confinement validator for owo ui pixel.
 // Supports OwO Engine (64x64/128x128 4/8-bit CLUT), 16x16 OwO Spec Buddy, PNG/GIF/JSON sheets, and .aseprite.
 
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+
 export const EXPORT_PRESETS = Object.freeze({
   owo_engine_clut: Object.freeze({
     id: "owo_engine_clut",
@@ -101,17 +103,27 @@ export function buildExportRequest(options) {
     params.max_opaque_colors = 2;
     params.poses = 4;
     params.frames_per_pose = 8;
-  } else if (preset.id === "sprite_sheet") {
-    const fmt = typeof opts.format === "string" ? opts.format.toLowerCase() : "png";
-    if (!preset.allowedFormats.includes(fmt)) {
-      return { ok: false, error: `unsupported sprite sheet format: ${fmt}` };
+  } else if (preset.id === "sprite_sheet" || preset.id === "aseprite") {
+    if (preset.id === "sprite_sheet") {
+      const fmt = typeof opts.format === "string" ? opts.format.toLowerCase() : "png";
+      if (!preset.allowedFormats.includes(fmt)) {
+        return { ok: false, error: `unsupported sprite sheet format: ${fmt}` };
+      }
+      params.format = fmt;
+      if (typeof opts.tag === "string" && opts.tag.trim()) {
+        params.tag = opts.tag.trim();
+      }
+    } else {
+      params.format = "aseprite";
     }
-    params.format = fmt;
-    if (typeof opts.tag === "string" && opts.tag.trim()) {
-      params.tag = opts.tag.trim();
+    if (opts.width !== undefined || opts.height !== undefined) {
+      const dim = validateCanvasDimensions(opts.width, opts.height);
+      if (!dim.ok) {
+        return dim;
+      }
+      params.width = dim.width;
+      params.height = dim.height;
     }
-  } else if (preset.id === "aseprite") {
-    params.format = "aseprite";
   }
 
   return {
@@ -128,15 +140,30 @@ export class ExportDialogController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
+    const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
+    const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
     this.inFlight = false;
+  }
+
+  /** Update active document dimensions targeted by non-square exports (fail closed). */
+  setDimensions(width, height) {
+    const check = validateCanvasDimensions(width, height);
+    if (!check.ok) {
+      return check;
+    }
+    this.width = check.width;
+    this.height = check.height;
+    return { ok: true, width: this.width, height: this.height };
   }
 
   async export(options) {
     if (this.inFlight) {
       return { ok: false, busy: true, error: "export already in progress" };
     }
-    const req = buildExportRequest({ docId: this.docId, ...options });
+    const req = buildExportRequest({ docId: this.docId, width: this.width, height: this.height, ...options });
     if (!req.ok) {
       return req;
     }

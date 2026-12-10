@@ -405,11 +405,27 @@ export class LiveAgentController {
     return this._callRpc("pixel.lock_release", { actor: "human" }, { ok: true, snapshot: local.snapshot });
   }
 
+  /** Clear cached pre-burst undo snapshots and pulses (e.g. after a canvas dimension resize). */
+  clearUndoHistory() {
+    this.undoStack = [];
+    this.pulses = [];
+    this._notifyChange();
+  }
+
   /** Synchronously revert the latest ActorId::Agent BatchId atomically in-memory. */
   undoLatestAgentBatchSync() {
     const target = selectLatestAgentBatch(this.undoStack);
     if (!target) {
       return { ok: false, error: "no_agent_batch_to_undo" };
+    }
+    if (
+      this.renderer &&
+      target.preBurstFramebuffer &&
+      (target.canvasWidth !== this.renderer.canvasWidth ||
+        target.canvasHeight !== this.renderer.canvasHeight ||
+        target.preBurstFramebuffer.length !== this.renderer.canvasWidth * this.renderer.canvasHeight * 4)
+    ) {
+      return { ok: false, error: "dimension_mismatch" };
     }
     target.undone = true;
     const ts = Math.trunc(this.nowMs());
@@ -523,6 +539,8 @@ export class LiveAgentController {
       actor,
       label,
       preBurstFramebuffer: preSnapshot,
+      canvasWidth: this.renderer ? this.renderer.canvasWidth : null,
+      canvasHeight: this.renderer ? this.renderer.canvasHeight : null,
       dirtyRect: { x: dirtyRect.x, y: dirtyRect.y, w: dirtyRect.w, h: dirtyRect.h },
       pixelDiffCount,
       undone: false,

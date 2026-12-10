@@ -2,6 +2,8 @@
 // animation tag loop engine, and onion-skin ghost resolver for owo ui pixel.
 // Mirrors crates/owo-pixel-core/src/timeline.rs semantics with zero external deps.
 
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+
 export const MAX_ONION_SKIN_FRAMES = 16;
 export const MIN_FRAME_DURATION_MS = 1;
 export const MAX_FRAME_DURATION_MS = 60000;
@@ -82,8 +84,10 @@ function celKey(layerId, frameId) {
 export class TimelineController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
-    this.width = Math.max(1, Math.trunc(opts.width || 64));
-    this.height = Math.max(1, Math.trunc(opts.height || 64));
+    const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
+    const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     const initialLayers = Array.isArray(opts.layerIds) && opts.layerIds.length > 0 ? opts.layerIds.slice() : [1];
     this.layerIds = initialLayers.map((id) => Math.trunc(id));
     this.activeLayerId = this.layerIds[0];
@@ -134,6 +138,37 @@ export class TimelineController {
         this._cels.delete(celId);
       }
     }
+  }
+
+  /** Resize every cel buffer to width x height (1..=2048), preserving linked cels and optional pixels. */
+  resizeCanvas(width, height, options = {}) {
+    const check = validateCanvasDimensions(width, height);
+    if (!check.ok) {
+      return check;
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const preservePixels = opts.preservePixels !== false;
+    const oldW = this.width;
+    const oldH = this.height;
+    const copyW = Math.min(oldW, check.width);
+    const copyH = Math.min(oldH, check.height);
+    const nextByteLen = check.width * check.height * 4;
+
+    for (const cel of this._cels.values()) {
+      const nextRgba = new Uint8ClampedArray(nextByteLen);
+      if (preservePixels && cel.rgba.length >= oldW * oldH * 4) {
+        for (let y = 0; y < copyH; y += 1) {
+          const srcStart = y * oldW * 4;
+          const dstStart = y * check.width * 4;
+          nextRgba.set(cel.rgba.subarray(srcStart, srcStart + copyW * 4), dstStart);
+        }
+      }
+      cel.rgba = nextRgba;
+    }
+
+    this.width = check.width;
+    this.height = check.height;
+    return { ok: true, width: this.width, height: this.height };
   }
 
   addLayer(layerId) {
