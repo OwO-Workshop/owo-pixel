@@ -110,6 +110,18 @@
   color: var(--owo-text-muted);
 }
 
+.pixel-modifier-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pixel-sel-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
 .pixel-stage-shell {
   display: flex;
   flex-direction: column;

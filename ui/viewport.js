@@ -75,7 +75,9 @@ export function shouldDrawPixelGrid(zoom) {
   return clampZoom(zoom) >= GRID_MIN_ZOOM;
 }
 
-/** Map viewport-local screen coordinates to integer canvas pixel coordinates. */
+/** Map viewport-local screen coordinates to integer canvas pixel coordinates.
+ * When viewport.tileWrap is enabled, coordinates inside the 3x3 ghost-tile region
+ * wrap toroidally modulo (canvasWidth, canvasHeight). */
 export function screenToCanvas(screenX, screenY, viewport) {
   const zoom = clampZoom(viewport?.zoom);
   const panX = Number.isFinite(viewport?.panX) ? Math.trunc(viewport.panX) : 0;
@@ -87,6 +89,17 @@ export function screenToCanvas(screenX, screenY, viewport) {
   const sy = Number.isFinite(screenY) ? screenY : 0;
   const x = Math.floor((sx - panX) / zoom);
   const y = Math.floor((sy - panY) / zoom);
+  if (viewport?.tileWrap && cw > 0 && ch > 0) {
+    const inGhostRegion = x >= -cw && x < cw * 2 && y >= -ch && y < ch * 2;
+    if (inGhostRegion) {
+      return {
+        x: ((x % cw) + cw) % cw,
+        y: ((y % ch) + ch) % ch,
+        inBounds: true,
+      };
+    }
+    return { x, y, inBounds: false };
+  }
   const inBounds = x >= 0 && y >= 0 && x < cw && y < ch;
   return { x, y, inBounds };
 }
@@ -231,6 +244,10 @@ export class Canvas2DRenderer {
     this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
     this.onionOverlays = [];
     this.agentOverlay = null;
+    this.selectionMask = null;
+    this.selectionPreview = null;
+    this.mirrorMode = "none";
+    this._antsPhase = 0;
     this.pendingDirtyCount = 0;
     this._rafScheduled = false;
     this._stagingCanvas = null;
@@ -370,6 +387,23 @@ export class Canvas2DRenderer {
     this.tileWrap = Boolean(enabled);
   }
 
+  setMirrorMode(mode) {
+    this.mirrorMode = mode === "x" || mode === "y" || mode === "quad" ? mode : "none";
+  }
+
+  setSelectionMask(mask) {
+    this.selectionMask = mask && typeof mask.contains === "function" ? mask : null;
+  }
+
+  setSelectionPreview(preview) {
+    this.selectionPreview = preview && typeof preview === "object" ? preview : null;
+  }
+
+  advanceMarchingAnts(step = 1) {
+    const delta = Number.isFinite(step) ? Math.trunc(step) : 1;
+    this._antsPhase = (this._antsPhase + delta) & 7;
+  }
+
   /** Set optional onion-skin ghost overlays ([{ rgba, alpha, role }]) drawn beneath active pixels. */
   setOnionOverlays(overlays) {
     if (!Array.isArray(overlays)) {
@@ -504,6 +538,14 @@ export class Canvas2DRenderer {
       ctx.strokeRect(this.panX + 0.5, this.panY + 0.5, drawW, drawH);
     }
     ctx.restore();
+
+    if (this.mirrorMode && this.mirrorMode !== "none") {
+      this._drawSymmetryGuides(ctx, this.panX, this.panY, drawW, drawH);
+    }
+
+    if ((this.selectionMask && this.selectionMask.hasSelection?.()) || this.selectionPreview) {
+      this._drawSelectionOverlay(ctx, this.panX, this.panY);
+    }
 
     if (this.agentOverlay) {
       this._drawAgentOverlay(ctx);
@@ -673,5 +715,109 @@ export class Canvas2DRenderer {
     }
     ctx.stroke();
     ctx.restore();
+  }
+
+  _drawSymmetryGuides(ctx, originX, originY, drawW, drawH) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(141, 180, 255, 0.78)";
+    ctx.lineWidth = 1;
+    if (typeof ctx.setLineDash === "function") {
+      ctx.setLineDash([5, 3]);
+    }
+    ctx.beginPath();
+    if (this.mirrorMode === "x" || this.mirrorMode === "quad") {
+      const midX = originX + Math.floor(drawW / 2) + 0.5;
+      ctx.moveTo(midX, originY);
+      ctx.lineTo(midX, originY + drawH);
+    }
+    if (this.mirrorMode === "y" || this.mirrorMode === "quad") {
+      const midY = originY + Math.floor(drawH / 2) + 0.5;
+      ctx.moveTo(originX, midY);
+      ctx.lineTo(originX + drawW, midY);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawSelectionOverlay(ctx, originX, originY) {
+    const z = this.zoom;
+    const strokeAntsPath = (traceFn) => {
+      ctx.save();
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      traceFn();
+      ctx.strokeStyle = "rgba(14, 16, 22, 0.9)";
+      if (typeof ctx.setLineDash === "function") {
+        ctx.setLineDash([]);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = "#F4F1E8";
+      if (typeof ctx.setLineDash === "function") {
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = -(this._antsPhase & 7);
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const mask = this.selectionMask;
+    if (mask && mask.hasSelection?.()) {
+      const w = Math.min(this.canvasWidth, mask.width);
+      const h = Math.min(this.canvasHeight, mask.height);
+      strokeAntsPath(() => {
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            if (!mask.contains(x, y)) {
+              continue;
+            }
+            const sx0 = originX + x * z + 0.5;
+            const sy0 = originY + y * z + 0.5;
+            const sx1 = originX + (x + 1) * z + 0.5;
+            const sy1 = originY + (y + 1) * z + 0.5;
+            if (y === 0 || !mask.contains(x, y - 1)) {
+              ctx.moveTo(sx0, sy0);
+              ctx.lineTo(sx1, sy0);
+            }
+            if (y === h - 1 || !mask.contains(x, y + 1)) {
+              ctx.moveTo(sx0, sy1);
+              ctx.lineTo(sx1, sy1);
+            }
+            if (x === 0 || !mask.contains(x - 1, y)) {
+              ctx.moveTo(sx0, sy0);
+              ctx.lineTo(sx0, sy1);
+            }
+            if (x === w - 1 || !mask.contains(x + 1, y)) {
+              ctx.moveTo(sx1, sy0);
+              ctx.lineTo(sx1, sy1);
+            }
+          }
+        }
+      });
+    }
+
+    const preview = this.selectionPreview;
+    if (preview && preview.kind === "rect") {
+      const x0 = Math.min(preview.x0, preview.x1);
+      const y0 = Math.min(preview.y0, preview.y1);
+      const x1 = Math.max(preview.x0, preview.x1) + 1;
+      const y1 = Math.max(preview.y0, preview.y1) + 1;
+      const sx = originX + x0 * z + 0.5;
+      const sy = originY + y0 * z + 0.5;
+      const sw = (x1 - x0) * z;
+      const sh = (y1 - y0) * z;
+      strokeAntsPath(() => {
+        ctx.rect(sx, sy, sw, sh);
+      });
+    } else if (preview && preview.kind === "lasso" && Array.isArray(preview.vertices) && preview.vertices.length >= 2) {
+      strokeAntsPath(() => {
+        const first = preview.vertices[0];
+        ctx.moveTo(originX + first[0] * z + Math.floor(z / 2) + 0.5, originY + first[1] * z + Math.floor(z / 2) + 0.5);
+        for (let i = 1; i < preview.vertices.length; i += 1) {
+          const v = preview.vertices[i];
+          ctx.lineTo(originX + v[0] * z + Math.floor(z / 2) + 0.5, originY + v[1] * z + Math.floor(z / 2) + 0.5);
+        }
+      });
+    }
   }
 }

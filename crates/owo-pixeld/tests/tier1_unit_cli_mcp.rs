@@ -40,6 +40,7 @@ fn parity_table_bijection_and_cli_mcp_schema_verification() {
     let expected_write = [
         "new",
         "draw",
+        "selection_op",
         "layer_op",
         "timeline_op",
         "palette_op",

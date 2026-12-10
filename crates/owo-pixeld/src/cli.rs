@@ -67,7 +67,7 @@ pub fn parse_cli_invocation(args: &[String]) -> Result<CliInvocation, DaemonErro
 
     let Some(sub) = subcommand else {
         return Err(DaemonError::InvalidParams(
-            "missing pixel subcommand (try: inspect, read-region, list-presets, render-preview, new, draw, layer-op, timeline-op, palette-op, procgen, undo-redo, export, baseline-overwrite, export-outside-workspace, config-write)".into(),
+            "missing pixel subcommand (try: inspect, read-region, list-presets, render-preview, new, draw, selection-op, layer-op, timeline-op, palette-op, procgen, undo-redo, export, baseline-overwrite, export-outside-workspace, config-write)".into(),
         ));
     };
 
@@ -155,7 +155,8 @@ fn parse_subcommand_flags(
             }
             "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
             | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
-            | "--reason" | "--id" | "--tag" | "--direction" | "--dither" => {
+            | "--reason" | "--id" | "--tag" | "--direction" | "--dither" | "--mirror-mode"
+            | "--dither-mode" | "--mode" => {
                 let val = next_val(i, flag)?;
                 let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::String(val.to_owned()));
@@ -163,7 +164,8 @@ fn parse_subcommand_flags(
             }
             "--width" | "--height" | "--x" | "--y" | "--w" | "--h" | "--layer-id"
             | "--frame-id" | "--frame-index" | "--index" | "--duration-ms" | "--opacity"
-            | "--seed" | "--fps" | "--from-frame" | "--to-frame" | "--clut-bits" => {
+            | "--seed" | "--fps" | "--from-frame" | "--to-frame" | "--clut-bits"
+            | "--tolerance" | "--connectivity" | "--dither-density" | "--secondary-index" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))
@@ -172,7 +174,8 @@ fn parse_subcommand_flags(
                 map.insert(key, Value::from(n));
                 i += 2;
             }
-            "--visible" | "--locked" | "--loop" | "--gif-preview" => {
+            "--visible" | "--locked" | "--loop" | "--gif-preview" | "--wrap" | "--tile-wrap"
+            | "--contiguous" => {
                 let raw = next_val(i, flag)?;
                 let b: bool = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be 'true' or 'false'"))
@@ -181,24 +184,30 @@ fn parse_subcommand_flags(
                 map.insert(key, Value::Bool(b));
                 i += 2;
             }
-            "--rgba" => {
+            "--rgba" | "--secondary-rgba" => {
                 let raw = next_val(i, flag)?;
                 let rgba = parse_rgba_csv(raw)?;
+                let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(
-                    "rgba".into(),
+                    key,
                     Value::Array(rgba.into_iter().map(Value::from).collect()),
                 );
                 i += 2;
             }
-            "--edits-json" => {
+            "--edits-json" | "--vertices-json" => {
                 let raw = next_val(i, flag)?;
-                let parsed = parse_bounded_json_flag("--edits-json", raw)?;
+                let parsed = parse_bounded_json_flag(flag, raw)?;
                 if !parsed.is_array() {
-                    return Err(DaemonError::InvalidParams(
-                        "--edits-json must be a JSON array".into(),
-                    ));
+                    return Err(DaemonError::InvalidParams(format!(
+                        "{flag} must be a JSON array"
+                    )));
                 }
-                map.insert("edits".into(), parsed);
+                let key = if flag == "--vertices-json" {
+                    "vertices"
+                } else {
+                    "edits"
+                };
+                map.insert(key.into(), parsed);
                 i += 2;
             }
             other => {

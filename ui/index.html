@@ -55,6 +55,48 @@
         <h2>Tools</h2>
       </div>
       <div id="tool-list" class="pixel-tool-grid" role="radiogroup" aria-label="Drawing tools"></div>
+
+      <section id="modifiers-panel" class="pixel-panel" aria-label="Drawing modifiers">
+        <div class="pixel-dock-header">
+          <h2>Modifiers</h2>
+        </div>
+        <div class="pixel-modifier-stack">
+          <label class="pixel-field-label" for="symmetry-select">Symmetry</label>
+          <select id="symmetry-select" class="pixel-select" aria-label="Symmetry mirror mode">
+            <option value="none">None</option>
+            <option value="x">Mirror X</option>
+            <option value="y">Mirror Y</option>
+            <option value="quad">Quad (X+Y)</option>
+          </select>
+
+          <label class="pixel-field-label" for="dither-select">Dither</label>
+          <select id="dither-select" class="pixel-select" aria-label="Ordered Bayer dither mode">
+            <option value="none">None (Solid)</option>
+            <option value="bayer2x2">Bayer 2×2</option>
+            <option value="bayer4x4">Bayer 4×4</option>
+            <option value="bayer8x8">Bayer 8×8</option>
+          </select>
+        </div>
+      </section>
+
+      <section id="selection-panel" class="pixel-panel" aria-label="Selection controls">
+        <div class="pixel-dock-header">
+          <h2>Selection</h2>
+          <span id="sel-readout" class="owo-mono owo-muted">None</span>
+        </div>
+        <div class="pixel-inline-row pixel-sel-actions">
+          <button id="sel-all-btn" type="button" class="owo-btn pixel-btn-sm" title="Select All (⌘A)">All</button>
+          <button id="sel-clear-btn" type="button" class="owo-btn pixel-btn-sm" title="Deselect (⌘D)">Clr</button>
+          <button id="sel-invert-btn" type="button" class="owo-btn pixel-btn-sm" title="Invert (⇧⌘I)">Inv</button>
+        </div>
+        <div class="pixel-modifier-stack">
+          <button id="wand-contiguous-toggle" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true">Wand: Contig</button>
+          <div class="pixel-inline-row">
+            <label class="pixel-field-label" for="wand-tolerance-input">Tol</label>
+            <input id="wand-tolerance-input" type="number" class="pixel-input pixel-input-xs owo-mono" min="0" max="255" step="1" value="0" aria-label="Magic wand tolerance">
+          </div>
+        </div>
+      </section>
     </aside>
 
     <main class="pixel-stage-shell">

@@ -14,6 +14,17 @@ import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
 import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
 import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
 import { PaletteController, parseHexColor, rgbaToHex } from "./palette.js";
+import {
+  MAX_LASSO_VERTICES,
+  SelectionMask,
+  expandMirrorPoints,
+  floodFillCoords,
+  normalizeDitherMode,
+  normalizeMirrorMode,
+  rasterizeLine,
+  rasterizeRect,
+  sampleDitherColor,
+} from "./selection.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -23,6 +34,8 @@ const TOOLS = Object.freeze([
   { id: "rect", label: "Rect", key: "R" },
   { id: "eyedropper", label: "Picker", key: "I" },
   { id: "select", label: "Select", key: "M" },
+  { id: "lasso", label: "Lasso", key: "O" },
+  { id: "wand", label: "Wand", key: "W" },
   { id: "pan", label: "Pan", key: "H" },
 ]);
 
@@ -62,6 +75,14 @@ function initEditorShell() {
     drawingSecondary: false,
     panning: false,
     lastPointer: null,
+    lastCanvasPt: null,
+    dragOrigin: null,
+    lassoPoints: [],
+    mirrorMode: "none",
+    ditherMode: "none",
+    wandContiguous: true,
+    wandTolerance: 0,
+    selection: null,
   };
 
   function syncPaletteStateMirror() {
@@ -85,6 +106,10 @@ function initEditorShell() {
     height: renderer.canvasHeight,
     layerIds: state.layers.map((l) => l.id),
   });
+
+  const selection = new SelectionMask(renderer.canvasWidth, renderer.canvasHeight);
+  state.selection = selection;
+  renderer.setSelectionMask(selection);
 
   function visibleLayerSet() {
     return new Set(state.layers.filter((l) => l.visible).map((l) => l.id));
@@ -134,6 +159,16 @@ function initEditorShell() {
   const paletteAddBtn = document.getElementById("palette-add-btn");
   const paletteEditBtn = document.getElementById("palette-edit-btn");
   const paletteRemoveBtn = document.getElementById("palette-remove-btn");
+
+  // Selection, Symmetry & Bayer Dither controls
+  const symmetrySelect = document.getElementById("symmetry-select");
+  const ditherSelect = document.getElementById("dither-select");
+  const selReadout = document.getElementById("sel-readout");
+  const selAllBtn = document.getElementById("sel-all-btn");
+  const selClearBtn = document.getElementById("sel-clear-btn");
+  const selInvertBtn = document.getElementById("sel-invert-btn");
+  const wandContiguousToggle = document.getElementById("wand-contiguous-toggle");
+  const wandToleranceInput = document.getElementById("wand-tolerance-input");
 
   // Timeline dock DOM elements
   const timelinePlayBtn = document.getElementById("timeline-play-btn");
@@ -235,6 +270,14 @@ function initEditorShell() {
     }
     if (hudDirty) {
       hudDirty.textContent = `Rev: ${state.revision} · Events: ${stream.eventsApplied}`;
+    }
+    if (selReadout) {
+      selReadout.textContent = selection.hasSelection() ? `${selection.selectedCount}px` : "None";
+    }
+    if (wandContiguousToggle) {
+      wandContiguousToggle.textContent = state.wandContiguous ? "Wand: Contig" : "Wand: Global";
+      wandContiguousToggle.setAttribute("aria-pressed", String(state.wandContiguous));
+      wandContiguousToggle.classList.toggle("pixel-btn-active", state.wandContiguous);
     }
   }
 
@@ -660,6 +703,9 @@ function initEditorShell() {
 
     timeline.resizeCanvas(check.width, check.height, { preservePixels });
     renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
+    selection.resize(check.width, check.height, { preserve: false });
+    renderer.setSelectionMask(selection);
+    renderer.setSelectionPreview(null);
     procgen.setDimensions(check.width, check.height);
     exporter.setDimensions(check.width, check.height);
     liveAgent.clearUndoHistory();
@@ -905,7 +951,24 @@ function initEditorShell() {
     }
     const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
     if (cel && cel.rgba.length === previewRes.rgba.length) {
-      cel.rgba.set(previewRes.rgba);
+      if (selection.hasSelection()) {
+        const w = renderer.canvasWidth;
+        const h = renderer.canvasHeight;
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            if (!selection.contains(x, y)) {
+              continue;
+            }
+            const off = (y * w + x) * 4;
+            cel.rgba[off] = previewRes.rgba[off];
+            cel.rgba[off + 1] = previewRes.rgba[off + 1];
+            cel.rgba[off + 2] = previewRes.rgba[off + 2];
+            cel.rgba[off + 3] = previewRes.rgba[off + 3];
+          }
+        }
+      } else {
+        cel.rgba.set(previewRes.rgba);
+      }
       state.revision += 1;
       compositeActiveFrameToCanvas();
       updateViewportHud();
@@ -1067,35 +1130,203 @@ function initEditorShell() {
     }
   });
 
-  function applyPointerToolAt(pt, useSecondary = false) {
+  // Symmetry, Bayer Dither & Selection controls
+  if (symmetrySelect instanceof HTMLSelectElement) {
+    symmetrySelect.addEventListener("change", () => {
+      state.mirrorMode = normalizeMirrorMode(symmetrySelect.value);
+      renderer.setMirrorMode(state.mirrorMode);
+      renderer.scheduleRender();
+    });
+  }
+  if (ditherSelect instanceof HTMLSelectElement) {
+    ditherSelect.addEventListener("change", () => {
+      state.ditherMode = normalizeDitherMode(ditherSelect.value);
+    });
+  }
+  const runSelectAll = () => {
+    selection.selectAll();
+    renderer.setSelectionPreview(null);
+    updateViewportHud();
+    renderer.scheduleRender();
+  };
+  const runClearSelection = () => {
+    selection.clear();
+    renderer.setSelectionPreview(null);
+    updateViewportHud();
+    renderer.scheduleRender();
+  };
+  const runInvertSelection = () => {
+    selection.invert();
+    renderer.setSelectionPreview(null);
+    updateViewportHud();
+    renderer.scheduleRender();
+  };
+  selAllBtn?.addEventListener("click", runSelectAll);
+  selClearBtn?.addEventListener("click", runClearSelection);
+  selInvertBtn?.addEventListener("click", runInvertSelection);
+  wandContiguousToggle?.addEventListener("click", () => {
+    state.wandContiguous = !state.wandContiguous;
+    updateViewportHud();
+  });
+  if (wandToleranceInput instanceof HTMLInputElement) {
+    wandToleranceInput.addEventListener("change", () => {
+      const n = Math.trunc(Number(wandToleranceInput.value));
+      state.wandTolerance = Number.isFinite(n) ? Math.max(0, Math.min(255, n)) : 0;
+      wandToleranceInput.value = String(state.wandTolerance);
+    });
+  }
+
+  function plotToolPixel(x, y, options = {}) {
+    const isEraser = Boolean(options.isEraser);
+    const useSecondary = Boolean(options.useSecondary);
+    const primary = useSecondary ? palette.secondaryColor() : palette.primaryColor();
+    const secondary = useSecondary ? palette.primaryColor() : palette.secondaryColor();
+    const pts = expandMirrorPoints(
+      x,
+      y,
+      renderer.canvasWidth,
+      renderer.canvasHeight,
+      state.mirrorMode,
+      renderer.tileWrap
+    );
+    let wrote = 0;
+    for (const [px, py] of pts) {
+      if (selection.hasSelection() && !selection.contains(px, py)) {
+        continue;
+      }
+      const color = isEraser
+        ? [0, 0, 0, 0]
+        : sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
+      writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color);
+      wrote += 1;
+    }
+    return wrote;
+  }
+
+  function applyPointerToolAt(pt, useSecondary = false, phase = "down") {
     if (hudCoords) {
       hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
     if (!pt.inBounds) {
       return;
     }
-    if (state.activeTool === "eraser") {
-      writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, pt.x, pt.y, [0, 0, 0, 0]);
-      state.revision += 1;
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+    if (state.activeTool === "eraser" || state.activeTool === "pencil") {
+      const isEraser = state.activeTool === "eraser";
+      const prev = phase === "move" ? state.lastCanvasPt : null;
+      const canInterpolate =
+        prev &&
+        Math.abs(pt.x - prev.x) <= Math.max(1, renderer.canvasWidth >> 1) &&
+        Math.abs(pt.y - prev.y) <= Math.max(1, renderer.canvasHeight >> 1);
+      const pts = canInterpolate ? rasterizeLine(prev.x, prev.y, pt.x, pt.y) : [[pt.x, pt.y]];
+      let wrote = 0;
+      for (const [px, py] of pts) {
+        wrote += plotToolPixel(px, py, { isEraser, useSecondary });
+      }
+      state.lastCanvasPt = { x: pt.x, y: pt.y };
+      if (wrote > 0) {
+        state.revision += 1;
+        compositeActiveFrameToCanvas();
+        updateViewportHud();
+      }
     } else if (state.activeTool === "eyedropper") {
       const px = renderer.getPixel(pt.x, pt.y);
       if (px && px[3] > 0) {
         palette.pickColor(px, useSecondary ? "secondary" : "primary");
       }
-    } else if (state.activeTool === "pencil") {
-      const color = useSecondary ? palette.secondaryColor() : palette.primaryColor();
-      writeCelPixel(
-        state.activeLayerId,
-        timeline.activeFrameIndex,
-        pt.x,
-        pt.y,
-        color
-      );
-      state.revision += 1;
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+    } else if (state.activeTool === "fill" && phase === "down") {
+      const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
+      if (!cel) {
+        return;
+      }
+      const coords = floodFillCoords(cel.rgba, renderer.canvasWidth, renderer.canvasHeight, pt.x, pt.y, {
+        tolerance: state.wandTolerance,
+        wrap: renderer.tileWrap,
+        selection,
+      });
+      let wrote = 0;
+      for (const [fx, fy] of coords) {
+        wrote += plotToolPixel(fx, fy, { isEraser: false, useSecondary });
+      }
+      if (wrote > 0) {
+        state.revision += 1;
+        compositeActiveFrameToCanvas();
+        updateViewportHud();
+      }
+    } else if (state.activeTool === "line" || state.activeTool === "rect") {
+      if (phase === "down") {
+        state.dragOrigin = { x: pt.x, y: pt.y };
+      } else if (phase === "up" && state.dragOrigin) {
+        const pts =
+          state.activeTool === "line"
+            ? rasterizeLine(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y)
+            : rasterizeRect(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y, false);
+        let wrote = 0;
+        for (const [px, py] of pts) {
+          wrote += plotToolPixel(px, py, { isEraser: false, useSecondary });
+        }
+        state.dragOrigin = null;
+        if (wrote > 0) {
+          state.revision += 1;
+          compositeActiveFrameToCanvas();
+          updateViewportHud();
+        }
+      }
+    } else if (state.activeTool === "select") {
+      if (phase === "down") {
+        state.dragOrigin = { x: pt.x, y: pt.y };
+        renderer.setSelectionPreview({ kind: "rect", x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+        renderer.scheduleRender();
+      } else if (phase === "move" && state.dragOrigin) {
+        renderer.setSelectionPreview({
+          kind: "rect",
+          x0: state.dragOrigin.x,
+          y0: state.dragOrigin.y,
+          x1: pt.x,
+          y1: pt.y,
+        });
+        renderer.scheduleRender();
+      } else if (phase === "up" && state.dragOrigin) {
+        selection.setRect(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y, {
+          wrap: renderer.tileWrap,
+        });
+        state.dragOrigin = null;
+        renderer.setSelectionPreview(null);
+        updateViewportHud();
+        renderer.scheduleRender();
+      }
+    } else if (state.activeTool === "lasso") {
+      if (phase === "down") {
+        state.lassoPoints = [[pt.x, pt.y]];
+        renderer.setSelectionPreview({ kind: "lasso", vertices: state.lassoPoints });
+        renderer.scheduleRender();
+      } else if (phase === "move") {
+        const last = state.lassoPoints[state.lassoPoints.length - 1];
+        if ((!last || last[0] !== pt.x || last[1] !== pt.y) && state.lassoPoints.length < MAX_LASSO_VERTICES) {
+          state.lassoPoints.push([pt.x, pt.y]);
+          renderer.setSelectionPreview({ kind: "lasso", vertices: state.lassoPoints });
+          renderer.scheduleRender();
+        }
+      } else if (phase === "up") {
+        if (state.lassoPoints.length >= 3) {
+          selection.setLasso(state.lassoPoints, { wrap: renderer.tileWrap });
+        }
+        state.lassoPoints = [];
+        renderer.setSelectionPreview(null);
+        updateViewportHud();
+        renderer.scheduleRender();
+      }
+    } else if (state.activeTool === "wand" && phase === "down") {
+      const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
+      if (cel) {
+        selection.setMagicWand(cel.rgba, pt.x, pt.y, {
+          contiguous: state.wandContiguous,
+          tolerance: state.wandTolerance,
+          wrap: renderer.tileWrap,
+        });
+        renderer.setSelectionPreview(null);
+        updateViewportHud();
+        renderer.scheduleRender();
+      }
     }
   }
 
@@ -1104,11 +1335,25 @@ function initEditorShell() {
     return screenToCanvas(ev.clientX - rect.left, ev.clientY - rect.top, renderer.viewportState());
   }
 
-  function endPointerGesture() {
+  function endPointerGesture(ev) {
+    if (state.drawing && ev && (state.activeTool === "select" || state.activeTool === "lasso" || state.activeTool === "line" || state.activeTool === "rect")) {
+      const pt = canvasPointFromEvent(ev);
+      if (pt.inBounds) {
+        applyPointerToolAt(pt, state.drawingSecondary, "up");
+      } else if (state.activeTool === "lasso" && state.lassoPoints.length >= 3) {
+        selection.setLasso(state.lassoPoints, { wrap: renderer.tileWrap });
+        updateViewportHud();
+      }
+      renderer.setSelectionPreview(null);
+      renderer.scheduleRender();
+    }
     state.drawing = false;
     state.drawingSecondary = false;
     state.panning = false;
     state.lastPointer = null;
+    state.lastCanvasPt = null;
+    state.dragOrigin = null;
+    state.lassoPoints = [];
   }
 
   // Instant Human Takeover Lock release, atomic Cmd+Z undo button & collapsible live feed
@@ -1146,9 +1391,9 @@ function initEditorShell() {
     const pt = canvasPointFromEvent(ev);
     void liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
-    state.drawing = state.activeTool !== "eyedropper";
+    state.drawing = state.activeTool !== "eyedropper" && state.activeTool !== "wand" && state.activeTool !== "fill";
     state.drawingSecondary = useSecondary;
-    applyPointerToolAt(pt, useSecondary);
+    applyPointerToolAt(pt, useSecondary, "down");
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -1160,15 +1405,15 @@ function initEditorShell() {
     }
     const pt = canvasPointFromEvent(ev);
     if (state.drawing) {
-      applyPointerToolAt(pt, state.drawingSecondary);
+      applyPointerToolAt(pt, state.drawingSecondary, "move");
     } else if (hudCoords) {
       hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
   });
 
-  canvas.addEventListener("pointerup", endPointerGesture);
-  canvas.addEventListener("pointercancel", endPointerGesture);
-  canvas.addEventListener("lostpointercapture", endPointerGesture);
+  canvas.addEventListener("pointerup", (ev) => endPointerGesture(ev));
+  canvas.addEventListener("pointercancel", () => endPointerGesture(null));
+  canvas.addEventListener("lostpointercapture", () => endPointerGesture(null));
 
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
@@ -1194,6 +1439,35 @@ function initEditorShell() {
       ev.preventDefault();
       void liveAgent.undoLatestAgentBatch();
       return;
+    }
+    // Selection shortcuts: Cmd/Ctrl+A (Select All), Cmd/Ctrl+D (Clear), Cmd/Ctrl+Shift+I (Invert)
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey) {
+      if (anyDialogOpen) {
+        return;
+      }
+      if (
+        ev.target instanceof HTMLInputElement ||
+        ev.target instanceof HTMLTextAreaElement ||
+        ev.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      const lower = ev.key.toLowerCase();
+      if (!ev.shiftKey && lower === "a") {
+        ev.preventDefault();
+        runSelectAll();
+        return;
+      }
+      if (!ev.shiftKey && lower === "d") {
+        ev.preventDefault();
+        runClearSelection();
+        return;
+      }
+      if (ev.shiftKey && lower === "i") {
+        ev.preventDefault();
+        runInvertSelection();
+        return;
+      }
     }
     if (ev.metaKey || ev.ctrlKey || ev.altKey) {
       return;
@@ -1264,6 +1538,7 @@ function initEditorShell() {
     stream,
     state,
     palette,
+    selection,
     timeline,
     procgen,
     exporter,

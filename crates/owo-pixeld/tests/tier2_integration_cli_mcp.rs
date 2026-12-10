@@ -123,7 +123,7 @@ fn all_read_only_and_workspace_write_tools_work_end_to_end_via_cli_and_mcp() {
         .expect("allow tools/list");
     assert_eq!(
         allow_list["result"]["tools"].as_array().map(Vec::len),
-        Some(15)
+        Some(owo_pixeld::parity::PARITY_TOOLS.len())
     );
 
     // 2. Read-only MCP policy rejects write tools & unknown tools fail-closed.
