@@ -36,15 +36,12 @@ function initEditorShell() {
     return;
   }
 
-  let shellReady = false;
   const palette = new PaletteController({
     docId: "doc-active",
     onChange: () => {
       syncPaletteStateMirror();
-      if (shellReady) {
-        renderPalette();
-        updateViewportHud();
-      }
+      renderPalette();
+      updateViewportHud();
     },
   });
 
@@ -315,7 +312,6 @@ function initEditorShell() {
   }
 
   function renderPalette() {
-    syncPaletteStateMirror();
     if (!paletteGrid) {
       return;
     }
@@ -366,7 +362,7 @@ function initEditorShell() {
       paletteRemoveBtn.disabled = palette.palette.length <= 1;
     }
     if (paletteAddBtn instanceof HTMLButtonElement) {
-      paletteAddBtn.disabled = palette.palette.length >= 256;
+      paletteAddBtn.disabled = palette.palette.length >= palette.maxPaletteSize;
     }
   }
 
@@ -614,6 +610,14 @@ function initEditorShell() {
       state.revision = Math.max(state.revision, ev.revision);
       liveAgent.handlePixelEvent(ev);
       updateViewportHud();
+      if (
+        (ev.label === "palette_set" && ev.actor !== "human") ||
+        (typeof ev.label === "string" && ev.label.startsWith("noise:")) ||
+        ev.kind === "undone" ||
+        ev.kind === "redone"
+      ) {
+        void palette.syncFromDaemon();
+      }
     },
     onDocChanged: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
@@ -669,6 +673,8 @@ function initEditorShell() {
     return { ok: true, width: check.width, height: check.height, mode };
   }
 
+  let lastProcgenClutKey = null;
+
   function runProcgenPreview() {
     const preset = procgenBiomeSelect instanceof HTMLSelectElement ? procgenBiomeSelect.value : "rock";
     const seed = normalizeSeed(procgenSeedInput instanceof HTMLInputElement ? procgenSeedInput.value : 1337);
@@ -676,7 +682,11 @@ function initEditorShell() {
     const dither = procgenDitherSelect instanceof HTMLSelectElement ? procgenDitherSelect.value : "bayer4x4";
     const res = procgen.preview({ preset, seed, clutBits, dither });
     if (res.ok && res.clut) {
-      palette.replacePalette(res.clut);
+      const clutKey = `${res.params.preset}:${res.params.clut_bits}`;
+      if (clutKey !== lastProcgenClutKey) {
+        lastProcgenClutKey = clutKey;
+        palette.replacePalette(res.clut);
+      }
     }
     if (res.ok && procgenStatus) {
       procgenStatus.textContent = `.${res.params.preset} #${res.params.seed} · ${res.params.clut_bits}b`;
@@ -1136,7 +1146,7 @@ function initEditorShell() {
     const pt = canvasPointFromEvent(ev);
     void liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
-    state.drawing = true;
+    state.drawing = state.activeTool !== "eyedropper";
     state.drawingSecondary = useSecondary;
     applyPointerToolAt(pt, useSecondary);
   });
@@ -1236,7 +1246,6 @@ function initEditorShell() {
   }
   window.addEventListener("resize", syncCanvasSize);
 
-  shellReady = true;
   renderTools();
   renderLayers();
   renderPalette();

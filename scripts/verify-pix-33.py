@@ -531,6 +531,45 @@ assert.equal(r1.stale, true, 'stale out-of-order palette_get must be ignored');
 assert.equal(raceCtrl.palette.length, 2, 'stale response must not overwrite newer palette');
 assert.deepEqual(raceCtrl.palette[0], [1, 2, 3, 255]);
 
+// Local edit during an in-flight syncFromDaemon() must invalidate the stale daemon response
+let resolveInFlight = null;
+const localRaceCtrl = new PaletteController({
+  docId: 'doc-local-race',
+  transport: async (_endpoint, body) => {
+    if (body.method === 'pixel.palette_get') {
+      return new Promise((resolve) => { resolveInFlight = resolve; });
+    }
+    return { ok: true };
+  },
+});
+const pendingSync = localRaceCtrl.syncFromDaemon();
+assert.equal(localRaceCtrl.editSwatch(0, '#ABCDEF').ok, true);
+resolveInFlight({ color_mode: 'Indexed8', entries: [[1, 1, 1, 255]] });
+const syncRes = await pendingSync;
+assert.equal(syncRes.stale, true, 'in-flight palette_get must not overwrite newer local edit');
+assert.deepEqual(localRaceCtrl.palette[0], [0xab, 0xcd, 0xef, 255]);
+
+// Indexed4 daemon cap (16 entries) and Rgba32 empty entries no-op
+const i4Ctrl = new PaletteController({
+  docId: 'doc-i4',
+  transport: async () => ({
+    color_mode: 'Indexed4',
+    entries: Array.from({ length: 16 }, (_, k) => [k * 10, k * 10, k * 10, 255]),
+  }),
+});
+assert.equal((await i4Ctrl.syncFromDaemon()).ok, true);
+assert.equal(i4Ctrl.maxPaletteSize, 16);
+assert.equal(i4Ctrl.addSwatch('#112233').ok, false, 'Indexed4 mode must reject 17th swatch');
+
+const rgbaCtrl = new PaletteController({
+  docId: 'doc-rgba',
+  transport: async () => ({ color_mode: 'Rgba32', entries: [] }),
+});
+const rgbaRes = await rgbaCtrl.syncFromDaemon();
+assert.equal(rgbaRes.ok, true);
+assert.equal(rgbaRes.empty, true);
+assert.equal(rgbaCtrl.palette.length, 16, 'Rgba32 empty entries must preserve local swatches');
+
 console.log(JSON.stringify({ ok: true, ops: OPS, raceSafe: true }));
 """
     proc = _run_node(js, repo_root)

@@ -89,6 +89,7 @@ export class PaletteController {
     this.palette = DEFAULT_PALETTE.map((c) => c.slice());
     this.activeColorIndex = 4; // OwO Brass
     this.secondaryColorIndex = 0;
+    this.maxPaletteSize = MAX_PALETTE_SIZE;
     this._syncGen = 0;
   }
 
@@ -162,6 +163,9 @@ export class PaletteController {
     if (!Number.isInteger(index) || index < 0 || index >= this.palette.length) {
       return { ok: false, error: "palette index out of bounds" };
     }
+    if (this.activeColorIndex === index) {
+      return { ok: true, index, unchanged: true };
+    }
     this.activeColorIndex = index;
     this._emitChange();
     return { ok: true, index };
@@ -170,6 +174,9 @@ export class PaletteController {
   selectSecondary(index) {
     if (!Number.isInteger(index) || index < 0 || index >= this.palette.length) {
       return { ok: false, error: "palette index out of bounds" };
+    }
+    if (this.secondaryColorIndex === index) {
+      return { ok: true, index, unchanged: true };
     }
     this.secondaryColorIndex = index;
     this._emitChange();
@@ -205,23 +212,27 @@ export class PaletteController {
 
     const isSecondary = target === "secondary";
     const setTarget = (idx) => {
+      const prev = isSecondary ? this.secondaryColorIndex : this.activeColorIndex;
       if (isSecondary) {
         this.secondaryColorIndex = idx;
       } else {
         this.activeColorIndex = idx;
       }
+      return prev !== idx;
     };
 
     const exactIdx = this.palette.findIndex(
       (c) => c[0] === rgba[0] && c[1] === rgba[1] && c[2] === rgba[2] && c[3] === rgba[3]
     );
     if (exactIdx !== -1) {
-      setTarget(exactIdx);
-      this._emitChange();
+      if (setTarget(exactIdx)) {
+        this._emitChange();
+      }
       return { ok: true, matched: true, added: false, index: exactIdx };
     }
 
-    if (this.palette.length < MAX_PALETTE_SIZE) {
+    if (this.palette.length < this.maxPaletteSize) {
+      this._syncGen += 1;
       const newIdx = this.palette.length;
       this.palette.push(rgba);
       setTarget(newIdx);
@@ -230,7 +241,7 @@ export class PaletteController {
       return { ok: true, matched: false, added: true, index: newIdx, syncPromise };
     }
 
-    // Palette is at 256-color cap: select nearest Euclidean RGB match without mutating any slot.
+    // Palette is at capacity: select nearest Euclidean RGB match without mutating any slot.
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < this.palette.length; i += 1) {
@@ -244,19 +255,21 @@ export class PaletteController {
         bestIdx = i;
       }
     }
-    setTarget(bestIdx);
-    this._emitChange();
+    if (setTarget(bestIdx)) {
+      this._emitChange();
+    }
     return { ok: true, matched: false, added: false, closest: true, index: bestIdx };
   }
 
   addSwatch(colorInput) {
-    if (this.palette.length >= MAX_PALETTE_SIZE) {
-      return { ok: false, error: `palette at max capacity (${MAX_PALETTE_SIZE})` };
+    if (this.palette.length >= this.maxPaletteSize) {
+      return { ok: false, error: `palette at max capacity (${this.maxPaletteSize})` };
     }
     const rgba = parseColorInput(colorInput);
     if (!rgba) {
       return { ok: false, error: "invalid color" };
     }
+    this._syncGen += 1;
     const index = this.palette.length;
     this.palette.push(rgba);
     this.activeColorIndex = index;
@@ -273,6 +286,7 @@ export class PaletteController {
     if (!rgba) {
       return { ok: false, error: "invalid color" };
     }
+    this._syncGen += 1;
     this.palette[index] = rgba;
     const syncPromise = this._pushPaletteEntry(index, rgba);
     this._emitChange();
@@ -286,6 +300,7 @@ export class PaletteController {
     if (!Number.isInteger(index) || index < 0 || index >= this.palette.length) {
       return { ok: false, error: "palette index out of bounds" };
     }
+    this._syncGen += 1;
     this.palette.splice(index, 1);
     if (this.activeColorIndex > index) {
       this.activeColorIndex -= 1;
@@ -295,12 +310,16 @@ export class PaletteController {
     }
     this._clampIndices();
 
-    // Sync shifted tail slots to daemon
-    const updates = [];
-    for (let i = index; i < this.palette.length; i += 1) {
-      updates.push(this._pushPaletteEntry(i, this.palette[i]));
-    }
-    const syncPromise = Promise.all(updates);
+    // shortcut: owo-pixeld pixel.palette_set only overwrites single entries and cannot truncate the tail;
+    // upgrade to a single pixel.palette_replace RPC when owo-pixeld exposes PixelCommand::SetPalette.
+    const snapshot = this.palette.slice(index).map((c) => c.slice());
+    const syncPromise = (async () => {
+      const results = [];
+      for (let offset = 0; offset < snapshot.length; offset += 1) {
+        results.push(await this._pushPaletteEntry(index + offset, snapshot[offset]));
+      }
+      return results;
+    })();
     this._emitChange();
     return { ok: true, length: this.palette.length, syncPromise };
   }
@@ -317,6 +336,7 @@ export class PaletteController {
       }
       normalized.push(c);
     }
+    this._syncGen += 1;
     this.palette = normalized;
     this._clampIndices();
     this._emitChange();
@@ -342,13 +362,16 @@ export class PaletteController {
       if (!response || response.ok === false || typeof response.error === "string") {
         return { ok: false, error: response?.error || "daemon rejected palette_get", response };
       }
-      const entries = Array.isArray(response.entries)
-        ? response.entries
-        : Array.isArray(response.result?.entries)
-          ? response.result.entries
-          : null;
+      const payload = response.result && typeof response.result === "object" ? response.result : response;
+      const colorMode = typeof payload.color_mode === "string" ? payload.color_mode : null;
+      this.maxPaletteSize = colorMode === "Indexed4" ? 16 : MAX_PALETTE_SIZE;
+
+      const entries = Array.isArray(payload.entries) ? payload.entries : null;
       if (!entries) {
         return { ok: false, error: "palette_get response missing entries array", response };
+      }
+      if (colorMode === "Rgba32" && entries.length === 0) {
+        return { ok: true, mode: "daemon", empty: true, length: this.palette.length, rpc, response };
       }
       const replaced = this.replacePalette(entries);
       if (!replaced.ok) {
