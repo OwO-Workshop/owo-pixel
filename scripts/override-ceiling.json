@@ -1,0 +1,7 @@
+{
+  "max_engine_file_loc": 4659,
+  "max_engine_core_duplications": 3,
+  "max_silent_drop_sites": 8,
+  "max_unrun_verify_scripts": 28,
+  "max_ui_app_js_loc": 3853
+}
