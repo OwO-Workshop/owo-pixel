@@ -67,7 +67,7 @@ pub fn parse_cli_invocation(args: &[String]) -> Result<CliInvocation, DaemonErro
 
     let Some(sub) = subcommand else {
         return Err(DaemonError::InvalidParams(
-            "missing pixel subcommand (try: inspect, read-region, list-presets, render-preview, new, draw, selection-op, layer-op, timeline-op, palette-op, procgen, undo-redo, export, baseline-overwrite, export-outside-workspace, config-write)".into(),
+            "missing pixel subcommand (try: inspect, doc-list, read-region, list-presets, render-preview, layer-list, palette-get, history-list, lock-status, approval-list, new, open, save, resize, close, set-wrap, draw, draw-tool, cel-op, transform-cel, selection-op, layer-op, timeline-op, palette-op, procgen, undo-redo, export, baseline-overwrite, export-outside-workspace, config-write)".into(),
         ));
     };
 
@@ -77,10 +77,8 @@ pub fn parse_cli_invocation(args: &[String]) -> Result<CliInvocation, DaemonErro
         (spec.ctl_command.to_owned(), Some(spec))
     } else {
         match sub.as_str() {
-            "approval-list" | "approval_list" => ("pixel.approval_list".to_owned(), None),
             "approval-confirm" | "approval_confirm" => ("pixel.approval_confirm".to_owned(), None),
             "approval-deny" | "approval_deny" => ("pixel.approval_deny".to_owned(), None),
-            "lock-status" | "lock_status" => ("pixel.lock_status".to_owned(), None),
             "lock-engage" | "lock_engage" => ("pixel.lock_engage".to_owned(), None),
             "lock-release" | "lock_release" => ("pixel.lock_release".to_owned(), None),
             other => {
@@ -156,13 +154,14 @@ fn parse_subcommand_flags(
             "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
             | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
             | "--reason" | "--id" | "--tag" | "--direction" | "--dither" | "--mirror-mode"
-            | "--dither-mode" | "--mode" | "--blend-mode" => {
+            | "--dither-mode" | "--mode" | "--blend-mode" | "--kind" | "--axis" | "--rotation"
+            | "--shape-mode" => {
                 let val = next_val(i, flag)?;
                 let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::String(val.to_owned()));
                 i += 2;
             }
-            "--x" | "--y" => {
+            "--x" | "--y" | "--x0" | "--y0" | "--x1" | "--y1" | "--dx" | "--dy" => {
                 let raw = next_val(i, flag)?;
                 let n: i64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be an integer"))
@@ -177,8 +176,15 @@ fn parse_subcommand_flags(
             | "--h"
             | "--layer-id"
             | "--frame-id"
+            | "--src-frame-id"
+            | "--dst-frame-id"
             | "--frame-index"
             | "--index"
+            | "--from-index"
+            | "--to-index"
+            | "--index-a"
+            | "--index-b"
+            | "--batch-id"
             | "--duration-ms"
             | "--opacity"
             | "--seed"
@@ -203,7 +209,8 @@ fn parse_subcommand_flags(
                 i += 2;
             }
             "--visible" | "--locked" | "--loop" | "--gif-preview" | "--wrap" | "--tile-wrap"
-            | "--contiguous" | "--emit-clut-json" => {
+            | "--contiguous" | "--emit-clut-json" | "--preserve-pixels" | "--wrap-x"
+            | "--wrap-y" | "--pixel-perfect" | "--remap-pixels" => {
                 let raw = next_val(i, flag)?;
                 let b: bool = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be 'true' or 'false'"))
@@ -222,7 +229,8 @@ fn parse_subcommand_flags(
                 );
                 i += 2;
             }
-            "--edits-json" | "--vertices-json" => {
+            "--edits-json" | "--vertices-json" | "--points-json" | "--palette-json"
+            | "--entries-json" | "--mapping-json" | "--pixels-json" => {
                 let raw = next_val(i, flag)?;
                 let parsed = parse_bounded_json_flag(flag, raw)?;
                 if !parsed.is_array() {
@@ -230,12 +238,11 @@ fn parse_subcommand_flags(
                         "{flag} must be a JSON array"
                     )));
                 }
-                let key = if flag == "--vertices-json" {
-                    "vertices"
-                } else {
-                    "edits"
-                };
-                map.insert(key.into(), parsed);
+                let key = flag
+                    .trim_start_matches("--")
+                    .trim_end_matches("-json")
+                    .replace('-', "_");
+                map.insert(key, parsed);
                 i += 2;
             }
             other => {

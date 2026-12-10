@@ -47,6 +47,27 @@ impl ParityToolSpec {
                 }),
                 &["doc_id"],
             ),
+            "doc_list" => obj_schema(json!({}), &[]),
+            "layer_list" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                }),
+                &["doc_id"],
+            ),
+            "palette_get" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                }),
+                &["doc_id"],
+            ),
+            "history_list" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                }),
+                &["doc_id"],
+            ),
+            "lock_status" => obj_schema(json!({}), &[]),
+            "approval_list" => obj_schema(json!({}), &[]),
             "read_region" => obj_schema(
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -77,6 +98,118 @@ impl ParityToolSpec {
                     "approval_token": { "type": "string" }
                 }),
                 &["width", "height"],
+            ),
+            "open" => obj_schema(
+                json!({
+                    "path": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "format": { "type": "string", "enum": ["opix", "aseprite"] },
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["path"],
+            ),
+            "save" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "path": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "path"],
+            ),
+            "resize" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "width": { "type": "integer", "minimum": 8, "maximum": 2048 },
+                    "height": { "type": "integer", "minimum": 8, "maximum": 2048 },
+                    "preserve_pixels": { "type": "boolean" },
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "width", "height"],
+            ),
+            "close" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id"],
+            ),
+            "set_wrap" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "wrap_x": { "type": "boolean" },
+                    "wrap_y": { "type": "boolean" },
+                    "actor": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "wrap_x", "wrap_y"],
+            ),
+            "draw_tool" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "actor": { "type": "string" },
+                    "label": { "type": "string", "maxLength": 128 },
+                    "op": { "type": "string", "enum": ["pencil", "eraser", "line", "rect", "ellipse", "flood_fill"] },
+                    "layer_id": { "type": "integer", "minimum": 1 },
+                    "frame_id": { "type": "integer", "minimum": 1 },
+                    "points": { "type": "array", "minItems": 1, "maxItems": 4096 },
+                    "pixel_perfect": { "type": "boolean" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "x0": { "type": "integer" },
+                    "y0": { "type": "integer" },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "shape_mode": { "type": "string", "enum": ["outline", "filled"] },
+                    "connectivity": { "type": "integer", "enum": [4, 8] },
+                    "tolerance": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "rgba": { "type": "array", "minItems": 4, "maxItems": 4 },
+                    "index": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "mirror_mode": { "type": "string", "enum": ["none", "x", "y", "quad"] },
+                    "dither_mode": { "type": "string", "enum": ["none", "bayer2x2", "bayer4x4", "bayer8x8"] },
+                    "dither_density": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "secondary_rgba": { "type": "array", "minItems": 4, "maxItems": 4 },
+                    "secondary_index": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "op"],
+            ),
+            "cel_op" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "actor": { "type": "string" },
+                    "op": { "type": "string", "enum": ["put", "remove", "link", "unlink", "set_opacity", "trim"] },
+                    "layer_id": { "type": "integer", "minimum": 1 },
+                    "frame_id": { "type": "integer", "minimum": 1 },
+                    "src_frame_id": { "type": "integer", "minimum": 1 },
+                    "dst_frame_id": { "type": "integer", "minimum": 1 },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "w": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "h": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "pixels": { "type": "array", "minItems": 1, "maxItems": 4096 },
+                    "opacity": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "op"],
+            ),
+            "transform_cel" => obj_schema(
+                json!({
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "actor": { "type": "string" },
+                    "op": { "type": "string", "enum": ["flip", "rotate90", "tile_offset"] },
+                    "layer_id": { "type": "integer", "minimum": 1 },
+                    "frame_id": { "type": "integer", "minimum": 1 },
+                    "axis": { "type": "string", "enum": ["horizontal", "vertical"] },
+                    "rotation": { "type": "string", "enum": ["cw90", "ccw90", "rot180"] },
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" },
+                    "approval_token": { "type": "string" }
+                }),
+                &["doc_id", "op"],
             ),
             "draw" => obj_schema(
                 json!({
@@ -123,6 +256,7 @@ impl ParityToolSpec {
                     "actor": { "type": "string" },
                     "op": { "type": "string", "enum": ["add", "remove", "reorder", "set_visible", "set_locked", "set_opacity", "set_blend_mode", "rename"] },
                     "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "kind": { "type": "string", "enum": ["image", "group"] },
                     "layer_id": { "type": "integer", "minimum": 1 },
                     "parent_id": { "type": "integer", "minimum": 1 },
                     "index": { "type": "integer", "minimum": 0 },
@@ -138,13 +272,15 @@ impl ParityToolSpec {
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
-                    "op": { "type": "string", "enum": ["add", "remove", "set_duration", "add_tag", "remove_tag"] },
+                    "op": { "type": "string", "enum": ["add", "insert", "remove", "reorder", "duplicate", "set_duration", "add_tag", "remove_tag"] },
                     "index": { "type": "integer", "minimum": 0 },
+                    "from_index": { "type": "integer", "minimum": 0 },
+                    "to_index": { "type": "integer", "minimum": 0 },
                     "duration_ms": { "type": "integer", "minimum": 1 },
                     "name": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "from_frame": { "type": "integer", "minimum": 0 },
                     "to_frame": { "type": "integer", "minimum": 0 },
-                    "direction": { "type": "string", "enum": ["forward", "reverse", "pingpong"] },
+                    "direction": { "type": "string", "enum": ["forward", "reverse", "ping_pong", "pingpong"] },
                     "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],
@@ -153,11 +289,18 @@ impl ParityToolSpec {
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
+                    "op": { "type": "string", "enum": ["set_entry", "set_palette", "swap", "remap", "quantize"] },
                     "index": { "type": "integer", "minimum": 0, "maximum": 255 },
                     "rgba": { "type": "array", "minItems": 4, "maxItems": 4 },
+                    "entries": { "type": "array", "minItems": 1, "maxItems": 256 },
+                    "index_a": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "index_b": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "remap_pixels": { "type": "boolean" },
+                    "mapping": { "type": "array", "minItems": 1, "maxItems": 256 },
+                    "dither": { "type": "string", "enum": ["none", "bayer2x2", "bayer4x4", "bayer8x8"] },
                     "approval_token": { "type": "string" }
                 }),
-                &["doc_id", "index", "rgba"],
+                &["doc_id"],
             ),
             "procgen" => obj_schema(
                 json!({
@@ -169,6 +312,7 @@ impl ParityToolSpec {
                     "frame_id": { "type": "integer", "minimum": 1 },
                     "dither": { "type": "string", "enum": ["none", "bayer2x2", "bayer4x4", "bayer8x8"] },
                     "clut_bits": { "type": "integer", "enum": [4, 8] },
+                    "palette": { "type": "array", "minItems": 1, "maxItems": 256 },
                     "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "preset", "seed"],
@@ -240,11 +384,107 @@ impl ParityToolSpec {
             _ => obj_schema(json!({}), &[]),
         }
     }
+
+    /// Build a structured non-empty JSON output schema for `owo-ctl` `abilities.get`.
+    #[must_use]
+    pub fn output_schema(&self) -> Map<String, Value> {
+        let props = match self.id {
+            "inspect" => json!({
+                "doc_id": { "type": "string" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "color_mode": { "type": "string" },
+                "revision": { "type": "integer" },
+                "layer_count": { "type": "integer" },
+                "frame_count": { "type": "integer" },
+                "undo_len": { "type": "integer" },
+                "redo_len": { "type": "integer" }
+            }),
+            "doc_list" => json!({
+                "documents": { "type": "array" },
+                "count": { "type": "integer" },
+                "max_open_documents": { "type": "integer" }
+            }),
+            "read_region" => json!({
+                "doc_id": { "type": "string" },
+                "layer_id": { "type": "integer" },
+                "frame_id": { "type": "integer" },
+                "pixels": { "type": "array" },
+                "region_blake3": { "type": "string" }
+            }),
+            "list_presets" => json!({
+                "biomes": { "type": "array" },
+                "clut_presets": { "type": "array" },
+                "buddy_presets": { "type": "array" },
+                "ambient_presets": { "type": "array" }
+            }),
+            "render_preview" => json!({
+                "doc_id": { "type": "string" },
+                "frame_id": { "type": "integer" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "mime_type": { "type": "string" },
+                "png_bytes": { "type": "integer" },
+                "png_blake3": { "type": "string" },
+                "png_base64": { "type": ["string", "null"] }
+            }),
+            "layer_list" => json!({
+                "doc_id": { "type": "string" },
+                "layers": { "type": "array" }
+            }),
+            "palette_get" => json!({
+                "doc_id": { "type": "string" },
+                "color_mode": { "type": "string" },
+                "entries": { "type": "array" }
+            }),
+            "history_list" => json!({
+                "doc_id": { "type": "string" },
+                "revision": { "type": "integer" },
+                "undo": { "type": "array" },
+                "redo": { "type": "array" }
+            }),
+            "lock_status" => json!({
+                "active": { "type": "boolean" },
+                "idle_release_secs": { "type": "integer" }
+            }),
+            "approval_list" => json!({
+                "approvals": { "type": "array" }
+            }),
+            "new" | "open" | "resize" => json!({
+                "doc_id": { "type": "string" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "revision": { "type": "integer" }
+            }),
+            "save" | "export" | "baseline_overwrite" | "export_outside_workspace" => json!({
+                "doc_id": { "type": "string" },
+                "path": { "type": "string" },
+                "revision": { "type": "integer" }
+            }),
+            "close" => json!({
+                "doc_id": { "type": "string" },
+                "closed": { "type": "boolean" },
+                "open_documents": { "type": "integer" }
+            }),
+            "config_write" => json!({
+                "path": { "type": "string" },
+                "after_blake3": { "type": "string" }
+            }),
+            _ => json!({
+                "doc_id": { "type": "string" },
+                "revision": { "type": "integer" }
+            }),
+        };
+        let mut map = Map::new();
+        map.insert("type".into(), Value::String("object".into()));
+        map.insert("properties".into(), props);
+        map
+    }
 }
 
-/// Complete canonical 1:1 CLI <-> MCP parity table for OwO Pixel (`PIX-11`).
+/// Complete canonical 1:1 CLI <-> MCP parity table for OwO Pixel (`PIX-11` / `#45`).
 pub const PARITY_TOOLS: &[ParityToolSpec] = &[
-    // --- Read-Only (4) ---
+    // --- Read-Only (10) ---
     ParityToolSpec {
         id: "inspect",
         cli_subcommand: "inspect",
@@ -253,6 +493,15 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         tier: ToolTier::ReadOnly,
         requires_approval: false,
         description: "Inspect active document metadata, bounds, layers, frames, and history counts.",
+    },
+    ParityToolSpec {
+        id: "doc_list",
+        cli_subcommand: "doc-list",
+        mcp_tool: "owo_pixel_doc_list",
+        ctl_command: "pixel.doc_list",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "List all open pixel documents and remaining document slot capacity.",
     },
     ParityToolSpec {
         id: "read_region",
@@ -279,9 +528,54 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         ctl_command: "pixel.frame_render",
         tier: ToolTier::ReadOnly,
         requires_approval: false,
-        description: "Render a composite frame PNG preview digest and dimensions.",
+        description: "Render a composite frame PNG preview (base64 PNG image + BLAKE3 digest and dimensions).",
     },
-    // --- Workspace Write (8) ---
+    ParityToolSpec {
+        id: "layer_list",
+        cli_subcommand: "layer-list",
+        mcp_tool: "owo_pixel_layer_list",
+        ctl_command: "pixel.layer_list",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "List all layers (including nested group hierarchy) in an active pixel document.",
+    },
+    ParityToolSpec {
+        id: "palette_get",
+        cli_subcommand: "palette-get",
+        mcp_tool: "owo_pixel_palette_get",
+        ctl_command: "pixel.palette_get",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "Return the active CLUT/RGBA palette entries for a document.",
+    },
+    ParityToolSpec {
+        id: "history_list",
+        cli_subcommand: "history-list",
+        mcp_tool: "owo_pixel_history_list",
+        ctl_command: "pixel.history_list",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "List bounded undo/redo batch entries for a document.",
+    },
+    ParityToolSpec {
+        id: "lock_status",
+        cli_subcommand: "lock-status",
+        mcp_tool: "owo_pixel_lock_status",
+        ctl_command: "pixel.lock_status",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "Inspect Instant Human Takeover Lock state (read-only).",
+    },
+    ParityToolSpec {
+        id: "approval_list",
+        cli_subcommand: "approval-list",
+        mcp_tool: "owo_pixel_approval_list",
+        ctl_command: "pixel.approval_list",
+        tier: ToolTier::ReadOnly,
+        requires_approval: false,
+        description: "List staged Pillar 5 Micro-Approval Cards (read-only, tokens redacted).",
+    },
+    // --- Workspace Write (17) ---
     ParityToolSpec {
         id: "new",
         cli_subcommand: "new",
@@ -292,6 +586,51 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         description: "Create a new bounded pixel document.",
     },
     ParityToolSpec {
+        id: "open",
+        cli_subcommand: "open",
+        mcp_tool: "owo_pixel_open",
+        ctl_command: "pixel.doc_open",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Open or import a confined workspace .opix or .aseprite file into an active document session.",
+    },
+    ParityToolSpec {
+        id: "save",
+        cli_subcommand: "save",
+        mcp_tool: "owo_pixel_save",
+        ctl_command: "pixel.doc_save",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Atomically save an active document to a confined workspace .opix path.",
+    },
+    ParityToolSpec {
+        id: "resize",
+        cli_subcommand: "resize",
+        mcp_tool: "owo_pixel_resize",
+        ctl_command: "pixel.doc_resize",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Resize an active document to deterministic integer dimensions (preserving pixels when requested).",
+    },
+    ParityToolSpec {
+        id: "close",
+        cli_subcommand: "close",
+        mcp_tool: "owo_pixel_close",
+        ctl_command: "pixel.doc_close",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Close an open document and release its daemon slot.",
+    },
+    ParityToolSpec {
+        id: "set_wrap",
+        cli_subcommand: "set-wrap",
+        mcp_tool: "owo_pixel_set_wrap",
+        ctl_command: "pixel.set_wrap",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Configure toroidal wrap_x / wrap_y flags on an active document.",
+    },
+    ParityToolSpec {
         id: "draw",
         cli_subcommand: "draw",
         mcp_tool: "owo_pixel_draw",
@@ -299,6 +638,33 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         tier: ToolTier::WorkspaceWrite,
         requires_approval: false,
         description: "Apply an atomic actor-attributed paint batch with optional symmetry, Bayer dither, tile-wrap, and selection clipping.",
+    },
+    ParityToolSpec {
+        id: "draw_tool",
+        cli_subcommand: "draw-tool",
+        mcp_tool: "owo_pixel_draw_tool",
+        ctl_command: "pixel.draw_tool",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Run deterministic drawing primitives (pencil, eraser, line, rect, ellipse, flood_fill) with symmetry, dither, and selection clipping.",
+    },
+    ParityToolSpec {
+        id: "cel_op",
+        cli_subcommand: "cel-op",
+        mcp_tool: "owo_pixel_cel_op",
+        ctl_command: "pixel.cel_op",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Put, remove, link, unlink, trim, or adjust opacity on a layer/frame cel.",
+    },
+    ParityToolSpec {
+        id: "transform_cel",
+        cli_subcommand: "transform-cel",
+        mcp_tool: "owo_pixel_transform_cel",
+        ctl_command: "pixel.transform_cel",
+        tier: ToolTier::WorkspaceWrite,
+        requires_approval: false,
+        description: "Apply lossless integer cel transforms (flip, rotate90, tile_offset) clipped to any active selection.",
     },
     ParityToolSpec {
         id: "selection_op",

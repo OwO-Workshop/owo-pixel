@@ -5,22 +5,23 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
-    ActorId, BayerMatrix as CoreBayerMatrix, BlendMode, CanvasSize, ColorMode, CommandBus,
-    Connectivity, DirtyRect, Document, FrameId, Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM,
-    MirrorMode, PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue,
-    Rgba8, Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
+    ActorId, BayerMatrix as CoreBayerMatrix, BlendMode, BrushFill, CanvasSize, ColorMode,
+    CommandBus, Connectivity, DirtyRect, Document, FlipAxis, FrameId, Indexed4Buffer,
+    Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM, MirrorMode, Palette, PixelBuffer,
+    PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8, Rgba32Buffer, Rotate90,
+    SelectionMask, SelectionOp, ShapeFillMode, TagDirection, ToolOptions,
 };
 use owo_pixel_io::{
-    AsepriteJsonOptions, ClutExportOptions, GifExportOptions, GifLoopCount,
+    AsepriteDecodeLimits, AsepriteJsonOptions, ClutExportOptions, GifExportOptions, GifLoopCount,
     OWO_BUDDY_FRAMES_PER_POSE, OWO_BUDDY_LOGICAL_SIZE, OWO_BUDDY_MAX_COLORS_PER_FRAME,
     OWO_BUDDY_POSE_COUNT, OWO_MUX_AMBIENT_DEFAULT_FPS, OpixDecodeLimits, OpixMetadata,
     OwoBuddyOptions, OwoMuxAmbientOptions, SpriteSheetLayout, encode_document, encode_frame_png,
     encode_opix, encode_owo_engine_clut, export_aseprite_spritesheet_atomic, export_gif_atomic,
     export_owo_buddy_atomic, export_owo_engine_clut_atomic, export_owo_mux_ambient_atomic,
-    export_png_atomic, export_spritesheet_png_atomic, load_opix, save_aseprite_atomic,
-    save_opix_atomic, write_atomic,
+    export_png_atomic, export_spritesheet_png_atomic, load_aseprite, load_opix,
+    save_aseprite_atomic, save_opix_atomic, write_atomic,
 };
-use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset};
+use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset, generate_preset_with_palette};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -51,6 +52,8 @@ pub const MAX_LASSO_VERTICES: usize = 4_096;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
 /// Maximum UTF-8 byte length for user-supplied batch labels and takeover reasons.
 pub const MAX_LABEL_OR_REASON_BYTES: usize = 128;
+/// Maximum inline base64 PNG bytes returned by `pixel.frame_render` (leaves headroom under the `256 KiB` RPC cap).
+pub const MAX_INLINE_PREVIEW_B64_BYTES: usize = 180 * 1024;
 
 /// JSON-serializable dirty rectangle for `owo ui pixel` Canvas2D live mirroring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,9 +234,12 @@ impl PixelEngine {
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
         match command {
             "pixel.doc_create" => self.cmd_doc_create(args, now_ms),
+            "pixel.doc_list" => self.cmd_doc_list(),
             "pixel.doc_open" => self.cmd_doc_open(args, now_ms),
             "pixel.doc_save" => self.cmd_doc_save(args, now_ms),
             "pixel.doc_resize" => self.cmd_doc_resize(args, now_ms),
+            "pixel.doc_close" => self.cmd_doc_close(args, now_ms),
+            "pixel.set_wrap" => self.cmd_set_wrap(args, now_ms),
             "pixel.doc_inspect" => self.cmd_doc_inspect(args),
             "pixel.layer_list" => self.cmd_layer_list(args),
             "pixel.palette_get" => self.cmd_palette_get(args),
@@ -252,6 +258,9 @@ impl PixelEngine {
             "pixel.lock_engage" => self.cmd_lock_engage(args, now_ms),
             "pixel.lock_release" => self.cmd_lock_release(args, now_ms),
             "pixel.paint_batch" => self.cmd_paint_batch(args, now_ms),
+            "pixel.draw_tool" => self.cmd_draw_tool(args, now_ms),
+            "pixel.cel_op" => self.cmd_cel_op(args, now_ms),
+            "pixel.transform_cel" => self.cmd_transform_cel(args, now_ms),
             "pixel.selection_op" => self.cmd_selection_op(args, now_ms),
             "pixel.layer_mutate" => self.cmd_layer_mutate(args, now_ms),
             "pixel.frame_mutate" => self.cmd_frame_mutate(args, now_ms),
@@ -442,6 +451,98 @@ impl PixelEngine {
         ))
     }
 
+    fn cmd_doc_list(&self) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let documents: Vec<Value> = self
+            .docs
+            .iter()
+            .map(|(doc_id, bus)| {
+                let doc = bus.doc();
+                json!({
+                    "doc_id": doc_id,
+                    "width": doc.size().width(),
+                    "height": doc.size().height(),
+                    "color_mode": format_color_mode(doc.color_mode()),
+                    "revision": bus.revision(),
+                    "layer_count": doc.layer_count(),
+                    "frame_count": doc.frames().len(),
+                })
+            })
+            .collect();
+        Ok((
+            json!({
+                "documents": documents,
+                "count": self.docs.len(),
+                "max_open_documents": MAX_OPEN_DOCUMENTS,
+            }),
+            Vec::new(),
+        ))
+    }
+
+    fn cmd_doc_close(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let bus = self
+            .docs
+            .remove(&doc_id)
+            .ok_or_else(|| DaemonError::DocumentNotFound(doc_id.clone()))?;
+        self.selections.remove(&doc_id);
+        self.resize_undo.remove(&doc_id);
+        self.resize_redo.remove(&doc_id);
+        let revision = bus.revision();
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: None,
+            layer_id: None,
+            frame_id: None,
+            kind: "doc_closed".to_owned(),
+            label: Some("doc_close".to_owned()),
+            takeover_active: None,
+        };
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "closed": true,
+                "open_documents": self.docs.len(),
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_set_wrap(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let wrap_x = req_bool(args, "wrap_x")?;
+        let wrap_y = req_bool(args, "wrap_y")?;
+        let bus = self.get_doc_mut(&doc_id)?;
+        let ev = bus.execute(actor, None, PixelCommand::SetWrap { wrap_x, wrap_y })?;
+        let revision = bus.revision();
+        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some("set_wrap".into()));
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "wrap_x": wrap_x,
+                "wrap_y": wrap_y,
+                "revision": revision,
+            }),
+            vec![notif],
+        ))
+    }
+
     fn cmd_doc_inspect(
         &self,
         args: &Map<String, Value>,
@@ -473,25 +574,8 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?;
         let bus = self.get_doc(doc_id)?;
         let doc = bus.doc();
-        let layers: Vec<Value> = doc
-            .root_layers()
-            .iter()
-            .filter_map(|id| doc.layer(*id))
-            .map(|layer| {
-                json!({
-                    "id": layer.id().0,
-                    "name": layer.name(),
-                    "kind": match layer.kind() {
-                        LayerKind::Image => "image",
-                        LayerKind::Group => "group",
-                    },
-                    "visible": layer.visible(),
-                    "locked": layer.locked(),
-                    "opacity": layer.opacity(),
-                    "blend_mode": format_blend_mode(layer.blend_mode()),
-                })
-            })
-            .collect();
+        let mut layers = Vec::with_capacity(doc.layer_count());
+        collect_layers_recursive(doc, doc.root_layers(), None, &mut layers);
         Ok((json!({ "doc_id": doc_id, "layers": layers }), Vec::new()))
     }
 
@@ -531,14 +615,23 @@ impl PixelEngine {
         })?;
         let png = encode_frame_png(doc, frame_index)?;
         let png_blake3 = blake3::hash(&png).to_hex().to_string();
+        let encoded_len = png.len().div_ceil(3).saturating_mul(4);
+        let (png_base64, omitted_reason) = if encoded_len <= MAX_INLINE_PREVIEW_B64_BYTES {
+            (Value::String(encode_base64_std(&png)), Value::Null)
+        } else {
+            (Value::Null, Value::String("exceeds_rpc_frame_cap".into()))
+        };
         Ok((
             json!({
                 "doc_id": doc_id,
                 "frame_id": frame.id.0,
                 "width": doc.size().width(),
                 "height": doc.size().height(),
+                "mime_type": "image/png",
                 "png_bytes": png.len(),
                 "png_blake3": png_blake3,
+                "png_base64": png_base64,
+                "png_omitted_reason": omitted_reason,
             }),
             Vec::new(),
         ))
@@ -830,6 +923,381 @@ impl PixelEngine {
         ))
     }
 
+    fn cmd_draw_tool(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let op = req_str(args, "op")?;
+        let label = optional_bounded_str(args, "label", &format!("draw_tool.{op}"))?;
+        let (default_layer, default_frame, color_mode) = {
+            let doc = self.get_doc(&doc_id)?.doc();
+            (
+                doc.root_layers().first().copied().map_or(1, |id| id.0),
+                doc.frames().first().map_or(1, |f| f.id.0),
+                doc.color_mode(),
+            )
+        };
+        let layer_id = LayerId(req_u32_default(args, "layer_id", default_layer)?);
+        let frame_id = FrameId(req_u32_default(args, "frame_id", default_frame)?);
+        let mirror = parse_mirror_mode(args)?;
+        let selection = self
+            .selections
+            .get(&doc_id)
+            .filter(|m| !m.is_empty())
+            .cloned();
+        let options = ToolOptions { mirror, selection };
+
+        let cmd = match op {
+            "pencil" => {
+                let points = parse_points_array(args, "points")?;
+                let pixel_perfect = args
+                    .get("pixel_perfect")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let fill = parse_brush_fill(args, color_mode)?;
+                PixelCommand::DrawPencil {
+                    layer_id,
+                    frame_id,
+                    points,
+                    pixel_perfect,
+                    fill,
+                    options,
+                }
+            }
+            "eraser" => {
+                let points = parse_points_array(args, "points")?;
+                let pixel_perfect = args
+                    .get("pixel_perfect")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                PixelCommand::DrawEraser {
+                    layer_id,
+                    frame_id,
+                    points,
+                    pixel_perfect,
+                    options,
+                }
+            }
+            "line" => {
+                let fill = parse_brush_fill(args, color_mode)?;
+                PixelCommand::DrawLine {
+                    layer_id,
+                    frame_id,
+                    x0: req_i32(args, "x0")?,
+                    y0: req_i32(args, "y0")?,
+                    x1: req_i32(args, "x1")?,
+                    y1: req_i32(args, "y1")?,
+                    fill,
+                    options,
+                }
+            }
+            "rect" => {
+                let fill = parse_brush_fill(args, color_mode)?;
+                let mode = parse_shape_fill_mode(args)?;
+                PixelCommand::DrawRect {
+                    layer_id,
+                    frame_id,
+                    x0: req_i32(args, "x0")?,
+                    y0: req_i32(args, "y0")?,
+                    x1: req_i32(args, "x1")?,
+                    y1: req_i32(args, "y1")?,
+                    mode,
+                    fill,
+                    options,
+                }
+            }
+            "ellipse" => {
+                let fill = parse_brush_fill(args, color_mode)?;
+                let mode = parse_shape_fill_mode(args)?;
+                PixelCommand::DrawEllipse {
+                    layer_id,
+                    frame_id,
+                    x0: req_i32(args, "x0")?,
+                    y0: req_i32(args, "y0")?,
+                    x1: req_i32(args, "x1")?,
+                    y1: req_i32(args, "y1")?,
+                    mode,
+                    fill,
+                    options,
+                }
+            }
+            "flood_fill" => {
+                let fill = parse_brush_fill(args, color_mode)?;
+                let connectivity = match args.get("connectivity") {
+                    None => Connectivity::Four,
+                    Some(v) => match v.as_u64() {
+                        Some(4) => Connectivity::Four,
+                        Some(8) => Connectivity::Eight,
+                        _ => {
+                            return Err(DaemonError::InvalidParams(
+                                "connectivity must be 4 or 8".into(),
+                            ));
+                        }
+                    },
+                };
+                let tolerance = match args.get("tolerance") {
+                    None => 0u8,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            DaemonError::InvalidParams(
+                                "tolerance must be an integer 0..=255".into(),
+                            )
+                        })?,
+                };
+                PixelCommand::FloodFill {
+                    layer_id,
+                    frame_id,
+                    x: req_i32(args, "x")?,
+                    y: req_i32(args, "y")?,
+                    connectivity,
+                    tolerance,
+                    fill,
+                    options,
+                }
+            }
+            other => {
+                return Err(DaemonError::InvalidParams(format!(
+                    "unknown draw_tool op '{other}' (expected pencil, eraser, line, rect, ellipse, or flood_fill)"
+                )));
+            }
+        };
+
+        let bus = self.get_doc_mut(&doc_id)?;
+        let (batch_id, _) = bus.begin_batch(actor.clone(), label.clone())?;
+        let apply_res = bus.execute(actor.clone(), Some(batch_id), cmd);
+        let commit_ev = match apply_res {
+            Ok(_) => bus.commit_batch(actor.clone(), batch_id)?,
+            Err(err) => {
+                let _ = bus.abort_batch(actor, batch_id);
+                return Err(DaemonError::Core(err));
+            }
+        };
+        let revision = bus.revision();
+        let dirty = commit_ev.dirty_rect.map(DirtyRectJson::from);
+        let notif = self.build_event_notif(
+            &doc_id,
+            &commit_ev,
+            Some(layer_id.0),
+            Some(frame_id.0),
+            Some(label),
+        );
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "op": op,
+                "batch_id": batch_id.0,
+                "revision": revision,
+                "dirty_rect": dirty,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_cel_op(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let op = req_str(args, "op")?;
+        let (default_layer, default_frame, color_mode) = {
+            let doc = self.get_doc(&doc_id)?.doc();
+            (
+                doc.root_layers().first().copied().map_or(1, |id| id.0),
+                doc.frames().first().map_or(1, |f| f.id.0),
+                doc.color_mode(),
+            )
+        };
+        let layer_id = LayerId(req_u32_default(args, "layer_id", default_layer)?);
+        let frame_id = FrameId(req_u32_default(args, "frame_id", default_frame)?);
+
+        let cmd = match op {
+            "put" => {
+                let x = args.get("x").and_then(Value::as_i64).unwrap_or(0);
+                let y = args.get("y").and_then(Value::as_i64).unwrap_or(0);
+                let x = i32::try_from(x)
+                    .map_err(|_| DaemonError::InvalidParams("x out of i32 range".into()))?;
+                let y = i32::try_from(y)
+                    .map_err(|_| DaemonError::InvalidParams("y out of i32 range".into()))?;
+                let w = req_u16(args, "w")?;
+                let h = req_u16(args, "h")?;
+                if w == 0 || h == 0 || w > MAX_READ_REGION_DIM || h > MAX_READ_REGION_DIM {
+                    return Err(DaemonError::LimitExceeded {
+                        kind: "cel_put_dim",
+                        limit: usize::from(MAX_READ_REGION_DIM),
+                        requested: usize::from(w.max(h)),
+                    });
+                }
+                let raw_pixels = args
+                    .get("pixels")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams("cel_op put requires 'pixels' array".into())
+                    })?;
+                let expected_len = usize::from(w) * usize::from(h);
+                if raw_pixels.len() != expected_len {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "cel_op put expected {expected_len} pixels for {w}x{h}, got {}",
+                        raw_pixels.len()
+                    )));
+                }
+                let buffer = build_cel_buffer_from_json(w, h, color_mode, raw_pixels)?;
+                PixelCommand::PutCel {
+                    layer_id,
+                    frame_id,
+                    x,
+                    y,
+                    buffer,
+                }
+            }
+            "remove" => PixelCommand::RemoveCel { layer_id, frame_id },
+            "link" => PixelCommand::LinkCel {
+                layer_id,
+                src_frame_id: FrameId(req_u32(args, "src_frame_id")?),
+                dst_frame_id: FrameId(req_u32(args, "dst_frame_id")?),
+            },
+            "unlink" => PixelCommand::UnlinkCel { layer_id, frame_id },
+            "set_opacity" => PixelCommand::SetCelOpacity {
+                layer_id,
+                frame_id,
+                opacity: req_u8(args, "opacity")?,
+            },
+            "trim" => PixelCommand::TrimCel { layer_id, frame_id },
+            other => {
+                return Err(DaemonError::InvalidParams(format!(
+                    "unknown cel_op '{other}' (expected put, remove, link, unlink, set_opacity, or trim)"
+                )));
+            }
+        };
+
+        let bus = self.get_doc_mut(&doc_id)?;
+        let ev = bus.execute(actor, None, cmd)?;
+        let revision = bus.revision();
+        let notif = self.build_event_notif(
+            &doc_id,
+            &ev,
+            Some(layer_id.0),
+            Some(frame_id.0),
+            Some(format!("cel.{op}")),
+        );
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "op": op,
+                "layer_id": layer_id.0,
+                "frame_id": frame_id.0,
+                "revision": revision,
+                "dirty_rect": ev.dirty_rect.map(DirtyRectJson::from),
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_transform_cel(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let op = req_str(args, "op")?;
+        let (default_layer, default_frame) = {
+            let doc = self.get_doc(&doc_id)?.doc();
+            (
+                doc.root_layers().first().copied().map_or(1, |id| id.0),
+                doc.frames().first().map_or(1, |f| f.id.0),
+            )
+        };
+        let layer_id = LayerId(req_u32_default(args, "layer_id", default_layer)?);
+        let frame_id = FrameId(req_u32_default(args, "frame_id", default_frame)?);
+        let selection = self
+            .selections
+            .get(&doc_id)
+            .filter(|m| !m.is_empty())
+            .cloned();
+
+        let cmd = match op {
+            "flip" => {
+                let axis = match req_str(args, "axis")? {
+                    "horizontal" => FlipAxis::Horizontal,
+                    "vertical" => FlipAxis::Vertical,
+                    other => {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "invalid flip axis '{other}' (expected 'horizontal' or 'vertical')"
+                        )));
+                    }
+                };
+                PixelCommand::FlipCel {
+                    layer_id,
+                    frame_id,
+                    axis,
+                    selection,
+                }
+            }
+            "rotate90" => {
+                let rotation = match req_str(args, "rotation")? {
+                    "cw90" => Rotate90::Cw90,
+                    "ccw90" => Rotate90::Ccw90,
+                    "rot180" => Rotate90::Rot180,
+                    other => {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "invalid rotation '{other}' (expected 'cw90', 'ccw90', or 'rot180')"
+                        )));
+                    }
+                };
+                PixelCommand::RotateCel90 {
+                    layer_id,
+                    frame_id,
+                    rotation,
+                    selection,
+                }
+            }
+            "tile_offset" => PixelCommand::TileOffsetCel {
+                layer_id,
+                frame_id,
+                dx: req_i32(args, "dx")?,
+                dy: req_i32(args, "dy")?,
+                selection,
+            },
+            other => {
+                return Err(DaemonError::InvalidParams(format!(
+                    "unknown transform_cel op '{other}' (expected flip, rotate90, or tile_offset)"
+                )));
+            }
+        };
+
+        let bus = self.get_doc_mut(&doc_id)?;
+        let ev = bus.execute(actor, None, cmd)?;
+        let revision = bus.revision();
+        let notif = self.build_event_notif(
+            &doc_id,
+            &ev,
+            Some(layer_id.0),
+            Some(frame_id.0),
+            Some(format!("transform.{op}")),
+        );
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "op": op,
+                "layer_id": layer_id.0,
+                "frame_id": frame_id.0,
+                "revision": revision,
+                "dirty_rect": ev.dirty_rect.map(DirtyRectJson::from),
+            }),
+            vec![notif],
+        ))
+    }
+
     fn cmd_selection_op(
         &mut self,
         args: &Map<String, Value>,
@@ -1010,6 +1478,15 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let op = req_str(args, "op")?;
 
+        let existing_layer_ids: std::collections::BTreeSet<u32> = if op == "add" {
+            let doc = self.get_doc(&doc_id)?.doc();
+            let mut ids = std::collections::BTreeSet::new();
+            collect_layer_ids_recursive(doc, doc.root_layers(), &mut ids);
+            ids
+        } else {
+            std::collections::BTreeSet::new()
+        };
+
         let cmd = match op {
             "add" => {
                 let name = args
@@ -1017,11 +1494,25 @@ impl PixelEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("Layer")
                     .to_owned();
-                PixelCommand::AddLayer {
-                    name,
-                    kind: LayerKind::Image,
-                    parent: None,
-                }
+                let kind = match args.get("kind") {
+                    None => LayerKind::Image,
+                    Some(Value::String(s)) => match s.as_str() {
+                        "image" => LayerKind::Image,
+                        "group" => LayerKind::Group,
+                        other => {
+                            return Err(DaemonError::InvalidParams(format!(
+                                "invalid layer kind '{other}' (expected 'image' or 'group')"
+                            )));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams(
+                            "kind must be 'image' or 'group'".into(),
+                        ));
+                    }
+                };
+                let parent = parse_optional_parent_id(args)?;
+                PixelCommand::AddLayer { name, kind, parent }
             }
             "remove" => PixelCommand::RemoveLayer {
                 layer_id: LayerId(req_u32(args, "layer_id")?),
@@ -1029,21 +1520,7 @@ impl PixelEngine {
             "reorder" => {
                 let layer_id = LayerId(req_u32(args, "layer_id")?);
                 let index = req_u32(args, "index")? as usize;
-                let new_parent = match args.get("parent_id") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => {
-                        let raw = v
-                            .as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .filter(|&n| n >= 1)
-                            .ok_or_else(|| {
-                                DaemonError::InvalidParams(
-                                    "parent_id must be a positive integer".into(),
-                                )
-                            })?;
-                        Some(LayerId(raw))
-                    }
-                };
+                let new_parent = parse_optional_parent_id(args)?;
                 PixelCommand::ReorderLayer {
                     layer_id,
                     new_parent,
@@ -1081,16 +1558,30 @@ impl PixelEngine {
         let ev = bus.execute(actor, None, cmd)?;
         let revision = bus.revision();
         let layer_count = bus.doc().layer_count();
-        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some(format!("layer.{op}")));
+        let created_layer_id = if op == "add" {
+            let mut after = std::collections::BTreeSet::new();
+            collect_layer_ids_recursive(bus.doc(), bus.doc().root_layers(), &mut after);
+            after.difference(&existing_layer_ids).next().copied()
+        } else {
+            None
+        };
+        let notif = self.build_event_notif(
+            &doc_id,
+            &ev,
+            created_layer_id,
+            None,
+            Some(format!("layer.{op}")),
+        );
 
-        Ok((
-            json!({
-                "doc_id": doc_id,
-                "revision": revision,
-                "layer_count": layer_count,
-            }),
-            vec![notif],
-        ))
+        let mut out = json!({
+            "doc_id": doc_id,
+            "revision": revision,
+            "layer_count": layer_count,
+        });
+        if let Some(lid) = created_layer_id {
+            out["layer_id"] = Value::from(lid);
+        }
+        Ok((out, vec![notif]))
     }
 
     fn cmd_frame_mutate(
@@ -1103,12 +1594,107 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let op = req_str(args, "op")?;
 
+        if op == "duplicate" {
+            let src_index = req_u32(args, "index")? as usize;
+            let (src_frame_id, duration_ms, cels_to_copy) = {
+                let doc = self.get_doc(&doc_id)?.doc();
+                let src_frame = doc.frames().get(src_index).ok_or_else(|| {
+                    DaemonError::InvalidParams(format!("frame index {src_index} out of bounds"))
+                })?;
+                let mut image_layers = Vec::new();
+                collect_image_layer_ids_recursive(doc, doc.root_layers(), &mut image_layers);
+                let mut cels = Vec::new();
+                for lid in image_layers {
+                    if let Some(cel) = doc.cel(lid, src_frame.id)
+                        && let Some(buf) = doc.cel_buffer(cel.data_id)
+                    {
+                        cels.push((lid, cel.x, cel.y, cel.opacity, buf.clone()));
+                    }
+                }
+                (src_frame.id, src_frame.duration_ms, cels)
+            };
+            let insert_at = src_index + 1;
+            let bus = self.get_doc_mut(&doc_id)?;
+            let (batch_id, _) = bus.begin_batch(actor.clone(), "frame.duplicate")?;
+            let apply_res = (|| -> Result<FrameId, owo_pixel_core::CoreError> {
+                bus.execute(
+                    actor.clone(),
+                    Some(batch_id),
+                    PixelCommand::InsertFrame {
+                        index: insert_at,
+                        duration_ms,
+                    },
+                )?;
+                let new_frame_id = bus.doc().frame_id(insert_at)?;
+                for (lid, cx, cy, opacity, buf) in cels_to_copy {
+                    bus.execute(
+                        actor.clone(),
+                        Some(batch_id),
+                        PixelCommand::PutCel {
+                            layer_id: lid,
+                            frame_id: new_frame_id,
+                            x: cx,
+                            y: cy,
+                            buffer: buf,
+                        },
+                    )?;
+                    if opacity != 255 {
+                        bus.execute(
+                            actor.clone(),
+                            Some(batch_id),
+                            PixelCommand::SetCelOpacity {
+                                layer_id: lid,
+                                frame_id: new_frame_id,
+                                opacity,
+                            },
+                        )?;
+                    }
+                }
+                Ok(new_frame_id)
+            })();
+            let (new_frame_id, commit_ev) = match apply_res {
+                Ok(fid) => (fid, bus.commit_batch(actor.clone(), batch_id)?),
+                Err(err) => {
+                    let _ = bus.abort_batch(actor, batch_id);
+                    return Err(DaemonError::Core(err));
+                }
+            };
+            let revision = bus.revision();
+            let frame_count = bus.doc().frames().len();
+            let notif = self.build_event_notif(
+                &doc_id,
+                &commit_ev,
+                None,
+                Some(new_frame_id.0),
+                Some("frame.duplicate".into()),
+            );
+            return Ok((
+                json!({
+                    "doc_id": doc_id,
+                    "src_frame_id": src_frame_id.0,
+                    "frame_id": new_frame_id.0,
+                    "index": insert_at,
+                    "revision": revision,
+                    "frame_count": frame_count,
+                }),
+                vec![notif],
+            ));
+        }
+
         let cmd = match op {
             "add" => PixelCommand::AddFrame {
                 duration_ms: req_u32_default(args, "duration_ms", 100)?,
             },
+            "insert" => PixelCommand::InsertFrame {
+                index: req_u32(args, "index")? as usize,
+                duration_ms: req_u32_default(args, "duration_ms", 100)?,
+            },
             "remove" => PixelCommand::RemoveFrame {
                 index: req_u32(args, "index")? as usize,
+            },
+            "reorder" => PixelCommand::ReorderFrame {
+                from_index: req_u32(args, "from_index")? as usize,
+                to_index: req_u32(args, "to_index")? as usize,
             },
             "set_duration" => PixelCommand::SetFrameDuration {
                 index: req_u32(args, "index")? as usize,
@@ -1130,10 +1716,10 @@ impl PixelEngine {
                 let direction = match dir_str {
                     "forward" => TagDirection::Forward,
                     "reverse" => TagDirection::Reverse,
-                    "pingpong" => TagDirection::PingPong,
+                    "ping_pong" | "pingpong" => TagDirection::PingPong,
                     other => {
                         return Err(DaemonError::InvalidParams(format!(
-                            "invalid tag direction '{other}' (expected 'forward', 'reverse', or 'pingpong')"
+                            "invalid tag direction '{other}' (expected 'forward', 'reverse', 'ping_pong', or 'pingpong')"
                         )));
                     }
                 };
@@ -1178,18 +1764,104 @@ impl PixelEngine {
         let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
-        let index = req_u8(args, "index")?;
-        let color = parse_rgba_field(args, "rgba")?;
+        let op = args
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("set_entry");
+
+        let doc_mode = self.get_doc(&doc_id)?.doc().color_mode();
+        let (cmd, extra) = match op {
+            "set_entry" => {
+                let index = req_u8(args, "index")?;
+                let color = parse_rgba_field(args, "rgba")?;
+                (
+                    PixelCommand::SetPaletteEntry { index, color },
+                    Some(("index", Value::from(index))),
+                )
+            }
+            "set_palette" => {
+                let palette = parse_palette_field(args, "entries", doc_mode)?;
+                let len = palette.entries().len();
+                (
+                    PixelCommand::SetPalette { palette },
+                    Some(("palette_len", Value::from(len))),
+                )
+            }
+            "swap" => {
+                let index_a = req_u8(args, "index_a")?;
+                let index_b = req_u8(args, "index_b")?;
+                let remap_pixels = args
+                    .get("remap_pixels")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    PixelCommand::PaletteSwap {
+                        index_a,
+                        index_b,
+                        remap_pixels,
+                    },
+                    None,
+                )
+            }
+            "remap" => {
+                let raw = args
+                    .get("mapping")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams("palette remap requires 'mapping' array".into())
+                    })?;
+                if raw.is_empty() || raw.len() > 256 {
+                    return Err(DaemonError::InvalidParams(
+                        "palette mapping must contain 1..=256 indices".into(),
+                    ));
+                }
+                let mut mapping = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let idx = item
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            DaemonError::InvalidParams(
+                                "mapping entries must be integers in 0..=255".into(),
+                            )
+                        })?;
+                    mapping.push(idx);
+                }
+                (PixelCommand::PaletteRemap { mapping }, None)
+            }
+            "quantize" => {
+                let target_palette = parse_palette_field(args, "entries", doc_mode)?;
+                let dither = parse_optional_core_bayer(args, "dither")?;
+                let len = target_palette.entries().len();
+                (
+                    PixelCommand::PaletteQuantize {
+                        target_palette,
+                        dither,
+                    },
+                    Some(("palette_len", Value::from(len))),
+                )
+            }
+            other => {
+                return Err(DaemonError::InvalidParams(format!(
+                    "unknown palette_op '{other}' (expected set_entry, set_palette, swap, remap, or quantize)"
+                )));
+            }
+        };
 
         let bus = self.get_doc_mut(&doc_id)?;
-        let ev = bus.execute(actor, None, PixelCommand::SetPaletteEntry { index, color })?;
+        let ev = bus.execute(actor, None, cmd)?;
         let revision = bus.revision();
-        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some("palette_set".into()));
+        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some(format!("palette.{op}")));
 
-        Ok((
-            json!({ "doc_id": doc_id, "revision": revision, "index": index }),
-            vec![notif],
-        ))
+        let mut out = json!({
+            "doc_id": doc_id,
+            "op": op,
+            "revision": revision,
+        });
+        if let Some((k, v)) = extra {
+            out[k] = v;
+        }
+        Ok((out, vec![notif]))
     }
 
     fn cmd_noise_generate(
@@ -1255,7 +1927,20 @@ impl PixelEngine {
                 }
             },
         };
-        let generated = generate_preset(preset, seed, width, height, gen_mode, dither)?;
+        let generated = if args.contains_key("palette") {
+            let custom_palette = parse_palette_field(args, "palette", gen_mode)?;
+            generate_preset_with_palette(
+                preset,
+                seed,
+                width,
+                height,
+                gen_mode,
+                &custom_palette,
+                dither,
+            )?
+        } else {
+            generate_preset(preset, seed, width, height, gen_mode, dither)?
+        };
         let mut cel_buffer =
             adapt_generated_buffer(generated.buffer, &generated.palette, doc_mode)?;
         if let Some(mask) = self
@@ -1639,11 +2324,49 @@ impl PixelEngine {
         let (confined_root, resolved) =
             resolve_workspace_path(&self.allowed_roots, Path::new(raw_path))?;
         let doc_limits = self.config.document_limits()?;
-        let decode_limits = OpixDecodeLimits {
-            document: doc_limits,
-            ..OpixDecodeLimits::default()
+        let explicit_format = match args.get("format") {
+            None => None,
+            Some(Value::String(s)) => match s.as_str() {
+                "opix" | "aseprite" => Some(s.as_str()),
+                other => {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "unsupported doc_open format '{other}' (expected 'opix' or 'aseprite')"
+                    )));
+                }
+            },
+            Some(_) => {
+                return Err(DaemonError::InvalidParams(
+                    "format must be 'opix' or 'aseprite'".into(),
+                ));
+            }
         };
-        let project = load_opix(&resolved, &decode_limits, Some(&confined_root))?;
+        let detected_format = explicit_format.unwrap_or_else(|| {
+            match resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("aseprite" | "ase") => "aseprite",
+                _ => "opix",
+            }
+        });
+        let doc = match detected_format {
+            "aseprite" => {
+                let ase_limits = AsepriteDecodeLimits {
+                    document: doc_limits,
+                    ..AsepriteDecodeLimits::default()
+                };
+                load_aseprite(&resolved, &ase_limits, Some(&confined_root))?.document
+            }
+            _ => {
+                let decode_limits = OpixDecodeLimits {
+                    document: doc_limits,
+                    ..OpixDecodeLimits::default()
+                };
+                load_opix(&resolved, &decode_limits, Some(&confined_root))?.document
+            }
+        };
         let hist_limits = self.config.history_limits()?;
 
         let doc_id = match args.get("doc_id").and_then(Value::as_str) {
@@ -1669,7 +2392,6 @@ impl PixelEngine {
         self.resize_undo.remove(&doc_id);
         self.resize_redo.remove(&doc_id);
 
-        let doc = project.document;
         let width = doc.size().width();
         let height = doc.size().height();
         let color_mode = format_color_mode(doc.color_mode());
@@ -3644,4 +4366,295 @@ fn resize_document_deterministic(
     }
 
     Ok(dst)
+}
+
+fn collect_layers_recursive(
+    doc: &Document,
+    ids: &[LayerId],
+    parent_id: Option<u32>,
+    out: &mut Vec<Value>,
+) {
+    for &id in ids {
+        let Some(layer) = doc.layer(id) else {
+            continue;
+        };
+        let child_ids: Vec<u32> = layer.children().iter().map(|c| c.0).collect();
+        out.push(json!({
+            "id": layer.id().0,
+            "name": layer.name(),
+            "kind": match layer.kind() {
+                LayerKind::Image => "image",
+                LayerKind::Group => "group",
+            },
+            "parent_id": parent_id,
+            "children": child_ids,
+            "visible": layer.visible(),
+            "locked": layer.locked(),
+            "opacity": layer.opacity(),
+            "blend_mode": format_blend_mode(layer.blend_mode()),
+        }));
+        if !layer.children().is_empty() {
+            collect_layers_recursive(doc, layer.children(), Some(layer.id().0), out);
+        }
+    }
+}
+
+fn collect_layer_ids_recursive(
+    doc: &Document,
+    ids: &[LayerId],
+    out: &mut std::collections::BTreeSet<u32>,
+) {
+    for &id in ids {
+        if let Some(layer) = doc.layer(id) {
+            out.insert(id.0);
+            if !layer.children().is_empty() {
+                collect_layer_ids_recursive(doc, layer.children(), out);
+            }
+        }
+    }
+}
+
+fn collect_image_layer_ids_recursive(doc: &Document, ids: &[LayerId], out: &mut Vec<LayerId>) {
+    for &id in ids {
+        if let Some(layer) = doc.layer(id) {
+            if layer.kind() == LayerKind::Image {
+                out.push(id);
+            }
+            if !layer.children().is_empty() {
+                collect_image_layer_ids_recursive(doc, layer.children(), out);
+            }
+        }
+    }
+}
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for inline PNG preview payloads.
+fn encode_base64_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn parse_optional_parent_id(args: &Map<String, Value>) -> Result<Option<LayerId>, DaemonError> {
+    match args.get("parent_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    DaemonError::InvalidParams("parent_id must be a positive integer".into())
+                })?;
+            Ok(Some(LayerId(raw)))
+        }
+    }
+}
+
+fn parse_points_array(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Vec<(i32, i32)>, DaemonError> {
+    let raw = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| DaemonError::InvalidParams(format!("{key} must be an array of points")))?;
+    if raw.is_empty() {
+        return Err(DaemonError::InvalidParams(format!(
+            "{key} must contain at least one point"
+        )));
+    }
+    if raw.len() > MAX_BATCH_EDITS {
+        return Err(DaemonError::LimitExceeded {
+            kind: "draw_tool_points",
+            limit: MAX_BATCH_EDITS,
+            requested: raw.len(),
+        });
+    }
+    let mut pts = Vec::with_capacity(raw.len());
+    for item in raw {
+        pts.push(parse_vertex(item)?);
+    }
+    Ok(pts)
+}
+
+fn parse_brush_fill(args: &Map<String, Value>, mode: ColorMode) -> Result<BrushFill, DaemonError> {
+    let primary = parse_pixel_value(args, mode)?;
+    let dither = parse_paint_dither_mode(args)?;
+    match dither {
+        None => Ok(BrushFill::Solid(primary)),
+        Some(matrix) => {
+            let density = match args.get("dither_density") {
+                None => 128u8,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams(
+                            "dither_density must be an integer 0..=255".into(),
+                        )
+                    })?,
+            };
+            let secondary = parse_optional_secondary_value(args, mode)?.unwrap_or(match mode {
+                ColorMode::Rgba32 => PixelValue::Rgba(Rgba8::TRANSPARENT),
+                ColorMode::Indexed4 | ColorMode::Indexed8 => PixelValue::Index(0),
+            });
+            Ok(BrushFill::BayerDither {
+                matrix,
+                primary,
+                secondary,
+                density,
+            })
+        }
+    }
+}
+
+fn parse_shape_fill_mode(args: &Map<String, Value>) -> Result<ShapeFillMode, DaemonError> {
+    match args.get("shape_mode") {
+        None => Ok(ShapeFillMode::Outline),
+        Some(Value::String(s)) => match s.as_str() {
+            "outline" => Ok(ShapeFillMode::Outline),
+            "filled" => Ok(ShapeFillMode::Filled),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid shape_mode '{other}' (expected 'outline' or 'filled')"
+            ))),
+        },
+        Some(_) => Err(DaemonError::InvalidParams(
+            "shape_mode must be 'outline' or 'filled'".into(),
+        )),
+    }
+}
+
+fn parse_optional_core_bayer(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<CoreBayerMatrix>, DaemonError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(None),
+            "bayer2x2" => Ok(Some(CoreBayerMatrix::Bayer2x2)),
+            "bayer4x4" => Ok(Some(CoreBayerMatrix::Bayer4x4)),
+            "bayer8x8" => Ok(Some(CoreBayerMatrix::Bayer8x8)),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid {key} '{other}' (expected 'none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')"
+            ))),
+        },
+        Some(_) => Err(DaemonError::InvalidParams(format!(
+            "{key} must be a string"
+        ))),
+    }
+}
+
+fn parse_rgba_value(val: &Value) -> Result<Rgba8, DaemonError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| DaemonError::InvalidParams("RGBA entry must be [r,g,b,a]".into()))?;
+    if arr.len() != 4 {
+        return Err(DaemonError::InvalidParams(
+            "RGBA entry must have exactly 4 components".into(),
+        ));
+    }
+    let mut c = [0u8; 4];
+    for (idx, item) in arr.iter().enumerate() {
+        c[idx] = item
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| {
+                DaemonError::InvalidParams("RGBA components must be integers in 0..=255".into())
+            })?;
+    }
+    Ok(Rgba8::new(c[0], c[1], c[2], c[3]))
+}
+
+fn parse_palette_field(
+    args: &Map<String, Value>,
+    key: &str,
+    mode: ColorMode,
+) -> Result<Palette, DaemonError> {
+    let arr = args.get(key).and_then(Value::as_array).ok_or_else(|| {
+        DaemonError::InvalidParams(format!("{key} must be an array of [r,g,b,a]"))
+    })?;
+    if arr.is_empty() || arr.len() > 256 {
+        return Err(DaemonError::InvalidParams(format!(
+            "{key} must contain 1..=256 RGBA entries"
+        )));
+    }
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        entries.push(parse_rgba_value(item)?);
+    }
+    let transparent_index = entries.iter().position(|c| c.a == 0).map(|i| i as u8);
+    Ok(Palette::new(mode, entries, transparent_index)?)
+}
+
+fn build_cel_buffer_from_json(
+    w: u16,
+    h: u16,
+    mode: ColorMode,
+    raw_pixels: &[Value],
+) -> Result<PixelBuffer, DaemonError> {
+    match mode {
+        ColorMode::Rgba32 => {
+            let mut buf = Rgba32Buffer::new_filled(w, h, Rgba8::TRANSPARENT)?;
+            for (idx, item) in raw_pixels.iter().enumerate() {
+                let x = (idx % usize::from(w)) as u16;
+                let y = (idx / usize::from(w)) as u16;
+                buf.set(x, y, parse_rgba_value(item)?)?;
+            }
+            Ok(PixelBuffer::Rgba32(buf))
+        }
+        ColorMode::Indexed8 => {
+            let mut buf = Indexed8Buffer::new_filled(w, h, 0)?;
+            for (idx, item) in raw_pixels.iter().enumerate() {
+                let x = (idx % usize::from(w)) as u16;
+                let y = (idx / usize::from(w)) as u16;
+                let p = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams(
+                            "indexed8 cel pixel must be integer 0..=255".into(),
+                        )
+                    })?;
+                buf.set(x, y, p)?;
+            }
+            Ok(PixelBuffer::Indexed8(buf))
+        }
+        ColorMode::Indexed4 => {
+            let mut buf = Indexed4Buffer::new_filled(w, h, 0)?;
+            for (idx, item) in raw_pixels.iter().enumerate() {
+                let x = (idx % usize::from(w)) as u16;
+                let y = (idx / usize::from(w)) as u16;
+                let p = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|&n| n < 16)
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams(
+                            "indexed4 cel pixel must be integer 0..=15".into(),
+                        )
+                    })?;
+                buf.set(x, y, p)?;
+            }
+            Ok(PixelBuffer::Indexed4(buf))
+        }
+    }
 }

@@ -22,6 +22,7 @@ pub const TOPIC_DOC_CHANGED: &str = "pixel.doc.changed";
 fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("type".into(), Value::String("object".into()));
+    map.insert("additionalProperties".into(), Value::Bool(false));
     map.insert("properties".into(), props);
     if !required.is_empty() {
         map.insert(
@@ -37,14 +38,18 @@ fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
     map
 }
 
-fn empty_obj_schema() -> Map<String, Value> {
-    obj_schema(json!({}), &[])
+fn out_schema(props: Value) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("type".into(), Value::String("object".into()));
+    map.insert("properties".into(), props);
+    map
 }
 
 fn cmd(
     name: &str,
     description: &str,
     input_schema: Map<String, Value>,
+    output_schema: Map<String, Value>,
     risk_tier: RiskTier,
     requires_approval: bool,
 ) -> CommandSpec {
@@ -52,7 +57,7 @@ fn cmd(
         name: name.to_owned(),
         description: description.to_owned(),
         input_schema,
-        output_schema: empty_obj_schema(),
+        output_schema,
         risk_tier,
         requires_approval,
         async_job: false,
@@ -83,65 +88,32 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 spec.ctl_command,
                 spec.description,
                 spec.input_schema(),
+                spec.output_schema(),
                 risk_tier,
                 approvals.required_for(spec.id),
             )
         })
         .collect();
 
-    // Daemon-internal & PIX-10 session/lock/approval control commands.
+    // Daemon-internal & human-only session/lock/approval control commands (excluded from MCP).
+    let undo_out = out_schema(json!({
+        "doc_id": { "type": "string" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "revision": { "type": "integer" },
+        "undo_len": { "type": "integer" },
+        "redo_len": { "type": "integer" }
+    }));
+    let lock_out = out_schema(json!({
+        "active": { "type": "boolean" },
+        "idle_release_secs": { "type": "integer" }
+    }));
+    let approval_out = out_schema(json!({
+        "approval_id": { "type": "string" },
+        "action": { "type": "string" },
+        "status": { "type": "string" }
+    }));
     commands.extend([
-        cmd(
-            "pixel.layer_list",
-            "List layers in an active pixel document.",
-            obj_schema(json!({ "doc_id": { "type": "string" } }), &["doc_id"]),
-            RiskTier::ReadOnly,
-            false,
-        ),
-        cmd(
-            "pixel.palette_get",
-            "Return the active CLUT/RGBA palette entries for a document.",
-            obj_schema(json!({ "doc_id": { "type": "string" } }), &["doc_id"]),
-            RiskTier::ReadOnly,
-            false,
-        ),
-        cmd(
-            "pixel.history_list",
-            "List bounded undo/redo batch entries for a document.",
-            obj_schema(json!({ "doc_id": { "type": "string" } }), &["doc_id"]),
-            RiskTier::ReadOnly,
-            false,
-        ),
-        cmd(
-            "pixel.doc_open",
-            "Open a confined workspace .opix project into an active document session.",
-            obj_schema(
-                json!({ "path": { "type": "string" }, "doc_id": { "type": "string" }, "actor": { "type": "string" } }),
-                &["path"],
-            ),
-            RiskTier::Write,
-            false,
-        ),
-        cmd(
-            "pixel.doc_save",
-            "Atomically save an active document to a workspace .opix path (or trigger Pillar 5 approval outside workspace).",
-            obj_schema(
-                json!({ "doc_id": { "type": "string" }, "path": { "type": "string" }, "actor": { "type": "string" }, "approval_token": { "type": "string" } }),
-                &["doc_id", "path"],
-            ),
-            RiskTier::Write,
-            false,
-        ),
-        cmd(
-            "pixel.doc_resize",
-            "Resize an active document to deterministic integer dimensions, preserving pixels when requested.",
-            obj_schema(
-                json!({ "doc_id": { "type": "string" }, "width": { "type": "integer", "minimum": 8, "maximum": 2048 }, "height": { "type": "integer", "minimum": 8, "maximum": 2048 }, "preserve_pixels": { "type": "boolean" }, "actor": { "type": "string" } }),
-                &["doc_id", "width", "height"],
-            ),
-            RiskTier::Write,
-            false,
-        ),
         cmd(
             "pixel.undo",
             "Undo the latest atomic batch on a document (optionally verifying batch_id).",
@@ -149,6 +121,7 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 json!({ "doc_id": { "type": "string" }, "actor": { "type": "string" }, "batch_id": { "type": "integer", "minimum": 0 } }),
                 &["doc_id"],
             ),
+            undo_out.clone(),
             RiskTier::Write,
             false,
         ),
@@ -159,14 +132,8 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 json!({ "doc_id": { "type": "string" }, "actor": { "type": "string" } }),
                 &["doc_id"],
             ),
+            undo_out,
             RiskTier::Write,
-            false,
-        ),
-        cmd(
-            "pixel.lock_status",
-            "Inspect Instant Human Takeover Lock state.",
-            empty_obj_schema(),
-            RiskTier::ReadOnly,
             false,
         ),
         cmd(
@@ -176,6 +143,7 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 json!({ "actor": { "type": "string" }, "reason": { "type": "string" } }),
                 &[],
             ),
+            lock_out.clone(),
             RiskTier::Write,
             false,
         ),
@@ -183,14 +151,8 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
             "pixel.lock_release",
             "Release Instant Human Takeover Lock (human actor only; agents denied).",
             obj_schema(json!({ "actor": { "type": "string" } }), &[]),
+            lock_out,
             RiskTier::Write,
-            false,
-        ),
-        cmd(
-            "pixel.approval_list",
-            "List staged Pillar 5 Micro-Approval Cards (tokens redacted).",
-            empty_obj_schema(),
-            RiskTier::ReadOnly,
             false,
         ),
         cmd(
@@ -200,6 +162,7 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 json!({ "approval_id": { "type": "string" }, "actor": { "type": "string" } }),
                 &["approval_id"],
             ),
+            approval_out.clone(),
             RiskTier::Privileged,
             false,
         ),
@@ -210,6 +173,7 @@ pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) ->
                 json!({ "approval_id": { "type": "string" }, "actor": { "type": "string" } }),
                 &["approval_id"],
             ),
+            approval_out,
             RiskTier::Privileged,
             false,
         ),
