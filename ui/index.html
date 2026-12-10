@@ -7,6 +7,7 @@
   <meta name="owo-token" content="">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'">
   <title>OwO Pixel</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/owo-pixel.svg">
   <link rel="stylesheet" href="./tokens/tokens.css">
   <link rel="stylesheet" href="./themes/themes.css">
   <link rel="stylesheet" href="./ui-kit/owo-ui.css">
@@ -16,24 +17,33 @@
 <body>
   <div class="pixel-app">
     <header class="owo-topbar pixel-topbar">
-      <div class="owo-topbar-title">
-        <h1>OwO Pixel</h1>
+      <div class="owo-topbar-title pixel-topbar-brand">
+        <div class="pixel-brand">
+          <img src="./assets/owo-pixel.svg" alt="" width="24" height="24" class="pixel-brand-icon">
+          <h1>OwO Pixel</h1>
+        </div>
         <span id="status-badge" class="owo-pill owo-pill--happy">Canvas2D · Strict CSP</span>
         <span id="stream-badge" class="owo-pill">Stream: Local</span>
       </div>
 
       <div class="pixel-viewport-controls" role="toolbar" aria-label="Viewport controls">
-        <button id="zoom-out-btn" type="button" class="owo-btn" aria-label="Zoom out">−</button>
-        <span id="zoom-readout" class="owo-mono pixel-readout">8×</span>
-        <button id="zoom-in-btn" type="button" class="owo-btn" aria-label="Zoom in">+</button>
-        <button id="zoom-fit-btn" type="button" class="owo-btn" aria-label="Center canvas">Center</button>
-        <button id="tile-wrap-toggle" type="button" class="owo-btn" aria-pressed="false">3×3 Tile</button>
+        <div class="owo-segmented pixel-zoom-group" role="group" aria-label="Zoom controls">
+          <button id="zoom-out-btn" type="button" class="owo-segment pixel-icon-btn" aria-label="Zoom out" title="Zoom out (-)">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+          <span id="zoom-readout" class="owo-mono pixel-readout" aria-live="polite">8×</span>
+          <button id="zoom-in-btn" type="button" class="owo-segment pixel-icon-btn" aria-label="Zoom in" title="Zoom in (+)">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+          <button id="zoom-fit-btn" type="button" class="owo-segment" aria-label="Center canvas" title="Fit &amp; center canvas">Center</button>
+        </div>
+        <button id="tile-wrap-toggle" type="button" class="owo-btn pixel-topbar-btn" aria-pressed="false" title="Toggle 3×3 toroidal wrap (T)">3×3 Tile</button>
         <span id="grid-badge" class="owo-pill">Grid ≥8×</span>
       </div>
 
       <div class="owo-topbar-actions">
-        <button id="canvas-size-open-btn" type="button" class="owo-btn owo-mono" aria-label="New or resize canvas">64×64 ▾</button>
-        <button id="export-open-btn" type="button" class="owo-btn">Export…</button>
+        <button id="canvas-size-open-btn" type="button" class="owo-btn pixel-topbar-btn owo-mono" aria-label="New or resize canvas" title="New or resize canvas">64×64 ▾</button>
+        <button id="export-open-btn" type="button" class="owo-btn owo-btn-primary pixel-topbar-btn" title="Export workspace asset">Export…</button>
         <span id="lock-badge" class="owo-pill">Lock: Ready</span>
         <label class="pixel-theme-label" for="theme-select">Theme</label>
         <select id="theme-select" class="pixel-select" aria-label="OwO Theme">
@@ -50,11 +60,13 @@
       </div>
     </header>
 
-    <aside id="tool-dock" class="pixel-dock" aria-label="Tool dock">
-      <div class="pixel-dock-header">
-        <h2>Tools</h2>
-      </div>
-      <div id="tool-list" class="pixel-tool-grid" role="radiogroup" aria-label="Drawing tools"></div>
+    <aside id="tool-dock" class="pixel-dock pixel-left-dock" aria-label="Tool dock">
+      <section class="pixel-panel" aria-label="Drawing tools">
+        <div class="pixel-dock-header">
+          <h2>Tools</h2>
+        </div>
+        <div id="tool-list" class="pixel-tool-grid" role="radiogroup" aria-label="Drawing tools"></div>
+      </section>
 
       <section id="modifiers-panel" class="pixel-panel" aria-label="Drawing modifiers">
         <div class="pixel-dock-header">
@@ -90,8 +102,8 @@
           <button id="sel-invert-btn" type="button" class="owo-btn pixel-btn-sm" title="Invert (⇧⌘I)">Inv</button>
         </div>
         <div class="pixel-modifier-stack">
-          <button id="wand-contiguous-toggle" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true">Wand: Contig</button>
-          <div class="pixel-inline-row">
+          <button id="wand-contiguous-toggle" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true" title="Toggle contiguous magic wand">Wand: Contig</button>
+          <div class="pixel-inline-row pixel-nowrap-row">
             <label class="pixel-field-label" for="wand-tolerance-input">Tol</label>
             <input id="wand-tolerance-input" type="number" class="pixel-input pixel-input-xs owo-mono" min="0" max="255" step="1" value="0" aria-label="Magic wand tolerance">
           </div>
@@ -104,7 +116,7 @@
         <span id="takeover-banner-text" class="owo-mono">Human Takeover Active · Agent writes blocked</span>
         <div class="pixel-inline-row">
           <button id="agent-undo-btn" type="button" class="owo-btn pixel-btn-sm">Undo Agent (⌘Z)</button>
-          <button id="takeover-release-btn" type="button" class="owo-btn pixel-btn-sm pixel-btn-active">Release Lock</button>
+          <button id="takeover-release-btn" type="button" class="owo-btn owo-btn-primary pixel-btn-sm">Release Lock</button>
         </div>
       </div>
       <section class="pixel-stage" aria-label="Canvas2D Viewport">
@@ -122,17 +134,25 @@
       <section id="layer-dock" class="pixel-panel" aria-label="Layer dock">
         <div class="pixel-dock-header">
           <h2>Layers</h2>
-          <div class="pixel-inline-row">
-            <button id="layer-up-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Move layer up" title="Move active layer up">↑</button>
-            <button id="layer-down-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Move layer down" title="Move active layer down">↓</button>
-            <button id="layer-add-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Add layer" title="Add layer">+</button>
-            <button id="layer-del-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Delete layer" title="Delete active layer">×</button>
+          <div class="pixel-inline-row pixel-nowrap-row">
+            <button id="layer-up-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Move layer up" title="Move active layer up">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3v10M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="layer-down-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Move layer down" title="Move active layer down">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3v10M4 9l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="layer-add-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Add layer" title="Add layer">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </button>
+            <button id="layer-del-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Delete layer" title="Delete active layer">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </button>
           </div>
         </div>
         <div class="pixel-layer-controls">
-          <div class="pixel-inline-row">
+          <div class="pixel-inline-row pixel-nowrap-row">
             <label class="pixel-field-label" for="layer-blend-select">Blend</label>
-            <select id="layer-blend-select" class="pixel-select" aria-label="Active layer blend mode">
+            <select id="layer-blend-select" class="pixel-select pixel-flex-grow" aria-label="Active layer blend mode">
               <option value="normal">Normal</option>
               <option value="multiply">Multiply</option>
               <option value="screen">Screen</option>
@@ -141,7 +161,7 @@
               <option value="subtract">Subtract</option>
             </select>
           </div>
-          <div class="pixel-inline-row">
+          <div class="pixel-inline-row pixel-nowrap-row">
             <label class="pixel-field-label" for="layer-opacity-input">Opacity</label>
             <input id="layer-opacity-input" type="range" class="pixel-range" min="0" max="255" step="1" value="255" aria-label="Active layer opacity">
             <span id="layer-opacity-readout" class="owo-mono pixel-layer-opacity-readout">100%</span>
@@ -192,9 +212,9 @@
           </select>
 
           <label class="pixel-field-label" for="procgen-seed-input">Seed</label>
-          <div class="pixel-inline-row">
+          <div class="pixel-seed-row">
             <input id="procgen-seed-input" type="number" class="pixel-input owo-mono" min="0" max="4294967295" value="1337" aria-label="Noise seed">
-            <button id="procgen-seed-step-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Next seed">+1</button>
+            <button id="procgen-seed-step-btn" type="button" class="owo-btn pixel-btn-sm pixel-seed-step" aria-label="Next seed" title="Increment seed by 1">+1</button>
           </div>
 
           <label class="pixel-field-label" for="procgen-seed-slider">Scrub</label>
@@ -212,17 +232,20 @@
             <option value="none">None</option>
           </select>
         </div>
-        <div class="pixel-inline-row">
+        <div class="pixel-procgen-actions">
           <button id="procgen-preview-btn" type="button" class="owo-btn pixel-btn-sm">Preview</button>
-          <button id="procgen-apply-btn" type="button" class="owo-btn pixel-btn-sm">Apply to Cel</button>
+          <button id="procgen-apply-btn" type="button" class="owo-btn owo-btn-primary pixel-btn-sm">Apply to Cel</button>
         </div>
       </section>
 
       <section id="agent-feed-dock" class="pixel-panel" aria-label="Live agent action feed">
         <div class="pixel-dock-header">
-          <button id="agent-feed-toggle" type="button" class="pixel-feed-toggle" aria-expanded="true" aria-controls="agent-feed-list">
-            <h2>Live Feed</h2>
-          </button>
+          <h2>
+            <button id="agent-feed-toggle" type="button" class="pixel-feed-toggle" aria-expanded="true" aria-controls="agent-feed-list">
+              <svg class="pixel-feed-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Live Feed</span>
+            </button>
+          </h2>
           <span id="agent-feed-count" class="owo-mono owo-muted">0 ops</span>
         </div>
         <ul id="agent-feed-list" class="pixel-feed-list owo-mono" aria-live="polite"></ul>
@@ -231,12 +254,21 @@
 
     <section id="timeline-dock" class="pixel-timeline-dock" aria-label="Animation timeline dock">
       <div class="pixel-timeline-toolbar" role="toolbar" aria-label="Timeline playback and controls">
-        <div class="pixel-inline-row">
-          <button id="timeline-prev-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Previous frame">⏮</button>
-          <button id="timeline-play-btn" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Play</button>
-          <button id="timeline-stop-btn" type="button" class="owo-btn pixel-btn-sm">Stop</button>
-          <button id="timeline-next-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Next frame">⏭</button>
-          <button id="timeline-loop-btn" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true">Loop</button>
+        <div class="pixel-inline-row pixel-nowrap-row">
+          <button id="timeline-prev-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Previous frame" title="Previous frame">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 3v10M12 3.5L6.5 8 12 12.5V3.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="timeline-play-btn" type="button" class="owo-btn pixel-btn-sm pixel-transport-play" aria-pressed="false" title="Play / Pause (Space)">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5 3.2L12.5 8 5 12.8V3.2z" fill="currentColor"/></svg>
+            <span>Play</span>
+          </button>
+          <button id="timeline-stop-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Stop playback" title="Stop playback">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/></svg>
+          </button>
+          <button id="timeline-next-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Next frame" title="Next frame">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M12 3v10M4 3.5L9.5 8 4 12.5V3.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="timeline-loop-btn" type="button" class="owo-btn pixel-btn-sm pixel-btn-active" aria-pressed="true" title="Toggle playback loop">Loop</button>
           <select id="timeline-dir-select" class="pixel-select" aria-label="Playback direction">
             <option value="forward">Forward</option>
             <option value="reverse">Reverse</option>
@@ -244,25 +276,25 @@
           </select>
         </div>
 
-        <div class="pixel-inline-row">
-          <button id="timeline-add-frame-btn" type="button" class="owo-btn pixel-btn-sm">+ Frame</button>
-          <button id="timeline-dup-frame-btn" type="button" class="owo-btn pixel-btn-sm">Dup</button>
-          <button id="timeline-del-frame-btn" type="button" class="owo-btn pixel-btn-sm">− Frame</button>
-          <button id="timeline-link-cel-btn" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Link Cel</button>
+        <div class="pixel-inline-row pixel-nowrap-row">
+          <button id="timeline-add-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Add new frame">+ Frame</button>
+          <button id="timeline-dup-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Duplicate active frame">Dup</button>
+          <button id="timeline-del-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Delete active frame">− Frame</button>
+          <button id="timeline-link-cel-btn" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false" title="Link cel to previous frame">Link Cel</button>
           <label class="pixel-field-label" for="timeline-duration-input">ms</label>
           <input id="timeline-duration-input" type="number" class="pixel-input pixel-input-xs owo-mono" min="1" max="60000" value="100" aria-label="Frame duration ms">
         </div>
 
-        <div class="pixel-inline-row">
+        <div class="pixel-inline-row pixel-nowrap-row">
           <label class="pixel-field-label" for="timeline-tag-select">Tag</label>
           <select id="timeline-tag-select" class="pixel-select" aria-label="Active animation tag">
             <option value="">All Frames</option>
           </select>
-          <button id="timeline-add-tag-btn" type="button" class="owo-btn pixel-btn-sm">+ Tag</button>
+          <button id="timeline-add-tag-btn" type="button" class="owo-btn pixel-btn-sm" title="Create animation tag">+ Tag</button>
         </div>
 
-        <div class="pixel-inline-row">
-          <button id="onion-skin-toggle" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false">Onion Skin</button>
+        <div id="onion-skin-group" class="pixel-inline-row pixel-nowrap-row pixel-onion-group" data-enabled="false">
+          <button id="onion-skin-toggle" type="button" class="owo-btn pixel-btn-sm" aria-pressed="false" title="Toggle onion skinning">Onion Skin</button>
           <label class="pixel-field-label" for="onion-prev-input">Prev</label>
           <input id="onion-prev-input" type="number" class="pixel-input pixel-input-xxs owo-mono" min="0" max="16" value="1" aria-label="Onion skin previous frames">
           <label class="pixel-field-label" for="onion-next-input">Next</label>
@@ -275,12 +307,12 @@
     </section>
   </div>
 
-  <dialog id="export-dialog" class="pixel-dialog" aria-labelledby="export-dialog-title">
-    <div class="pixel-dialog-header">
+  <dialog id="export-dialog" class="pixel-dialog owo-card" aria-labelledby="export-dialog-title">
+    <div class="owo-card-header">
       <h2 id="export-dialog-title">Export Asset</h2>
-      <button id="export-close-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Close export dialog">✕</button>
+      <button id="export-close-btn" type="button" class="owo-btn owo-btn-ghost pixel-btn-sm pixel-icon-btn" aria-label="Close export dialog">✕</button>
     </div>
-    <div class="pixel-dialog-body">
+    <div class="owo-card-body">
       <div class="pixel-form-grid">
         <label class="pixel-field-label" for="export-preset-select">Preset</label>
         <select id="export-preset-select" class="pixel-select" aria-label="Export preset">
@@ -314,20 +346,20 @@
         <label class="pixel-field-label" for="export-path-input">Path</label>
         <input id="export-path-input" type="text" class="pixel-input owo-mono" value="exports/owo_engine_64.png" aria-label="Workspace relative export path">
       </div>
-      <p id="export-status" class="pixel-export-status owo-mono" role="status">Ready · confined to workspace root</p>
+      <p id="export-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Ready · confined to workspace root</p>
     </div>
-    <div class="pixel-dialog-footer">
+    <div class="owo-card-footer">
       <button id="export-cancel-btn" type="button" class="owo-btn">Cancel</button>
-      <button id="export-run-btn" type="button" class="owo-btn pixel-btn-active">Export Now</button>
+      <button id="export-run-btn" type="button" class="owo-btn owo-btn-primary">Export Now</button>
     </div>
   </dialog>
 
-  <dialog id="canvas-size-dialog" class="pixel-dialog" aria-labelledby="canvas-size-dialog-title">
-    <div class="pixel-dialog-header">
+  <dialog id="canvas-size-dialog" class="pixel-dialog owo-card" aria-labelledby="canvas-size-dialog-title">
+    <div class="owo-card-header">
       <h2 id="canvas-size-dialog-title">Canvas Dimensions</h2>
-      <button id="canvas-size-close-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Close canvas dimensions dialog">✕</button>
+      <button id="canvas-size-close-btn" type="button" class="owo-btn owo-btn-ghost pixel-btn-sm pixel-icon-btn" aria-label="Close canvas dimensions dialog">✕</button>
     </div>
-    <div class="pixel-dialog-body">
+    <div class="owo-card-body">
       <div class="pixel-form-grid">
         <label class="pixel-field-label" for="canvas-mode-select">Action</label>
         <select id="canvas-mode-select" class="pixel-select" aria-label="Canvas action mode">
@@ -345,17 +377,24 @@
           <option value="custom">Custom</option>
         </select>
 
-        <label class="pixel-field-label" for="canvas-width-input">Width</label>
-        <input id="canvas-width-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas width in pixels">
-
-        <label class="pixel-field-label" for="canvas-height-input">Height</label>
-        <input id="canvas-height-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas height in pixels">
+        <label class="pixel-field-label" for="canvas-width-input">Size</label>
+        <div class="pixel-wh-row">
+          <div class="pixel-wh-field">
+            <span class="pixel-wh-tag owo-mono">W</span>
+            <input id="canvas-width-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas width in pixels">
+          </div>
+          <span class="pixel-wh-sep owo-mono" aria-hidden="true">×</span>
+          <div class="pixel-wh-field">
+            <span class="pixel-wh-tag owo-mono">H</span>
+            <input id="canvas-height-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas height in pixels">
+          </div>
+        </div>
       </div>
-      <p id="canvas-size-status" class="pixel-export-status owo-mono" role="status">Valid range: 1..2048 × 1..2048</p>
+      <p id="canvas-size-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Valid range: 1..2048 × 1..2048</p>
     </div>
-    <div class="pixel-dialog-footer">
+    <div class="owo-card-footer">
       <button id="canvas-size-cancel-btn" type="button" class="owo-btn">Cancel</button>
-      <button id="canvas-size-apply-btn" type="button" class="owo-btn pixel-btn-active">Apply</button>
+      <button id="canvas-size-apply-btn" type="button" class="owo-btn owo-btn-primary">Apply</button>
     </div>
   </dialog>
 

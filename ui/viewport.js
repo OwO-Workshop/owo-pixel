@@ -226,6 +226,60 @@ export function applyDirtyPatch(framebuffer, canvasWidth, canvasHeight, rect, rg
 }
 
 /** 120 Hz rAF-coalesced Canvas2D renderer with nearest-neighbor scaling, grid, and 3x3 tile preview. */
+export function resolveStagePalette(themeVars = {}) {
+  const isLight = String(themeVars.colorScheme || "").trim().toLowerCase() === "light";
+  const borderAccent = String(themeVars.borderAccent || "").trim();
+  const textPrimary = String(themeVars.textPrimary || "").trim();
+  const rgbRaw = String(themeVars.borderAccentRgb || "").trim();
+  const rgbParts = rgbRaw.split(/[\s,]+/).filter(Boolean);
+  const pulseRgb = rgbParts.length === 3 ? rgbParts.join(", ") : isLight ? "37, 99, 235" : "200, 168, 107";
+
+  if (isLight) {
+    return Object.freeze({
+      checkerA: "#e5eaf0",
+      checkerB: "#f8fafc",
+      gridLine: "rgba(15, 23, 42, 0.14)",
+      frameBorder: borderAccent || "#2563eb",
+      shadowColor: "rgba(15, 23, 42, 0.18)",
+      pulseFillRgb: pulseRgb,
+      pulseStroke: borderAccent || "#2563eb",
+      badgeBg: "rgba(248, 250, 252, 0.95)",
+      badgeBorder: borderAccent || "#2563eb",
+      badgeText: textPrimary || "#0f172a",
+      swatchStroke: "rgba(15, 23, 42, 0.35)",
+    });
+  }
+  return Object.freeze({
+    checkerA: "#1b1d24",
+    checkerB: "#232630",
+    gridLine: "rgba(255, 255, 255, 0.14)",
+    frameBorder: borderAccent || "rgba(200, 168, 107, 0.72)",
+    shadowColor: "rgba(0, 0, 0, 0.48)",
+    pulseFillRgb: pulseRgb,
+    pulseStroke: borderAccent || "#DEC084",
+    badgeBg: "rgba(22, 24, 30, 0.92)",
+    badgeBorder: borderAccent || "#C8A86B",
+    badgeText: textPrimary || "#ECEAE4",
+    swatchStroke: "rgba(255, 255, 255, 0.45)",
+  });
+}
+
+export function readDocumentStagePalette() {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function" || !document.documentElement) {
+    return resolveStagePalette();
+  }
+  const style = getComputedStyle(document.documentElement);
+  const get = (prop) => (typeof style.getPropertyValue === "function" ? style.getPropertyValue(prop).trim() : "");
+  const metaScheme = document.querySelector?.('meta[name="color-scheme"]')?.getAttribute?.("content") || "";
+  const colorScheme = get("color-scheme") || metaScheme || "dark";
+  return resolveStagePalette({
+    colorScheme,
+    borderAccent: get("--owo-border-accent"),
+    borderAccentRgb: get("--owo-border-accent-rgb"),
+    textPrimary: get("--owo-text-primary"),
+  });
+}
+
 export class Canvas2DRenderer {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
@@ -248,6 +302,7 @@ export class Canvas2DRenderer {
     this.selectionPreview = null;
     this.mirrorMode = "none";
     this.pendingDirtyCount = 0;
+    this.themePalette = opts.themePalette || readDocumentStagePalette();
     this._rafScheduled = false;
     this._stagingCanvas = null;
     this._stagingCtx = null;
@@ -278,6 +333,11 @@ export class Canvas2DRenderer {
         this.framebuffer = this._stagingImage.data;
       }
     }
+  }
+
+  refreshThemePalette() {
+    this.themePalette = readDocumentStagePalette();
+    return this.themePalette;
   }
 
   viewportState() {
@@ -509,6 +569,18 @@ export class Canvas2DRenderer {
       ? tileGhostOrigins(this.canvasWidth, this.canvasHeight, this.zoom, this.panX, this.panY)
       : [{ tx: 0, ty: 0, x: this.panX, y: this.panY, isCenter: true }];
 
+    const pal = this.themePalette || resolveStagePalette();
+
+    // Subtle artboard drop shadow beneath the center canvas tile
+    ctx.save();
+    ctx.shadowColor = pal.shadowColor;
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 8;
+    ctx.fillStyle = pal.checkerA;
+    ctx.fillRect(this.panX, this.panY, drawW, drawH);
+    ctx.restore();
+
     for (const tile of tiles) {
       ctx.save();
       ctx.globalAlpha = tile.isCenter ? 1 : GHOST_ALPHA;
@@ -524,9 +596,9 @@ export class Canvas2DRenderer {
       this._drawPixelGrid(ctx, this.panX, this.panY, drawW, drawH);
     }
 
-    // Crisp center canvas frame border
+    // Crisp center canvas frame border (theme-aware)
     ctx.save();
-    ctx.strokeStyle = "rgba(200, 168, 107, 0.72)";
+    ctx.strokeStyle = pal.frameBorder;
     ctx.lineWidth = 1;
     if (typeof ctx.strokeRect === "function") {
       ctx.strokeRect(this.panX + 0.5, this.panY + 0.5, drawW, drawH);
@@ -551,8 +623,9 @@ export class Canvas2DRenderer {
   _drawAgentOverlay(ctx) {
     const { pulses, cursor } = this.agentOverlay;
     const z = this.zoom;
+    const pal = this.themePalette || resolveStagePalette();
 
-    // 1. Subtle OwO Brass dirty-rect pulses
+    // 1. Subtle theme-aware dirty-rect pulses
     if (Array.isArray(pulses) && pulses.length > 0) {
       ctx.save();
       for (const pulse of pulses) {
@@ -565,12 +638,15 @@ export class Canvas2DRenderer {
         const sy = this.panY + clamped.y * z;
         const sw = clamped.w * z;
         const sh = clamped.h * z;
-        ctx.fillStyle = `rgba(200, 168, 107, ${(alpha * 0.35).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${pal.pulseFillRgb}, ${(alpha * 0.32).toFixed(3)})`;
         ctx.fillRect(sx, sy, sw, sh);
         if (typeof ctx.strokeRect === "function") {
-          ctx.strokeStyle = `rgba(222, 192, 132, ${Math.min(1, alpha).toFixed(3)})`;
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, alpha);
+          ctx.strokeStyle = pal.pulseStroke;
           ctx.lineWidth = 1.5;
           ctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(1, sw - 1), Math.max(1, sh - 1));
+          ctx.restore();
         }
       }
       ctx.restore();
@@ -588,7 +664,7 @@ export class Canvas2DRenderer {
       ctx.save();
       // Target pixel reticle
       if (typeof ctx.strokeRect === "function") {
-        ctx.strokeStyle = "#DEC084";
+        ctx.strokeStyle = pal.pulseStroke;
         ctx.lineWidth = 1.5;
         ctx.strokeRect(cx + 0.5, cy + 0.5, Math.max(4, z - 1), Math.max(4, z - 1));
       }
@@ -601,10 +677,10 @@ export class Canvas2DRenderer {
       const bx = Math.max(4, Math.min(this.viewportWidth - badgeW - 4, cx + z + 4));
       const by = Math.max(4, Math.min(this.viewportHeight - badgeH - 4, cy - badgeH - 2));
 
-      ctx.fillStyle = "rgba(22, 24, 30, 0.92)";
+      ctx.fillStyle = pal.badgeBg;
       ctx.fillRect(bx, by, badgeW, badgeH);
       if (typeof ctx.strokeRect === "function") {
-        ctx.strokeStyle = "#C8A86B";
+        ctx.strokeStyle = pal.badgeBorder;
         ctx.lineWidth = 1;
         ctx.strokeRect(bx + 0.5, by + 0.5, badgeW - 1, badgeH - 1);
       }
@@ -613,13 +689,13 @@ export class Canvas2DRenderer {
       ctx.fillStyle = colorHex;
       ctx.fillRect(bx + 5, by + 5, 10, 10);
       if (typeof ctx.strokeRect === "function") {
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
+        ctx.strokeStyle = pal.swatchStroke;
         ctx.lineWidth = 1;
         ctx.strokeRect(bx + 5.5, by + 5.5, 9, 9);
       }
 
       if (typeof ctx.fillText === "function") {
-        ctx.fillStyle = "#ECEAE4";
+        ctx.fillStyle = pal.badgeText;
         ctx.textBaseline = "middle";
         ctx.fillText(label, bx + 20, by + 10);
       }
@@ -628,14 +704,15 @@ export class Canvas2DRenderer {
   }
 
   _drawCheckerboard(ctx, originX, originY, drawW, drawH) {
-    ctx.fillStyle = "#1b1d24";
+    const pal = this.themePalette || resolveStagePalette();
+    ctx.fillStyle = pal.checkerA;
     ctx.fillRect(originX, originY, drawW, drawH);
     const cell = Math.max(4, this.zoom);
     const startX = Math.max(0, Math.floor(-originX / cell) * cell);
     const startY = Math.max(0, Math.floor(-originY / cell) * cell);
     const endX = Math.min(drawW, this.viewportWidth - originX);
     const endY = Math.min(drawH, this.viewportHeight - originY);
-    ctx.fillStyle = "#232630";
+    ctx.fillStyle = pal.checkerB;
     for (let y = startY; y < endY; y += cell) {
       for (let x = startX; x < endX; x += cell) {
         if ((((x / cell) | 0) + ((y / cell) | 0)) % 2 === 0) {
@@ -693,8 +770,9 @@ export class Canvas2DRenderer {
 
   _drawPixelGrid(ctx, originX, originY, drawW, drawH) {
     const z = this.zoom;
+    const pal = this.themePalette || resolveStagePalette();
     ctx.save();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let x = 0; x <= this.canvasWidth; x += 1) {
