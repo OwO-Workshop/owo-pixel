@@ -43,9 +43,10 @@ pub use timeline::{
 };
 pub use tools::{
     BayerMatrix, BrushFill, FlipAxis, MirrorMode, RampAxis, Rotate90, ShapeFillMode, ToolOptions,
-    bresenham_line, draw_ellipse, draw_eraser, draw_line, draw_pencil, draw_rect, eyedropper_cel,
-    eyedropper_composite, flip_cel, flood_fill, palette_quantize, palette_remap, palette_swap,
-    pixel_perfect_stroke, rotate_cel_90, tile_offset_cel,
+    bresenham_line, draw_ellipse, draw_eraser, draw_line, draw_pencil, draw_rect,
+    expand_mirror_coords, eyedropper_cel, eyedropper_composite, flip_cel, flood_fill,
+    palette_quantize, palette_remap, palette_swap, pixel_perfect_stroke, rotate_cel_90,
+    tile_offset_cel,
 };
 
 /// Minimum logical canvas dimension permitted by `schemas/v1/pixel.schema.json`.

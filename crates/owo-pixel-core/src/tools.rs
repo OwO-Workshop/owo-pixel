@@ -1217,6 +1217,46 @@ fn validate_selection(
     Ok(())
 }
 
+/// Expand a canvas coordinate `(x, y)` under `mirror` symmetry and optional `tile_wrap`.
+#[must_use]
+pub fn expand_mirror_coords(
+    x: i32,
+    y: i32,
+    size: CanvasSize,
+    mirror: MirrorMode,
+    tile_wrap: bool,
+) -> Vec<(i32, i32)> {
+    let w64 = i64::from(size.width());
+    let h64 = i64::from(size.height());
+    let bx = if tile_wrap {
+        i64::from(x).rem_euclid(w64) as i32
+    } else {
+        x
+    };
+    let by = if tile_wrap {
+        i64::from(y).rem_euclid(h64) as i32
+    } else {
+        y
+    };
+    let (pts, len) = mirror_points(bx, by, size, mirror);
+    let mut out = Vec::with_capacity(len);
+    for &(cx, cy) in &pts[..len] {
+        let (rx, ry) = if tile_wrap {
+            (cx.rem_euclid(w64), cy.rem_euclid(h64))
+        } else {
+            (cx, cy)
+        };
+        let pt = (
+            rx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ry.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        );
+        if !out.contains(&pt) {
+            out.push(pt);
+        }
+    }
+    out
+}
+
 fn mirror_points(x: i32, y: i32, size: CanvasSize, mirror: MirrorMode) -> ([(i64, i64); 4], usize) {
     let cw = i64::from(size.width());
     let ch = i64::from(size.height());
