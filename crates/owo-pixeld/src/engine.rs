@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
     ActorId, BayerMatrix as CoreBayerMatrix, CanvasSize, ColorMode, CommandBus, Connectivity,
-    DirtyRect, Document, FrameId, Indexed4Buffer, Indexed8Buffer, LayerId, LayerKind,
-    MAX_CANVAS_DIM, MirrorMode, PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind,
-    PixelValue, Rgba8, Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
+    DirtyRect, Document, FrameId, Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM, MirrorMode,
+    PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8,
+    Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
 };
 use owo_pixel_io::{
     OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
@@ -2337,23 +2337,45 @@ fn expand_mirror_coords(
     mirror: MirrorMode,
     tile_wrap: bool,
 ) -> Vec<(i32, i32)> {
-    let bx = if tile_wrap { x.rem_euclid(width) } else { x };
-    let by = if tile_wrap { y.rem_euclid(height) } else { y };
-    let mx = width - 1 - bx;
-    let my = height - 1 - by;
-    let raw: &[(i32, i32)] = match mirror {
-        MirrorMode::None => &[(bx, by)],
-        MirrorMode::Horizontal { .. } => &[(bx, by), (mx, by)],
-        MirrorMode::Vertical { .. } => &[(bx, by), (bx, my)],
-        MirrorMode::Quad { .. } => &[(bx, by), (mx, by), (bx, my), (mx, my)],
+    let w64 = i64::from(width);
+    let h64 = i64::from(height);
+    let bx = if tile_wrap {
+        i64::from(x).rem_euclid(w64)
+    } else {
+        i64::from(x)
     };
+    let by = if tile_wrap {
+        i64::from(y).rem_euclid(h64)
+    } else {
+        i64::from(y)
+    };
+    let mut raw: Vec<(i64, i64)> = Vec::with_capacity(4);
+    raw.push((bx, by));
+    if !matches!(mirror, MirrorMode::None) {
+        let mx = (w64 - 1) - bx;
+        let my = (h64 - 1) - by;
+        match mirror {
+            MirrorMode::None => {}
+            MirrorMode::Horizontal { .. } => raw.push((mx, by)),
+            MirrorMode::Vertical { .. } => raw.push((bx, my)),
+            MirrorMode::Quad { .. } => {
+                raw.push((mx, by));
+                raw.push((bx, my));
+                raw.push((mx, my));
+            }
+        }
+    }
     let mut out = Vec::with_capacity(raw.len());
-    for &(cx, cy) in raw {
-        let pt = if tile_wrap {
-            (cx.rem_euclid(width), cy.rem_euclid(height))
+    for (cx, cy) in raw {
+        let (rx, ry) = if tile_wrap {
+            (cx.rem_euclid(w64), cy.rem_euclid(h64))
         } else {
             (cx, cy)
         };
+        let pt = (
+            rx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ry.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        );
         if !out.contains(&pt) {
             out.push(pt);
         }
@@ -2485,62 +2507,18 @@ fn clip_buffer_to_selection(
     doc: &Document,
     layer_id: LayerId,
     frame_id: FrameId,
-    generated: PixelBuffer,
+    mut generated: PixelBuffer,
     mask: &SelectionMask,
 ) -> Result<PixelBuffer, DaemonError> {
     let w = generated.width();
     let h = generated.height();
-    match generated {
-        PixelBuffer::Rgba32(src) => {
-            let mut dst = Rgba32Buffer::new_filled(w, h, Rgba8::TRANSPARENT)?;
-            for y in 0..h {
-                for x in 0..w {
-                    let px = if mask.contains(x, y) {
-                        src.get(x, y)?
-                    } else {
-                        match doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))? {
-                            PixelValue::Rgba(c) => c,
-                            PixelValue::Index(_) => Rgba8::TRANSPARENT,
-                        }
-                    };
-                    dst.set(x, y, px)?;
-                }
+    for y in 0..h {
+        for x in 0..w {
+            if !mask.contains(x, y) {
+                let prev = doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))?;
+                generated.set_pixel(x, y, prev)?;
             }
-            Ok(PixelBuffer::Rgba32(dst))
-        }
-        PixelBuffer::Indexed8(src) => {
-            let mut dst = Indexed8Buffer::new_filled(w, h, 0)?;
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = if mask.contains(x, y) {
-                        src.get(x, y)?
-                    } else {
-                        match doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))? {
-                            PixelValue::Index(i) => i,
-                            PixelValue::Rgba(_) => 0,
-                        }
-                    };
-                    dst.set(x, y, idx)?;
-                }
-            }
-            Ok(PixelBuffer::Indexed8(dst))
-        }
-        PixelBuffer::Indexed4(src) => {
-            let mut dst = Indexed4Buffer::new_filled(w, h, 0)?;
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = if mask.contains(x, y) {
-                        src.get(x, y)?
-                    } else {
-                        match doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))? {
-                            PixelValue::Index(i) => i,
-                            PixelValue::Rgba(_) => 0,
-                        }
-                    };
-                    dst.set(x, y, idx)?;
-                }
-            }
-            Ok(PixelBuffer::Indexed4(dst))
         }
     }
+    Ok(generated)
 }

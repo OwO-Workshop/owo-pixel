@@ -434,6 +434,46 @@ fn tier4_fuzz_fail_closed_selection_and_modifiers() {
             .is_err()
     );
 
+    // Extreme i32::MIN / i32::MAX coordinates must fail closed without overflow panic or wrapping in-bounds
+    for mirror in ["none", "quad"] {
+        let _ = engine.dispatch_command(
+            "pixel.paint_batch",
+            &map(json!({
+                "doc_id": "fz",
+                "actor": "human",
+                "mirror_mode": mirror,
+                "edits": [
+                    { "x": i32::MIN, "y": i32::MIN, "rgba": [255, 0, 0, 255] },
+                    { "x": i32::MAX, "y": i32::MAX, "rgba": [255, 0, 0, 255] }
+                ]
+            })),
+            105,
+        );
+    }
+    assert_eq!(read_pixel(&mut engine, "fz", 0, 0), json!([0, 0, 0, 0]));
+
+    // Signed negative --x/--y accepted by CLI for wrapped selection-op
+    let cli_inv = owo_pixeld::cli::parse_cli_invocation(&[
+        "selection-op".into(),
+        "--doc-id".into(),
+        "fz".into(),
+        "--op".into(),
+        "marquee".into(),
+        "--x".into(),
+        "-2".into(),
+        "--y".into(),
+        "-2".into(),
+        "--w".into(),
+        "4".into(),
+        "--h".into(),
+        "4".into(),
+        "--wrap".into(),
+        "true".into(),
+    ])
+    .expect("cli selection-op accepts negative --x/--y");
+    assert_eq!(cli_inv.arguments.get("x"), Some(&json!(-2)));
+    assert_eq!(cli_inv.arguments.get("y"), Some(&json!(-2)));
+
     // Deterministic adversarial fuzz loop: lock selection to (0,0)..(3,3) and hammer with OOB/wrap/symmetry/dither
     engine
         .dispatch_command(

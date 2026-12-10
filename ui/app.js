@@ -703,7 +703,7 @@ function initEditorShell() {
 
     timeline.resizeCanvas(check.width, check.height, { preservePixels });
     renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
-    selection.resize(check.width, check.height, { preserve: false });
+    selection.resize(check.width, check.height);
     renderer.setSelectionMask(selection);
     renderer.setSelectionPreview(null);
     procgen.setDimensions(check.width, check.height);
@@ -1253,13 +1253,15 @@ function initEditorShell() {
         updateViewportHud();
       }
     } else if (state.activeTool === "line" || state.activeTool === "rect") {
+      const dx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
+      const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
-        state.dragOrigin = { x: pt.x, y: pt.y };
+        state.dragOrigin = { x: dx, y: dy };
       } else if (phase === "up" && state.dragOrigin) {
         const pts =
           state.activeTool === "line"
-            ? rasterizeLine(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y)
-            : rasterizeRect(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y, false);
+            ? rasterizeLine(state.dragOrigin.x, state.dragOrigin.y, dx, dy)
+            : rasterizeRect(state.dragOrigin.x, state.dragOrigin.y, dx, dy);
         let wrote = 0;
         for (const [px, py] of pts) {
           wrote += plotToolPixel(px, py, { isEraser: false, useSecondary });
@@ -1272,21 +1274,23 @@ function initEditorShell() {
         }
       }
     } else if (state.activeTool === "select") {
+      const dx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
+      const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
-        state.dragOrigin = { x: pt.x, y: pt.y };
-        renderer.setSelectionPreview({ kind: "rect", x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+        state.dragOrigin = { x: dx, y: dy };
+        renderer.setSelectionPreview({ kind: "rect", x0: dx, y0: dy, x1: dx, y1: dy });
         renderer.scheduleRender();
       } else if (phase === "move" && state.dragOrigin) {
         renderer.setSelectionPreview({
           kind: "rect",
           x0: state.dragOrigin.x,
           y0: state.dragOrigin.y,
-          x1: pt.x,
-          y1: pt.y,
+          x1: dx,
+          y1: dy,
         });
         renderer.scheduleRender();
       } else if (phase === "up" && state.dragOrigin) {
-        selection.setRect(state.dragOrigin.x, state.dragOrigin.y, pt.x, pt.y, {
+        selection.setRect(state.dragOrigin.x, state.dragOrigin.y, dx, dy, {
           wrap: renderer.tileWrap,
         });
         state.dragOrigin = null;
@@ -1295,14 +1299,16 @@ function initEditorShell() {
         renderer.scheduleRender();
       }
     } else if (state.activeTool === "lasso") {
+      const dx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
+      const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
-        state.lassoPoints = [[pt.x, pt.y]];
+        state.lassoPoints = [[dx, dy]];
         renderer.setSelectionPreview({ kind: "lasso", vertices: state.lassoPoints });
         renderer.scheduleRender();
       } else if (phase === "move") {
         const last = state.lassoPoints[state.lassoPoints.length - 1];
-        if ((!last || last[0] !== pt.x || last[1] !== pt.y) && state.lassoPoints.length < MAX_LASSO_VERTICES) {
-          state.lassoPoints.push([pt.x, pt.y]);
+        if ((!last || last[0] !== dx || last[1] !== dy) && state.lassoPoints.length < MAX_LASSO_VERTICES) {
+          state.lassoPoints.push([dx, dy]);
           renderer.setSelectionPreview({ kind: "lasso", vertices: state.lassoPoints });
           renderer.scheduleRender();
         }
@@ -1332,7 +1338,13 @@ function initEditorShell() {
 
   function canvasPointFromEvent(ev) {
     const rect = canvas.getBoundingClientRect();
-    return screenToCanvas(ev.clientX - rect.left, ev.clientY - rect.top, renderer.viewportState());
+    const vp = renderer.viewportState();
+    const sx = ev.clientX - rect.left;
+    const sy = ev.clientY - rect.top;
+    const pt = screenToCanvas(sx, sy, vp);
+    const rawX = Math.floor((sx - vp.panX) / vp.zoom);
+    const rawY = Math.floor((sy - vp.panY) / vp.zoom);
+    return { ...pt, rawX, rawY };
   }
 
   function endPointerGesture(ev) {
@@ -1343,6 +1355,10 @@ function initEditorShell() {
       } else if (state.activeTool === "lasso" && state.lassoPoints.length >= 3) {
         selection.setLasso(state.lassoPoints, { wrap: renderer.tileWrap });
         updateViewportHud();
+      } else if (state.dragOrigin) {
+        const clampedX = Math.max(0, Math.min(renderer.canvasWidth - 1, pt.rawX));
+        const clampedY = Math.max(0, Math.min(renderer.canvasHeight - 1, pt.rawY));
+        applyPointerToolAt({ x: clampedX, y: clampedY, rawX: clampedX, rawY: clampedY, inBounds: true }, state.drawingSecondary, "up");
       }
       renderer.setSelectionPreview(null);
       renderer.scheduleRender();

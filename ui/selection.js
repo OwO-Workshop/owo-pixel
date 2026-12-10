@@ -163,8 +163,8 @@ export function rasterizeLine(x0, y0, x1, y1) {
   return out;
 }
 
-/** Pure-integer rectangle rasterizer (outline or filled) bounded by MAX_TOOL_SPAN. */
-export function rasterizeRect(x0, y0, x1, y1, filled = false) {
+/** Pure-integer rectangle outline rasterizer bounded by MAX_TOOL_SPAN. */
+export function rasterizeRect(x0, y0, x1, y1) {
   if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
     return [];
   }
@@ -174,14 +174,6 @@ export function rasterizeRect(x0, y0, x1, y1, filled = false) {
   const maxY = Math.min(minY + MAX_TOOL_SPAN, Math.max(Math.trunc(y0), Math.trunc(y1)));
 
   const out = [];
-  if (filled) {
-    for (let y = minY; y <= maxY; y += 1) {
-      for (let x = minX; x <= maxX; x += 1) {
-        out.push([x, y]);
-      }
-    }
-    return out;
-  }
   for (let x = minX; x <= maxX; x += 1) {
     out.push([x, minY]);
     if (maxY !== minY) {
@@ -302,10 +294,6 @@ export class SelectionMask {
 
   hasSelection() {
     return this.selectedCount > 0;
-  }
-
-  isEmpty() {
-    return this.selectedCount === 0;
   }
 
   contains(x, y) {
@@ -561,28 +549,10 @@ export class SelectionMask {
     return this.combine(temp, op);
   }
 
-  resize(width, height, options = {}) {
-    const nextW = clampDim(width);
-    const nextH = clampDim(height);
-    const preserve = Boolean(options?.preserve);
-    const nextBits = new Uint8Array(nextW * nextH);
-    let nextCount = 0;
-    if (preserve) {
-      const copyW = Math.min(this.width, nextW);
-      const copyH = Math.min(this.height, nextH);
-      for (let y = 0; y < copyH; y += 1) {
-        for (let x = 0; x < copyW; x += 1) {
-          const v = this.bits[y * this.width + x];
-          if (v === 1) {
-            nextBits[y * nextW + x] = 1;
-            nextCount += 1;
-          }
-        }
-      }
-    }
-    this.width = nextW;
-    this.height = nextH;
-    this.bits = nextBits;
-    this.selectedCount = nextCount;
+  resize(width, height) {
+    this.width = clampDim(width);
+    this.height = clampDim(height);
+    this.bits = new Uint8Array(this.width * this.height);
+    this.selectedCount = 0;
   }
 }

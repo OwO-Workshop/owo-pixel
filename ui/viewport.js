@@ -247,7 +247,6 @@ export class Canvas2DRenderer {
     this.selectionMask = null;
     this.selectionPreview = null;
     this.mirrorMode = "none";
-    this._antsPhase = 0;
     this.pendingDirtyCount = 0;
     this._rafScheduled = false;
     this._stagingCanvas = null;
@@ -397,11 +396,6 @@ export class Canvas2DRenderer {
 
   setSelectionPreview(preview) {
     this.selectionPreview = preview && typeof preview === "object" ? preview : null;
-  }
-
-  advanceMarchingAnts(step = 1) {
-    const delta = Number.isFinite(step) ? Math.trunc(step) : 1;
-    this._antsPhase = (this._antsPhase + delta) & 7;
   }
 
   /** Set optional onion-skin ghost overlays ([{ rgba, alpha, role }]) drawn beneath active pixels. */
@@ -755,19 +749,23 @@ export class Canvas2DRenderer {
       ctx.strokeStyle = "#F4F1E8";
       if (typeof ctx.setLineDash === "function") {
         ctx.setLineDash([4, 4]);
-        ctx.lineDashOffset = -(this._antsPhase & 7);
       }
       ctx.stroke();
       ctx.restore();
     };
 
     const mask = this.selectionMask;
-    if (mask && mask.hasSelection?.()) {
-      const w = Math.min(this.canvasWidth, mask.width);
-      const h = Math.min(this.canvasHeight, mask.height);
+    const maskBounds = mask && mask.hasSelection?.() ? mask.bounds?.() : null;
+    if (maskBounds) {
+      const xStart = Math.max(0, maskBounds.x);
+      const yStart = Math.max(0, maskBounds.y);
+      const xEnd = Math.min(this.canvasWidth, mask.width, maskBounds.x + maskBounds.w);
+      const yEnd = Math.min(this.canvasHeight, mask.height, maskBounds.y + maskBounds.h);
+      const maxX = Math.min(this.canvasWidth, mask.width) - 1;
+      const maxY = Math.min(this.canvasHeight, mask.height) - 1;
       strokeAntsPath(() => {
-        for (let y = 0; y < h; y += 1) {
-          for (let x = 0; x < w; x += 1) {
+        for (let y = yStart; y < yEnd; y += 1) {
+          for (let x = xStart; x < xEnd; x += 1) {
             if (!mask.contains(x, y)) {
               continue;
             }
@@ -779,7 +777,7 @@ export class Canvas2DRenderer {
               ctx.moveTo(sx0, sy0);
               ctx.lineTo(sx1, sy0);
             }
-            if (y === h - 1 || !mask.contains(x, y + 1)) {
+            if (y === maxY || !mask.contains(x, y + 1)) {
               ctx.moveTo(sx0, sy1);
               ctx.lineTo(sx1, sy1);
             }
@@ -787,7 +785,7 @@ export class Canvas2DRenderer {
               ctx.moveTo(sx0, sy0);
               ctx.lineTo(sx0, sy1);
             }
-            if (x === w - 1 || !mask.contains(x + 1, y)) {
+            if (x === maxX || !mask.contains(x + 1, y)) {
               ctx.moveTo(sx1, sy0);
               ctx.lineTo(sx1, sy1);
             }

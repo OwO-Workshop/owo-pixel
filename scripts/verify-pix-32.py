@@ -171,9 +171,16 @@ assert.deepEqual(sampleDitherColor(1, 0, 'bayer2x2', fg, bg, 128), bg);
 assert.deepEqual(sampleDitherColor(1, 0, 'none', fg, bg, 128), fg);
 assert.equal(normalizeDitherMode('floyd'), 'none');
 
-// 8. Rasterizers & clipped flood fill
+// 8. Rasterizers, cross-seam wrapped marquee, & clipped flood fill
 assert.equal(rasterizeLine(0, 0, 3, 0).length, 4);
-assert.equal(rasterizeRect(0, 0, 2, 2, false).length, 8);
+assert.equal(rasterizeRect(0, 0, 2, 2).length, 8);
+const seamSel = new SelectionMask(16, 16);
+seamSel.setRect(14, 2, 18, 3, { wrap: true });
+assert.equal(seamSel.selectedCount, 10);
+assert.equal(seamSel.contains(15, 2), true);
+assert.equal(seamSel.contains(0, 2), true);
+assert.equal(seamSel.contains(2, 3), true);
+assert.equal(seamSel.contains(8, 2), false);
 const clipSel = new SelectionMask(8, 8);
 clipSel.setRect(0, 0, 1, 1);
 const ff = floodFillCoords(buf, 8, 8, 0, 1, { tolerance: 0, wrap: false, selection: clipSel });

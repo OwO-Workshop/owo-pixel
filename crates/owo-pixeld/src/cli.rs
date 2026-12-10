@@ -162,10 +162,19 @@ fn parse_subcommand_flags(
                 map.insert(key, Value::String(val.to_owned()));
                 i += 2;
             }
-            "--width" | "--height" | "--x" | "--y" | "--w" | "--h" | "--layer-id"
-            | "--frame-id" | "--frame-index" | "--index" | "--duration-ms" | "--opacity"
-            | "--seed" | "--fps" | "--from-frame" | "--to-frame" | "--clut-bits"
-            | "--tolerance" | "--connectivity" | "--dither-density" | "--secondary-index" => {
+            "--x" | "--y" => {
+                let raw = next_val(i, flag)?;
+                let n: i64 = raw.parse().map_err(|_| {
+                    DaemonError::InvalidParams(format!("{flag} must be an integer"))
+                })?;
+                let key = flag.trim_start_matches("--").replace('-', "_");
+                map.insert(key, Value::from(n));
+                i += 2;
+            }
+            "--width" | "--height" | "--w" | "--h" | "--layer-id" | "--frame-id"
+            | "--frame-index" | "--index" | "--duration-ms" | "--opacity" | "--seed" | "--fps"
+            | "--from-frame" | "--to-frame" | "--clut-bits" | "--tolerance" | "--connectivity"
+            | "--dither-density" | "--secondary-index" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))
