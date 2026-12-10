@@ -151,6 +151,14 @@ for (let i = 0; i < 10; i += 1) {
   panRenderer.panBy(0.1, 0);
 }
 assert.equal(panRenderer.panX, 103, '10 x 0.1px must move +1px with zero drift');
+// Large finite values must fail closed without NaN/Infinity poisoning
+for (const huge of [Number.MAX_VALUE, -Number.MAX_VALUE, 1e306, -1e306]) {
+  panRenderer.panBy(huge, huge);
+  panRenderer.setZoom(10, huge, huge);
+  assert.ok(Number.isFinite(panRenderer.panX) && Number.isInteger(panRenderer.panX));
+  assert.ok(Number.isFinite(panRenderer.panY) && Number.isInteger(panRenderer.panY));
+  assert.ok(Number.isFinite(panRenderer._panFracX) && Number.isFinite(panRenderer._panFracY));
+}
 
 // 5. TimelineController.resetDocument() clean reset
 const tl = new TimelineController({ width: 64, height: 64, layerIds: [1, 2] });
@@ -429,6 +437,28 @@ fireWin('blur', {});
 assert.equal(shell.state.activeTool, 'pencil', 'blur must restore previous tool');
 assert.equal(shell.timeline.state, 'playing', 'blur must not toggle playback');
 
+// Escape while holding Space restores tool and subsequent Space keyup must not toggle playback
+fireDoc('keydown', { key: ' ', repeat: false, target: document.body });
+assert.equal(shell.state.activeTool, 'pan');
+fireDoc('keydown', { key: 'Escape', target: document.body });
+assert.equal(shell.state.activeTool, 'pencil');
+fireDoc('keyup', { key: ' ', target: document.body });
+assert.equal(shell.timeline.state, 'playing', 'keyup after Escape must not toggle playback');
+
+// Mid-pan wheel zoom continues cleanly from post-zoom pan without snapping back
+canvas.dispatchEvent({ type: 'pointerdown', button: 1, pointerId: 4, clientX: 100, clientY: 100 });
+canvas.dispatchEvent({ type: 'pointermove', pointerId: 4, clientX: 110, clientY: 100 });
+canvas.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: -10, clientX: 110, clientY: 100, preventDefault() {} });
+const postZoomPanX = renderer.panX;
+canvas.dispatchEvent({ type: 'pointermove', pointerId: 4, clientX: 115, clientY: 100 });
+assert.equal(renderer.panX, postZoomPanX + 5, 'pointermove after mid-pan zoom must continue from post-zoom pan');
+// Space press/release during active middle-mouse pan must not abort pan or toggle playback
+fireDoc('keydown', { key: ' ', repeat: false, target: document.body });
+fireDoc('keyup', { key: ' ', target: document.body });
+assert.equal(shell.state.panning, true);
+assert.equal(shell.timeline.state, 'playing');
+canvas.dispatchEvent({ type: 'pointerup', button: 1, pointerId: 4, clientX: 115, clientY: 100 });
+
 // 7. "New Canvas (clear)" stops active playback and resets layers/frames/tags/history/DOM
 shell.layerOps.addLayer('Extra');
 shell.timeline.addFrame(120);
@@ -448,9 +478,37 @@ assert.equal(shell.history.canUndo(), false, 'New Canvas must clear undo history
 assert.equal(elements.get('layer-list').children.length, 1, 'layer DOM must reflect 1 layer');
 assert.equal(elements.get('timeline-tag-bars').children.length, 0, 'tag DOM must be empty');
 
-// 8. Canvas Dimensions bounds enforcement (default 8..1024, configurable up to 2048)
+// Connected daemon New Canvas dispatches pixel.doc_create (not pixel.doc_resize)
+const rpcCalls = [];
+globalThis.OwOUI = {
+  transport: () => 'loopback',
+  toast: () => {},
+  call: async (_ep, body) => {
+    rpcCalls.push(body);
+    if (body.method === 'pixel.doc_create') {
+      return { output: { doc_id: 'doc_fresh_41', width: body.params.width, height: body.params.height } };
+    }
+    return { output: { ok: true } };
+  },
+};
+shell.state.connectionMode = 'connected';
+shell.setActiveDocId('doc_old_1');
+assert.equal(shell.resizeDocument(40, 40, { mode: 'new' }).ok, true);
+await new Promise((r) => setTimeout(r, 20));
+assert.ok(rpcCalls.some((c) => c.method === 'pixel.doc_create'), 'connected New Canvas must call pixel.doc_create');
+assert.equal(rpcCalls.some((c) => c.method === 'pixel.doc_resize'), false, 'connected New Canvas must not call pixel.doc_resize');
+assert.equal(shell.state.docId, 'doc_fresh_41');
+shell.state.connectionMode = 'standalone';
+globalThis.OwOUI = undefined;
+
+// 8. Canvas Dimensions bounds enforcement (default 8..1024, configurable up to 2048) + fail-closed .opix open
 assert.equal(shell.resizeDocument(7, 64, { mode: 'resize' }).ok, false);
 assert.equal(shell.resizeDocument(1025, 64, { mode: 'resize' }).ok, false);
+const badOpixBytes = new TextEncoder().encode(JSON.stringify({ format: 'opix-local-v1', width: 4, height: 4, cels: [] }));
+const badOpen = await shell.openProjectFromBytes(badOpixBytes);
+assert.equal(badOpen.ok, false, 'openProjectFromBytes must reject <8px .opix fail-closed');
+assert.equal(shell.renderer.canvasWidth, 40);
+assert.equal(shell.selection.width, 40);
 shell.setCanvasDimensionLimits(2048, 2048);
 elements.get('canvas-size-open-btn').dispatchEvent({ type: 'click' });
 assert.equal(elements.get('canvas-width-input').min, '8');
@@ -569,7 +627,7 @@ const r = new Canvas2DRenderer({
 });
 const tl = new TimelineController({ width: 64, height: 64, maxWidth: MAX_CANVAS_DIM, maxHeight: MAX_CANVAS_DIM });
 
-const badNums = [NaN, Infinity, -Infinity, -1, 0, 7, 2049];
+const badNums = [NaN, Infinity, -Infinity, Number.MAX_VALUE, -Number.MAX_VALUE, 1e306, -1, 0, 7, 2049];
 let maxObservedGridLines = 0;
 let ops = 0;
 

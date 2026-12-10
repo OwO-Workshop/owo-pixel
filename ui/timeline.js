@@ -223,28 +223,11 @@ export class TimelineController {
     this.maxHeight = limits.maxHeight;
     const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
     const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
-    this.width = Math.max(MIN_CANVAS_DIM, Math.min(this.maxWidth, rawW));
-    this.height = Math.max(MIN_CANVAS_DIM, Math.min(this.maxHeight, rawH));
-    const initialLayers = Array.isArray(opts.layerIds) && opts.layerIds.length > 0 ? opts.layerIds.slice() : [1];
-    this.layerIds = initialLayers.map((id) => Math.trunc(id));
-    this.activeLayerId = this.layerIds[0];
+    const initW = Math.max(MIN_CANVAS_DIM, Math.min(this.maxWidth, rawW));
+    const initH = Math.max(MIN_CANVAS_DIM, Math.min(this.maxHeight, rawH));
 
-    this._nextFrameId = 1;
-    this._nextCelId = 1;
     this._cels = new Map();
     this._celRefs = new Map();
-
-    this.frames = [];
-    this.tags = [];
-    this.activeTag = null;
-    this.direction = "forward";
-    this.looping = true;
-    this.state = "stopped";
-    this.sequencePos = 0;
-    this.activeFrameIndex = 0;
-    this.accumulatedMs = 0;
-    this.completedLoops = 0;
-
     this.onionSkin = {
       enabled: false,
       prevFrames: 1,
@@ -252,7 +235,7 @@ export class TimelineController {
       opacity: 35,
     };
 
-    this.addFrame(DEFAULT_FRAME_DURATION_MS);
+    this.resetDocument(initW, initH, { layerIds: opts.layerIds });
   }
 
   _allocCel(sourceRgba) {

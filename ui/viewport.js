@@ -139,10 +139,10 @@ export function canvasToScreen(canvasX, canvasY, viewport) {
 /** Compute the 9 integer screen origins for a 3x3 toroidal tile-wrap preview. */
 export function tileGhostOrigins(canvasWidth, canvasHeight, zoom, panX, panY) {
   const z = clampZoom(zoom);
-  const px = Number.isFinite(panX) ? Math.trunc(panX) : 0;
-  const py = Number.isFinite(panY) ? Math.trunc(panY) : 0;
-  const cw = Number.isFinite(canvasWidth) ? Math.max(0, Math.trunc(canvasWidth)) : 0;
-  const ch = Number.isFinite(canvasHeight) ? Math.max(0, Math.trunc(canvasHeight)) : 0;
+  const px = Number.isFinite(panX) && Math.abs(panX) <= 1e9 ? Math.trunc(panX) : 0;
+  const py = Number.isFinite(panY) && Math.abs(panY) <= 1e9 ? Math.trunc(panY) : 0;
+  const cw = Number.isFinite(canvasWidth) ? Math.max(0, Math.min(MAX_CANVAS_DIM, Math.trunc(canvasWidth))) : 0;
+  const ch = Number.isFinite(canvasHeight) ? Math.max(0, Math.min(MAX_CANVAS_DIM, Math.trunc(canvasHeight))) : 0;
   const tileW = cw * z;
   const tileH = ch * z;
 
@@ -418,9 +418,16 @@ export class Canvas2DRenderer {
     if (Number.isFinite(anchorScreenX) && Number.isFinite(anchorScreenY)) {
       const cx = (anchorScreenX - this.panX) / oldZoom;
       const cy = (anchorScreenY - this.panY) / oldZoom;
+      const nextPanX = Math.floor(anchorScreenX - cx * clamped);
+      const nextPanY = Math.floor(anchorScreenY - cy * clamped);
       this.zoom = clamped;
-      this.panX = Math.floor(anchorScreenX - cx * clamped);
-      this.panY = Math.floor(anchorScreenY - cy * clamped);
+      if (Number.isFinite(nextPanX) && Number.isFinite(nextPanY)) {
+        this.panX = nextPanX;
+        this.panY = nextPanY;
+      } else {
+        this.panX = this._centerPanX();
+        this.panY = this._centerPanY();
+      }
     } else {
       this.zoom = clamped;
       this.panX = this._centerPanX();
@@ -511,16 +518,22 @@ export class Canvas2DRenderer {
   }
 
   panBy(dx, dy) {
-    const scaledX = Number.isFinite(dx) ? Math.round(dx * PAN_FRAC_SCALE) : 0;
-    const scaledY = Number.isFinite(dy) ? Math.round(dy * PAN_FRAC_SCALE) : 0;
+    const scaledX = Number.isFinite(dx) && Math.abs(dx) <= 1e9 ? Math.round(dx * PAN_FRAC_SCALE) : 0;
+    const scaledY = Number.isFinite(dy) && Math.abs(dy) <= 1e9 ? Math.round(dy * PAN_FRAC_SCALE) : 0;
     const totalX = this._panFracX + scaledX;
     const intX = Math.trunc(totalX / PAN_FRAC_SCALE);
     this._panFracX = totalX - intX * PAN_FRAC_SCALE;
     const totalY = this._panFracY + scaledY;
     const intY = Math.trunc(totalY / PAN_FRAC_SCALE);
     this._panFracY = totalY - intY * PAN_FRAC_SCALE;
-    this.panX = Math.trunc(this.panX + intX);
-    this.panY = Math.trunc(this.panY + intY);
+    const nextX = Math.trunc(this.panX + intX);
+    const nextY = Math.trunc(this.panY + intY);
+    if (Number.isFinite(nextX)) {
+      this.panX = nextX;
+    }
+    if (Number.isFinite(nextY)) {
+      this.panY = nextY;
+    }
   }
 
   resizeViewport(width, height) {

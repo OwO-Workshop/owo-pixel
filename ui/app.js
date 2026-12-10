@@ -4,6 +4,7 @@ import {
   CANVAS_PRESETS,
   Canvas2DRenderer,
   DEFAULT_MAX_CANVAS_DIM,
+  MAX_CANVAS_DIM,
   MIN_CANVAS_DIM,
   normalizeCanvasLimits,
   screenToCanvas,
@@ -155,7 +156,6 @@ function initEditorShell() {
     drawing: false,
     drawingSecondary: false,
     panning: false,
-    panAnchor: null,
     spacePanHeld: false,
     spacePanDragged: false,
     spacePanPrevTool: null,
@@ -429,6 +429,7 @@ function initEditorShell() {
 
   function syncCanvasSize() {
     const rect = canvas.getBoundingClientRect();
+    const hasLayout = Number.isFinite(rect.width) && rect.width > 0 && Number.isFinite(rect.height) && rect.height > 0;
     const w = Math.max(1, Math.floor(rect.width || 512));
     const h = Math.max(1, Math.floor(rect.height || 512));
     if (canvas.width !== w || canvas.height !== h) {
@@ -439,7 +440,9 @@ function initEditorShell() {
         renderer.centerCanvas();
       }
     }
-    hasInitialViewportMount = true;
+    if (hasLayout) {
+      hasInitialViewportMount = true;
+    }
     renderer.scheduleRender();
   }
 
@@ -1615,13 +1618,30 @@ function initEditorShell() {
     if (!snap || !Number.isInteger(snap.width) || !Number.isInteger(snap.height)) {
       return false;
     }
+    const dimCheck = validateCanvasDimensions(snap.width, snap.height, {
+      maxWidth: MAX_CANVAS_DIM,
+      maxHeight: MAX_CANVAS_DIM,
+    });
+    if (!dimCheck.ok) {
+      return false;
+    }
+    if (snap.width > state.maxCanvasWidth || snap.height > state.maxCanvasHeight) {
+      setCanvasDimensionLimits(
+        Math.max(state.maxCanvasWidth, snap.width),
+        Math.max(state.maxCanvasHeight, snap.height)
+      );
+    }
     if (snap.width !== renderer.canvasWidth || snap.height !== renderer.canvasHeight) {
-      timeline.resizeCanvas(snap.width, snap.height, { preservePixels: false });
-      renderer.resizeCanvas(snap.width, snap.height, { preservePixels: false, fit: true });
+      const limits = { maxWidth: state.maxCanvasWidth, maxHeight: state.maxCanvasHeight };
+      const tlRes = timeline.resizeCanvas(snap.width, snap.height, { ...limits, preservePixels: false });
+      const renRes = renderer.resizeCanvas(snap.width, snap.height, { ...limits, preservePixels: false, fit: true });
+      if (!tlRes.ok || !renRes.ok) {
+        return false;
+      }
       selection.resize(snap.width, snap.height);
       renderer.setSelectionMask(selection);
-      procgen.setDimensions(snap.width, snap.height);
-      exporter.setDimensions(snap.width, snap.height);
+      procgen.setDimensions(snap.width, snap.height, limits);
+      exporter.setDimensions(snap.width, snap.height, limits);
     }
     if (Array.isArray(snap.palette) && snap.palette.length > 0) {
       palette.replacePalette(snap.palette);
@@ -2022,6 +2042,7 @@ function initEditorShell() {
       endPointerGesture(null);
     }
 
+    let beforeState = null;
     if (mode === "new") {
       timeline.stop();
       cancelPlaybackLoop();
@@ -2031,46 +2052,40 @@ function initEditorShell() {
       state.nextLayerId = 2;
       state.activeLayerId = 1;
       state.renamingLayerId = null;
+      state.lastSavePath = "project.opix";
       timeline.resetDocument(check.width, check.height, { ...limits, layerIds: [1] });
-      renderer.resizeCanvas(check.width, check.height, { ...limits, preservePixels: false, fit: true });
-      selection.resize(check.width, check.height);
-      selection.clear();
-      renderer.setSelectionMask(selection);
-      renderer.setSelectionPreview(null);
-      renderer.clearToolPreview();
-      procgen.setDimensions(check.width, check.height, limits);
-      exporter.setDimensions(check.width, check.height, limits);
       history.clear();
-      liveAgent.clearUndoHistory();
+    } else {
+      beforeState = captureDocumentSnapshot();
+      timeline.resizeCanvas(check.width, check.height, { ...limits, preservePixels });
+    }
 
-      state.revision += 1;
-      if (procgenStatus) {
-        procgenStatus.textContent = `${check.width}×${check.height} · ${procgen.state.clutBits}-bit`;
-      }
+    renderer.resizeCanvas(check.width, check.height, { ...limits, preservePixels: false, fit: true });
+    selection.resize(check.width, check.height);
+    if (mode === "new") {
+      selection.clear();
+    }
+    renderer.setSelectionMask(selection);
+    renderer.setSelectionPreview(null);
+    renderer.clearToolPreview();
+    procgen.setDimensions(check.width, check.height, limits);
+    exporter.setDimensions(check.width, check.height, limits);
+    liveAgent.clearUndoHistory();
+
+    state.revision += 1;
+    if (procgenStatus) {
+      procgenStatus.textContent = `${check.width}×${check.height} · ${procgen.state.clutBits}-bit`;
+    }
+    if (mode === "new") {
       renderLayers();
       renderTimeline();
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
+    }
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+
+    if (mode === "new") {
       setDirty(false);
     } else {
-      const beforeState = captureDocumentSnapshot();
-      timeline.resizeCanvas(check.width, check.height, { ...limits, preservePixels });
-      renderer.resizeCanvas(check.width, check.height, { ...limits, preservePixels: false, fit: true });
-      selection.resize(check.width, check.height);
-      renderer.setSelectionMask(selection);
-      renderer.setSelectionPreview(null);
-      renderer.clearToolPreview();
-      procgen.setDimensions(check.width, check.height, limits);
-      exporter.setDimensions(check.width, check.height, limits);
-      liveAgent.clearUndoHistory();
-
-      state.revision += 1;
-      if (procgenStatus) {
-        procgenStatus.textContent = `${check.width}×${check.height} · ${procgen.state.clutBits}-bit`;
-      }
-      compositeActiveFrameToCanvas();
-      updateViewportHud();
-
       const afterState = captureDocumentSnapshot();
       if (!opts.skipHistory) {
         history.pushDocState({
@@ -2083,16 +2098,31 @@ function initEditorShell() {
       setDirty(true);
     }
 
-    if (state.connectionMode === "connected" && state.docId) {
-      enqueueDaemonRpc(() =>
-        callDaemonRpc("pixel.doc_resize", {
-          doc_id: state.docId,
-          width: check.width,
-          height: check.height,
-          preserve_pixels: preservePixels,
-          actor: "human",
-        })
-      );
+    if (state.connectionMode === "connected") {
+      if (mode === "new") {
+        enqueueDaemonRpc(async () => {
+          const created = await callDaemonRpc("pixel.doc_create", {
+            width: check.width,
+            height: check.height,
+            color_mode: "rgba32",
+            actor: "human",
+          });
+          if (created.ok && created.output?.doc_id) {
+            setActiveDocId(created.output.doc_id);
+          }
+          return created;
+        });
+      } else if (state.docId) {
+        enqueueDaemonRpc(() =>
+          callDaemonRpc("pixel.doc_resize", {
+            doc_id: state.docId,
+            width: check.width,
+            height: check.height,
+            preserve_pixels: preservePixels,
+            actor: "human",
+          })
+        );
+      }
     }
     return { ok: true, width: check.width, height: check.height, mode };
   }
@@ -2139,7 +2169,11 @@ function initEditorShell() {
       reportRpcError("open .opix", decoded.error);
       return decoded;
     }
-    restoreDocumentSnapshot(decoded.doc);
+    if (!restoreDocumentSnapshot(decoded.doc)) {
+      const err = `invalid .opix canvas dimensions (${decoded.doc.width}×${decoded.doc.height})`;
+      reportRpcError("open .opix", err);
+      return { ok: false, error: err };
+    }
     history.clear();
     liveAgent.clearUndoHistory();
     state.revision += 1;
@@ -2201,19 +2235,25 @@ function initEditorShell() {
       }
     }
 
-    restoreDocumentSnapshot({
-      width: w,
-      height: h,
-      palette: Array.isArray(out.palette) ? out.palette : palette.palette,
-      layers,
-      activeLayerId: layers[0].id,
-      nextLayerId: Math.max(...layers.map((l) => l.id)) + 1,
-      frames,
-      activeFrameIndex: 0,
-      tags: Array.isArray(out.tags) ? out.tags : [],
-      activeTag: null,
-      cels,
-    });
+    if (
+      !restoreDocumentSnapshot({
+        width: w,
+        height: h,
+        palette: Array.isArray(out.palette) ? out.palette : palette.palette,
+        layers,
+        activeLayerId: layers[0].id,
+        nextLayerId: Math.max(...layers.map((l) => l.id)) + 1,
+        frames,
+        activeFrameIndex: 0,
+        tags: Array.isArray(out.tags) ? out.tags : [],
+        activeTag: null,
+        cels,
+      })
+    ) {
+      const err = `failed to restore opened document dimensions (${w}×${h})`;
+      reportRpcError("pixel.doc_open", err);
+      return { ok: false, error: err };
+    }
     history.clear();
     liveAgent.clearUndoHistory();
     state.lastSavePath = path;
@@ -3378,7 +3418,6 @@ function initEditorShell() {
     state.drawingSecondary = false;
     state.panning = false;
     delete canvas.dataset.panning;
-    state.panAnchor = null;
     state.lastPointer = null;
     state.lastCanvasPt = null;
     state.dragOrigin = null;
@@ -3518,13 +3557,10 @@ function initEditorShell() {
       canvas.setPointerCapture?.(ev.pointerId);
       state.panning = true;
       canvas.dataset.panning = "true";
-      state.panAnchor = {
+      state.lastPointer = {
         x: Number.isFinite(ev.clientX) ? ev.clientX : 0,
         y: Number.isFinite(ev.clientY) ? ev.clientY : 0,
-        panX: renderer.panX,
-        panY: renderer.panY,
       };
-      state.lastPointer = { x: state.panAnchor.x, y: state.panAnchor.y };
       renderer.resetPanRemainder();
       if (state.spacePanHeld) {
         state.spacePanDragged = true;
@@ -3548,10 +3584,9 @@ function initEditorShell() {
   });
 
   canvas.addEventListener("pointermove", (ev) => {
-    if (state.panning && state.panAnchor) {
+    if (state.panning && state.lastPointer) {
       if (Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
-        renderer.panX = Math.trunc(state.panAnchor.panX + Math.trunc(ev.clientX - state.panAnchor.x));
-        renderer.panY = Math.trunc(state.panAnchor.panY + Math.trunc(ev.clientY - state.panAnchor.y));
+        renderer.panBy(ev.clientX - state.lastPointer.x, ev.clientY - state.lastPointer.y);
         state.lastPointer = { x: ev.clientX, y: ev.clientY };
         renderer.scheduleRender();
       }
@@ -3581,6 +3616,15 @@ function initEditorShell() {
     renderer.scheduleRender();
   }, { passive: false });
 
+  function isAnyDialogOpen() {
+    return (
+      (exportDialog instanceof HTMLDialogElement && exportDialog.open) ||
+      (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open) ||
+      (timelineTagDialog instanceof HTMLDialogElement && timelineTagDialog.open) ||
+      (fileDialog instanceof HTMLDialogElement && fileDialog.open)
+    );
+  }
+
   function releaseSpacePan() {
     if (!state.spacePanHeld) {
       return;
@@ -3591,11 +3635,8 @@ function initEditorShell() {
     state.spacePanPrevTool = null;
     if (state.panning) {
       state.panning = false;
-      state.panAnchor = null;
+      delete canvas.dataset.panning;
       state.lastPointer = null;
-    }
-    if (canvas.dataset) {
-      canvas.dataset.spacePan = "false";
     }
     if (typeof prevTool === "string" && prevTool) {
       state.activeTool = prevTool;
@@ -3604,15 +3645,12 @@ function initEditorShell() {
   }
 
   document.addEventListener("keydown", (ev) => {
-    const anyDialogOpen =
-      (exportDialog instanceof HTMLDialogElement && exportDialog.open) ||
-      (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open) ||
-      (timelineTagDialog instanceof HTMLDialogElement && timelineTagDialog.open) ||
-      (fileDialog instanceof HTMLDialogElement && fileDialog.open);
+    const anyDialogOpen = isAnyDialogOpen();
 
     // Pillar 4/5 safety guarantee: Escape ALWAYS engages Instant Human Takeover Lock immediately,
     // even when focus is inside <input>, <select>, or <textarea>.
     if (ev.key === "Escape" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      releaseSpacePan();
       endPointerGesture(null);
       liveAgent.engageTakeover("escape_key");
       if (!anyDialogOpen) {
@@ -3688,6 +3726,9 @@ function initEditorShell() {
     const upper = ev.key.toUpperCase();
     const matched = TOOLS.find((t) => t.key === upper);
     if (matched) {
+      if (state.spacePanHeld) {
+        return;
+      }
       if (state.drawing) {
         endPointerGesture(null);
       }
@@ -3707,16 +3748,13 @@ function initEditorShell() {
       renderer.scheduleRender();
     } else if (ev.key === " " && !(ev.target instanceof HTMLButtonElement)) {
       ev.preventDefault();
-      if (ev.repeat || state.spacePanHeld || state.drawing) {
+      if (ev.repeat || state.spacePanHeld || state.drawing || state.panning) {
         return;
       }
       state.spacePanHeld = true;
       state.spacePanDragged = false;
       state.spacePanPrevTool = state.activeTool;
       state.activeTool = "pan";
-      if (canvas.dataset) {
-        canvas.dataset.spacePan = "true";
-      }
       renderTools();
     } else if (ev.key === "ArrowLeft" || ev.key === ",") {
       ev.preventDefault();
@@ -3741,7 +3779,7 @@ function initEditorShell() {
     }
     const dragged = state.spacePanDragged;
     releaseSpacePan();
-    if (!dragged) {
+    if (!dragged && !isAnyDialogOpen()) {
       togglePlayback();
     }
   });
