@@ -214,6 +214,34 @@ function toroidalValueNoise(x, y, width, height, periodX, periodY, seed) {
   return (top * (256 - ty) + bot * ty) >> 8;
 }
 
+/** Build a deterministic 16-color (4-bit) or 256-color (8-bit) RGBA CLUT for a biome preset. */
+export function buildBiomeClut(rawPreset, clutBits = 4) {
+  const preset = normalizeBiomePreset(rawPreset);
+  if (!preset) {
+    throw new Error(`unknown biome preset: ${String(rawPreset)}`);
+  }
+  const spec = PRESET_LOOKUP.get(preset);
+  const stops = spec.clut16;
+  if (clutBits !== 8) {
+    return stops.map((c) => [c[0], c[1], c[2], 255]);
+  }
+  const clut = [];
+  for (let v = 0; v < 256; v += 1) {
+    const scaled = v * 15;
+    const lo = Math.min(14, (scaled / 255) | 0);
+    const frac = scaled - lo * 255;
+    const c0 = stops[lo];
+    const c1 = stops[lo + 1];
+    clut.push([
+      (c0[0] + (((c1[0] - c0[0]) * frac) / 255)) | 0,
+      (c0[1] + (((c1[1] - c0[1]) * frac) / 255)) | 0,
+      (c0[2] + (((c1[2] - c0[2]) * frac) / 255)) | 0,
+      255,
+    ]);
+  }
+  return clut;
+}
+
 /** Generate a deterministic pure-integer toroidal biome RGBA preview buffer. */
 export function generateToroidalPreview(input) {
   const ser = serializeProcgenParams(input);
@@ -222,7 +250,7 @@ export function generateToroidalPreview(input) {
   }
   const { preset, seed, clut_bits: clutBits, dither, width, height } = ser.params;
   const spec = PRESET_LOOKUP.get(preset);
-  const stops = spec.clut16;
+  const clut = buildBiomeClut(preset, clutBits);
   const rgba = new Uint8ClampedArray(width * height * 4);
   const basePeriodX = Math.max(1, Math.min(spec.freq, width));
   const basePeriodY = Math.max(1, Math.min(spec.freq, height));
@@ -258,29 +286,15 @@ export function generateToroidalPreview(input) {
       }
 
       const off = (y * width + x) * 4;
-      if (clutBits === 4) {
-        const idx = (v >> 4) & 0x0f;
-        const c = stops[idx];
-        rgba[off] = c[0];
-        rgba[off + 1] = c[1];
-        rgba[off + 2] = c[2];
-        rgba[off + 3] = 255;
-      } else {
-        // 8-bit CLUT: linear integer interpolation between the 16 biome stops
-        const scaled = v * 15;
-        const lo = Math.min(14, (scaled / 255) | 0);
-        const frac = scaled - lo * 255;
-        const c0 = stops[lo];
-        const c1 = stops[lo + 1];
-        rgba[off] = (c0[0] + (((c1[0] - c0[0]) * frac) / 255)) | 0;
-        rgba[off + 1] = (c0[1] + (((c1[1] - c0[1]) * frac) / 255)) | 0;
-        rgba[off + 2] = (c0[2] + (((c1[2] - c0[2]) * frac) / 255)) | 0;
-        rgba[off + 3] = 255;
-      }
+      const c = clutBits === 4 ? clut[(v >> 4) & 0x0f] : clut[v & 0xff];
+      rgba[off] = c[0];
+      rgba[off + 1] = c[1];
+      rgba[off + 2] = c[2];
+      rgba[off + 3] = 255;
     }
   }
 
-  return { rgba, width, height, preset, seed, clutBits, dither };
+  return { rgba, clut, width, height, preset, seed, clutBits, dither };
 }
 
 /** Stateful procgen panel controller emitting live DirtyRect previews and daemon RPCs. */
@@ -352,6 +366,7 @@ export class ProcgenPanelController {
       params: ser.params,
       dirtyRect,
       rgba: generated.rgba,
+      clut: generated.clut,
     };
   }
 
