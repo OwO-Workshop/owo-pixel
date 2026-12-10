@@ -13,6 +13,7 @@ import { TimelineController } from "./timeline.js";
 import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
 import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
 import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
+import { PaletteController, parseHexColor, rgbaToHex } from "./palette.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -25,37 +26,6 @@ const TOOLS = Object.freeze([
   { id: "pan", label: "Pan", key: "H" },
 ]);
 
-// Default 16-color OwO Brass / PS1-ready CLUT palette
-const DEFAULT_PALETTE = Object.freeze([
-  [16, 17, 19, 255],
-  [38, 41, 48, 255],
-  [94, 94, 94, 255],
-  [236, 234, 228, 255],
-  [200, 168, 107, 255],
-  [222, 192, 132, 255],
-  [141, 180, 255, 255],
-  [124, 92, 255, 255],
-  [57, 197, 207, 255],
-  [86, 211, 100, 255],
-  [227, 179, 65, 255],
-  [255, 106, 92, 255],
-  [184, 92, 56, 255],
-  [107, 142, 78, 255],
-  [65, 96, 140, 255],
-  [40, 42, 92, 255],
-]);
-
-function rgbaToHex(rgba) {
-  return (
-    "#" +
-    rgba
-      .slice(0, 3)
-      .map((c) => (c & 255).toString(16).padStart(2, "0"))
-      .join("")
-      .toUpperCase()
-  );
-}
-
 function initEditorShell() {
   const canvas = document.getElementById("pixel-canvas");
   if (!(canvas instanceof HTMLCanvasElement)) {
@@ -66,11 +36,21 @@ function initEditorShell() {
     return;
   }
 
+  const palette = new PaletteController({
+    docId: "doc-active",
+    onChange: () => {
+      syncPaletteStateMirror();
+      renderPalette();
+      updateViewportHud();
+    },
+  });
+
   const state = {
     docId: "doc-active",
     activeTool: "pencil",
-    activeColorIndex: 4, // OwO Brass
-    palette: DEFAULT_PALETTE.map((c) => c.slice()),
+    activeColorIndex: palette.activeColorIndex,
+    secondaryColorIndex: palette.secondaryColorIndex,
+    palette: palette.palette,
     layers: [
       { id: 1, name: "Layer 1", visible: true },
       { id: 2, name: "Background", visible: true },
@@ -79,9 +59,16 @@ function initEditorShell() {
     revision: 0,
     takeoverActive: false,
     drawing: false,
+    drawingSecondary: false,
     panning: false,
     lastPointer: null,
   };
+
+  function syncPaletteStateMirror() {
+    state.palette = palette.palette;
+    state.activeColorIndex = palette.activeColorIndex;
+    state.secondaryColorIndex = palette.secondaryColorIndex;
+  }
 
   const renderer = new Canvas2DRenderer({
     ctx,
@@ -139,6 +126,14 @@ function initEditorShell() {
   const layerList = document.getElementById("layer-list");
   const paletteGrid = document.getElementById("palette-grid");
   const paletteActiveHex = document.getElementById("palette-active-hex");
+  const paletteFgChip = document.getElementById("palette-fg-chip");
+  const paletteBgChip = document.getElementById("palette-bg-chip");
+  const paletteSwapBtn = document.getElementById("palette-swap-btn");
+  const paletteColorInput = document.getElementById("palette-color-input");
+  const paletteHexInput = document.getElementById("palette-hex-input");
+  const paletteAddBtn = document.getElementById("palette-add-btn");
+  const paletteEditBtn = document.getElementById("palette-edit-btn");
+  const paletteRemoveBtn = document.getElementById("palette-remove-btn");
 
   // Timeline dock DOM elements
   const timelinePlayBtn = document.getElementById("timeline-play-btn");
@@ -305,38 +300,69 @@ function initEditorShell() {
     }
   }
 
+  function fillChipCanvas(el, rgba) {
+    if (!(el instanceof HTMLCanvasElement)) {
+      return;
+    }
+    const cctx = el.getContext("2d");
+    if (cctx) {
+      cctx.fillStyle = rgbaToHex(rgba);
+      cctx.fillRect(0, 0, el.width, el.height);
+    }
+  }
+
   function renderPalette() {
     if (!paletteGrid) {
       return;
     }
+    paletteGrid.dataset.dense = String(palette.palette.length > 16);
     paletteGrid.replaceChildren();
-    state.palette.forEach((rgba, idx) => {
+    palette.palette.forEach((rgba, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "pixel-swatch";
       btn.setAttribute("role", "option");
-      btn.setAttribute("aria-selected", String(idx === state.activeColorIndex));
+      btn.setAttribute("aria-selected", String(idx === palette.activeColorIndex));
+      btn.dataset.secondary = String(idx === palette.secondaryColorIndex);
       btn.setAttribute("aria-label", `Color ${idx}: ${rgbaToHex(rgba)}`);
 
       const chip = document.createElement("canvas");
       chip.className = "pixel-swatch-chip";
       chip.width = 16;
       chip.height = 16;
-      const cctx = chip.getContext("2d");
-      if (cctx) {
-        cctx.fillStyle = rgbaToHex(rgba);
-        cctx.fillRect(0, 0, 16, 16);
-      }
+      fillChipCanvas(chip, rgba);
       btn.appendChild(chip);
 
       btn.addEventListener("click", () => {
-        state.activeColorIndex = idx;
-        renderPalette();
+        palette.selectPrimary(idx);
+      });
+      btn.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        palette.selectSecondary(idx);
       });
       paletteGrid.appendChild(btn);
     });
+
+    const fg = palette.primaryColor();
+    const bg = palette.secondaryColor();
+    const fgHex = rgbaToHex(fg);
+    fillChipCanvas(paletteFgChip, fg);
+    fillChipCanvas(paletteBgChip, bg);
+
     if (paletteActiveHex) {
-      paletteActiveHex.textContent = rgbaToHex(state.palette[state.activeColorIndex]);
+      paletteActiveHex.textContent = fgHex;
+    }
+    if (paletteColorInput instanceof HTMLInputElement) {
+      paletteColorInput.value = fgHex.toLowerCase();
+    }
+    if (paletteHexInput instanceof HTMLInputElement && document.activeElement !== paletteHexInput) {
+      paletteHexInput.value = fgHex;
+    }
+    if (paletteRemoveBtn instanceof HTMLButtonElement) {
+      paletteRemoveBtn.disabled = palette.palette.length <= 1;
+    }
+    if (paletteAddBtn instanceof HTMLButtonElement) {
+      paletteAddBtn.disabled = palette.palette.length >= palette.maxPaletteSize;
     }
   }
 
@@ -584,10 +610,19 @@ function initEditorShell() {
       state.revision = Math.max(state.revision, ev.revision);
       liveAgent.handlePixelEvent(ev);
       updateViewportHud();
+      if (
+        (ev.label === "palette_set" && ev.actor !== "human") ||
+        (typeof ev.label === "string" && ev.label.startsWith("noise:")) ||
+        ev.kind === "undone" ||
+        ev.kind === "redone"
+      ) {
+        void palette.syncFromDaemon();
+      }
     },
     onDocChanged: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
       updateViewportHud();
+      void palette.syncFromDaemon();
     },
     onLockChanged: (ev) => {
       liveAgent.syncLockFromDaemon(ev);
@@ -638,12 +673,21 @@ function initEditorShell() {
     return { ok: true, width: check.width, height: check.height, mode };
   }
 
+  let lastProcgenClutKey = null;
+
   function runProcgenPreview() {
     const preset = procgenBiomeSelect instanceof HTMLSelectElement ? procgenBiomeSelect.value : "rock";
     const seed = normalizeSeed(procgenSeedInput instanceof HTMLInputElement ? procgenSeedInput.value : 1337);
     const clutBits = procgenClutSelect instanceof HTMLSelectElement && procgenClutSelect.value === "8" ? 8 : 4;
     const dither = procgenDitherSelect instanceof HTMLSelectElement ? procgenDitherSelect.value : "bayer4x4";
     const res = procgen.preview({ preset, seed, clutBits, dither });
+    if (res.ok && res.clut) {
+      const clutKey = `${res.params.preset}:${res.params.clut_bits}`;
+      if (clutKey !== lastProcgenClutKey) {
+        lastProcgenClutKey = clutKey;
+        palette.replacePalette(res.clut);
+      }
+    }
     if (res.ok && procgenStatus) {
       procgenStatus.textContent = `.${res.params.preset} #${res.params.seed} · ${res.params.clut_bits}b`;
     }
@@ -689,6 +733,43 @@ function initEditorShell() {
     state.activeLayerId = nextId;
     renderLayers();
     renderTimeline();
+  });
+
+  // Palette dock custom color picker, FG/BG swap, and swatch CRUD listeners
+  paletteSwapBtn?.addEventListener("click", () => {
+    palette.swapColors();
+  });
+  if (paletteColorInput instanceof HTMLInputElement) {
+    paletteColorInput.addEventListener("input", () => {
+      if (paletteHexInput instanceof HTMLInputElement) {
+        paletteHexInput.value = paletteColorInput.value.toUpperCase();
+      }
+    });
+  }
+  if (paletteHexInput instanceof HTMLInputElement) {
+    paletteHexInput.addEventListener("input", () => {
+      const parsed = parseHexColor(paletteHexInput.value);
+      if (parsed && paletteColorInput instanceof HTMLInputElement) {
+        paletteColorInput.value = rgbaToHex(parsed).toLowerCase();
+      }
+    });
+    paletteHexInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        palette.editSwatch(palette.activeColorIndex, paletteHexInput.value);
+      }
+    });
+  }
+  paletteAddBtn?.addEventListener("click", () => {
+    const raw = paletteHexInput instanceof HTMLInputElement ? paletteHexInput.value : paletteColorInput?.value;
+    palette.addSwatch(raw);
+  });
+  paletteEditBtn?.addEventListener("click", () => {
+    const raw = paletteHexInput instanceof HTMLInputElement ? paletteHexInput.value : paletteColorInput?.value;
+    palette.editSwatch(palette.activeColorIndex, raw);
+  });
+  paletteRemoveBtn?.addEventListener("click", () => {
+    palette.removeSwatch(palette.activeColorIndex);
   });
 
   // Timeline dock event listeners
@@ -837,6 +918,9 @@ function initEditorShell() {
     if (procgenStatus) {
       procgenStatus.textContent = res.ok ? `Applied (${res.mode})` : `Err: ${res.error}`;
     }
+    if (res.ok && res.mode === "daemon") {
+      void palette.syncFromDaemon();
+    }
   });
 
   // New / Resize Canvas dialog wiring
@@ -983,7 +1067,7 @@ function initEditorShell() {
     }
   });
 
-  function applyPointerToolAt(pt) {
+  function applyPointerToolAt(pt, useSecondary = false) {
     if (hudCoords) {
       hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
@@ -998,16 +1082,16 @@ function initEditorShell() {
     } else if (state.activeTool === "eyedropper") {
       const px = renderer.getPixel(pt.x, pt.y);
       if (px && px[3] > 0) {
-        state.palette[state.activeColorIndex] = px;
-        renderPalette();
+        palette.pickColor(px, useSecondary ? "secondary" : "primary");
       }
     } else if (state.activeTool === "pencil") {
+      const color = useSecondary ? palette.secondaryColor() : palette.primaryColor();
       writeCelPixel(
         state.activeLayerId,
         timeline.activeFrameIndex,
         pt.x,
         pt.y,
-        state.palette[state.activeColorIndex]
+        color
       );
       state.revision += 1;
       compositeActiveFrameToCanvas();
@@ -1022,6 +1106,7 @@ function initEditorShell() {
 
   function endPointerGesture() {
     state.drawing = false;
+    state.drawingSecondary = false;
     state.panning = false;
     state.lastPointer = null;
   }
@@ -1042,6 +1127,10 @@ function initEditorShell() {
     agentFeedToggle.setAttribute("aria-expanded", String(!nextHidden));
   });
 
+  canvas.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+  });
+
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
       canvas.setPointerCapture?.(ev.pointerId);
@@ -1049,15 +1138,17 @@ function initEditorShell() {
       state.lastPointer = { x: ev.clientX, y: ev.clientY };
       return;
     }
-    if (ev.button !== 0) {
+    if (ev.button !== 0 && ev.button !== 2) {
       return;
     }
+    const useSecondary = ev.button === 2;
     // Capture pointer coordinate BEFORE showing #takeover-banner so layout shift cannot offset the stroke.
     const pt = canvasPointFromEvent(ev);
     void liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
-    state.drawing = true;
-    applyPointerToolAt(pt);
+    state.drawing = state.activeTool !== "eyedropper";
+    state.drawingSecondary = useSecondary;
+    applyPointerToolAt(pt, useSecondary);
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -1069,7 +1160,7 @@ function initEditorShell() {
     }
     const pt = canvasPointFromEvent(ev);
     if (state.drawing) {
-      applyPointerToolAt(pt);
+      applyPointerToolAt(pt, state.drawingSecondary);
     } else if (hudCoords) {
       hudCoords.textContent = pt.inBounds ? `X: ${pt.x} Y: ${pt.y}` : "X: — Y: —";
     }
@@ -1110,7 +1201,11 @@ function initEditorShell() {
     if (anyDialogOpen) {
       return;
     }
-    if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
+    if (
+      ev.target instanceof HTMLSelectElement ||
+      ev.target instanceof HTMLInputElement ||
+      ev.target instanceof HTMLTextAreaElement
+    ) {
       return;
     }
     if (ev.key === "Escape") {
@@ -1125,7 +1220,9 @@ function initEditorShell() {
       renderTools();
       return;
     }
-    if (ev.key === "=" || ev.key === "+") {
+    if (upper === "X") {
+      palette.swapColors();
+    } else if (ev.key === "=" || ev.key === "+") {
       renderer.setZoom(stepZoom(renderer.zoom, 1));
       updateViewportHud();
       renderer.scheduleRender();
@@ -1159,12 +1256,14 @@ function initEditorShell() {
   syncCanvasSize();
   updateViewportHud();
   stream.connect();
+  void palette.syncFromDaemon();
 
   // Expose shell handle for PIX-14/PIX-15 hooks and deterministic verification
   globalThis.__owoPixelShell = Object.freeze({
     renderer,
     stream,
     state,
+    palette,
     timeline,
     procgen,
     exporter,

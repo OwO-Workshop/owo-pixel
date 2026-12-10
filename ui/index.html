@@ -90,6 +90,20 @@
           <h2>Palette</h2>
           <span id="palette-active-hex" class="owo-mono owo-muted">#C8A86B</span>
         </div>
+        <div class="pixel-fgbg-row">
+          <div class="pixel-fgbg-stack" aria-label="Foreground and background colors">
+            <canvas id="palette-bg-chip" class="pixel-fgbg-chip pixel-fgbg-chip--bg" width="24" height="24" title="Background color (Right-click)"></canvas>
+            <canvas id="palette-fg-chip" class="pixel-fgbg-chip pixel-fgbg-chip--fg" width="24" height="24" title="Foreground color (Left-click)"></canvas>
+          </div>
+          <button id="palette-swap-btn" type="button" class="owo-btn pixel-btn-sm owo-mono" title="Swap FG/BG (X)" aria-label="Swap foreground and background colors">⇄ X</button>
+          <input id="palette-color-input" type="color" class="pixel-color-input" value="#c8a86b" aria-label="Pick custom color">
+          <input id="palette-hex-input" type="text" class="pixel-input pixel-hex-input owo-mono" value="#C8A86B" maxlength="7" aria-label="Hex color value">
+        </div>
+        <div class="pixel-inline-row pixel-palette-crud">
+          <button id="palette-add-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Add swatch">+ Add</button>
+          <button id="palette-edit-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Update active swatch">Update</button>
+          <button id="palette-remove-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Remove active swatch">− Del</button>
+        </div>
         <div id="palette-grid" class="pixel-palette-grid" role="listbox" aria-label="Color palette"></div>
       </section>
 
