@@ -25,7 +25,7 @@ use owo_pixeld::ctl::{
 };
 use owo_pixeld::logging::{
     OwoLoggingSettings, load_owo_logging_settings, parse_owo_logging_toml,
-    reload_level_from_owo_config, resolve_pixel_log_level,
+    reload_level_from_owo_config,
 };
 use owo_pixeld::policy::ApprovalRequirements;
 use serde_json::{Map, Value, json};
@@ -155,22 +155,23 @@ mux = "trace"
     assert_eq!(parsed.max_file_mb, 25);
     assert_eq!(parsed.max_rotated_files, 8);
 
-    // Precedence: OWO_LOG > logging.services.pixel > logging.level > info
-    assert_eq!(
-        resolve_pixel_log_level(Some(LogLevel::Trace), &parsed),
-        LogLevel::Trace
-    );
-    assert_eq!(resolve_pixel_log_level(None, &parsed), LogLevel::Debug);
-
-    let global_only = OwoLoggingSettings {
-        level: LogLevel::Warn,
-        pixel_level: None,
-        ..OwoLoggingSettings::default()
-    };
-    assert_eq!(resolve_pixel_log_level(None, &global_only), LogLevel::Warn);
-
-    let defaults = OwoLoggingSettings::default();
-    assert_eq!(resolve_pixel_log_level(None, &defaults), LogLevel::Info);
+    // Runtime OWO_LOG precedence: env_override wins over configured level & set_level()
+    let dir = unique_tmp_dir("t1-prec");
+    let logger_with_env = OwoLogger::new(LoggerConfig {
+        service: "pixel".into(),
+        level: parsed.pixel_level.unwrap_or(parsed.level),
+        log_dir: Some(dir.join("logs")),
+        max_file_bytes: 1024 * 1024,
+        max_rotated_files: 2,
+        env_override: Some(LogLevel::Trace),
+    })
+    .expect("construct logger with env override");
+    assert_eq!(logger_with_env.level(), LogLevel::Debug);
+    assert_eq!(logger_with_env.effective_level(), LogLevel::Trace);
+    logger_with_env.set_level(LogLevel::Warn);
+    assert_eq!(logger_with_env.level(), LogLevel::Warn);
+    assert_eq!(logger_with_env.effective_level(), LogLevel::Trace);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -271,7 +272,9 @@ fn tier2_daemon_emits_structured_jsonl_and_reloads_via_standalone_watcher() {
     })
     .expect("bind server")
     .with_logger(Arc::clone(&logger))
-    .with_owo_config_path(owo_toml.clone());
+    .expect("attach logger")
+    .with_owo_config_path(owo_toml.clone())
+    .expect("attach owo.toml path");
 
     let state = server.state();
     let handle = thread::spawn(move || server.serve());
@@ -340,6 +343,46 @@ fn tier2_daemon_emits_structured_jsonl_and_reloads_via_standalone_watcher() {
                 && recs.iter().any(|r| r["event"] == "event_hub.subscribed")
         }),
         "expected level_reloaded, debug rpc.dispatch, and event_hub.subscribed records"
+    );
+
+    // Raising level above Info (to Warn) must still audit logging.level_reloaded before filtering.
+    fs::write(
+        &owo_toml,
+        "schema_version = 1\n\n[logging]\nlevel = \"warn\"\n",
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || logger.level() == LogLevel::Warn),
+        "standalone watcher must hot-reload logger level to warn"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            read_jsonl_records(&logger.log_path()).iter().any(|r| {
+                r["event"] == "logging.level_reloaded" && r["fields"]["new_level"] == "warn"
+            })
+        }),
+        "transition to warn must emit logging.level_reloaded before raising filter"
+    );
+
+    // Lagged EventHub subscriber eviction emits structured event_hub.subscriber_evicted.
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    state
+        .hub
+        .subscribe(999, &["pixel.*".into()], tx)
+        .expect("subscribe slow sync client");
+    for _ in 0..2 {
+        let mut p = Map::new();
+        p.insert("command".into(), json!("pixel.doc_create"));
+        p.insert("arguments".into(), json!({ "width": 8, "height": 8 }));
+        client.call("command.invoke", p).expect("doc_create");
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            read_jsonl_records(&logger.log_path()).iter().any(|r| {
+                r["event"] == "event_hub.subscriber_evicted" && r["fields"]["reason"] == "lagged"
+            })
+        }),
+        "expected event_hub.subscriber_evicted warn record"
     );
 
     drop(client);
@@ -464,7 +507,9 @@ fn tier2_owod_config_changed_notification_reloads_level_live() {
     })
     .expect("bind server")
     .with_logger(Arc::clone(&logger))
-    .with_owo_config_path(owo_toml);
+    .expect("attach logger")
+    .with_owo_config_path(owo_toml)
+    .expect("attach owo.toml path");
 
     let state = server.state();
     let handle = thread::spawn(move || server.serve());
@@ -601,7 +646,7 @@ fn tier4_adversarial_symlink_malformed_and_oversized_configs_fail_closed() {
     let sym_logger = OwoLogger::new(LoggerConfig {
         service: "pixel".into(),
         level: LogLevel::Info,
-        log_dir: Some(sym_log_dir),
+        log_dir: Some(sym_log_dir.clone()),
         max_file_bytes: 1024,
         max_rotated_files: 2,
         env_override: None,
@@ -613,6 +658,39 @@ fn tier4_adversarial_symlink_malformed_and_oversized_configs_fail_closed() {
             .is_err()
     );
     assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+
+    // 5. Group-writable log dir (0o770) is rejected fail-closed.
+    fs::remove_file(sym_log_dir.join("pixel.jsonl")).unwrap();
+    fs::set_permissions(&sym_log_dir, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        sym_logger
+            .log(LogLevel::Info, "pixel::test", "test.perms", Map::new())
+            .is_err()
+    );
+
+    // 6. ADR-0002 redaction holds even at Trace level.
+    logger.set_level(LogLevel::Trace);
+    let mut secret_fields = Map::new();
+    secret_fields.insert("password".into(), json!("hunter2"));
+    secret_fields.insert("transcript".into(), json!("private speech"));
+    let fake_gh = ["ghp", "_abcdefghijklmnopqrstuvwxyz1234"].concat();
+    secret_fields.insert("context".into(), json!(fake_gh));
+    logger
+        .log(
+            LogLevel::Trace,
+            "pixel::trace",
+            "trace.probe",
+            secret_fields,
+        )
+        .expect("emit trace record");
+    let trace_recs = read_jsonl_records(&logger.log_path());
+    let trace_rec = trace_recs
+        .iter()
+        .find(|r| r["event"] == "trace.probe")
+        .expect("trace record present");
+    assert_eq!(trace_rec["fields"]["password"], REDACTED);
+    assert_eq!(trace_rec["fields"]["transcript"], REDACTED);
+    assert_eq!(trace_rec["fields"]["context"], REDACTED);
 
     let _ = fs::remove_dir_all(&dir);
 }

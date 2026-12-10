@@ -397,7 +397,7 @@ fn serve_daemon(
     };
 
     let owo_cfg_path = default_owo_config_path();
-    let _ = init_pixel_logger(owo_cfg_path.as_deref(), None);
+    init_pixel_logger(owo_cfg_path.as_deref());
 
     let log_fatal = |stage: &str, err: &owo_pixeld::error::DaemonError| {
         log_global(
@@ -409,6 +409,7 @@ fn serve_daemon(
                 "error_code": err.code(),
             })),
         );
+        eprintln!("owo-pixeld [{}]: {err}", err.code());
     };
 
     let cfg_path = match config_path {
@@ -481,11 +482,11 @@ fn serve_daemon(
         allowed_roots_override: None,
         approval_requirements,
     };
-    let server = match DaemonServer::bind(opts) {
-        Ok(s) => match owo_cfg_path {
-            Some(p) => s.with_owo_config_path(p),
-            None => s,
-        },
+    let server = match DaemonServer::bind(opts).and_then(|s| match owo_cfg_path {
+        Some(p) => s.with_owo_config_path(p),
+        None => Ok(s),
+    }) {
+        Ok(s) => s,
         Err(err) => {
             log_fatal("bind", &err);
             return ExitCode::FAILURE;

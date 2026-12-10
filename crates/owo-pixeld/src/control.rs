@@ -30,7 +30,8 @@ use crate::ctl::{
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
 use crate::logging::{
-    emit_to, json_fields, reload_level_from_owo_config, spawn_owo_config_watcher,
+    emit_to, json_fields, reload_level_from_owo_config, resolve_active_logger,
+    spawn_owo_config_watcher,
 };
 use crate::paths::{default_workspace_export_roots, ensure_state_dir, expand_tilde};
 use crate::peer_auth::{VerifiedPeer, bind_secure_unix_listener, set_nosigpipe, verify_peer};
@@ -443,13 +444,6 @@ impl std::fmt::Debug for DaemonState {
 }
 
 impl DaemonState {
-    fn active_logger(&self) -> Option<&OwoLogger> {
-        match self.logger.as_deref() {
-            Some(l) => Some(l),
-            None => OwoLogger::global(),
-        }
-    }
-
     fn log(
         &self,
         level: LogLevel,
@@ -546,23 +540,26 @@ impl DaemonServer {
         })
     }
 
-    /// Attach an explicit [`OwoLogger`] instance (used by tests to isolate the JSONL sink).
-    #[must_use]
-    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Self {
-        if let Some(st) = Arc::get_mut(&mut self.state) {
-            st.hub.logger = Some(Arc::clone(&logger));
-            st.logger = Some(logger);
-        }
-        self
+    /// Attach an explicit [`OwoLogger`] instance (must be called before [`DaemonServer::state`]).
+    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Result<Self, DaemonError> {
+        let st = Arc::get_mut(&mut self.state).ok_or_else(|| {
+            DaemonError::ConfigInvalid("with_logger must be called before state() is shared".into())
+        })?;
+        st.hub.logger = Some(Arc::clone(&logger));
+        st.logger = Some(logger);
+        Ok(self)
     }
 
-    /// Configure the `~/.config/owo/owo.toml` path monitored for live `[logging]` level reload.
-    #[must_use]
-    pub fn with_owo_config_path(mut self, path: PathBuf) -> Self {
-        if let Some(st) = Arc::get_mut(&mut self.state) {
-            st.owo_config_path = Some(path);
-        }
-        self
+    /// Configure the `~/.config/owo/owo.toml` path monitored for live `[logging]` level reload
+    /// (must be called before [`DaemonServer::state`]).
+    pub fn with_owo_config_path(mut self, path: PathBuf) -> Result<Self, DaemonError> {
+        let st = Arc::get_mut(&mut self.state).ok_or_else(|| {
+            DaemonError::ConfigInvalid(
+                "with_owo_config_path must be called before state() is shared".into(),
+            )
+        })?;
+        st.owo_config_path = Some(path);
+        Ok(self)
     }
 
     /// Shared handle to daemon state (for graceful shutdown or inspection in tests).
@@ -579,6 +576,7 @@ impl DaemonServer {
             spawn_owo_config_watcher(
                 cfg_path,
                 self.state.logger.clone(),
+                Arc::clone(&self.state.owod_connected),
                 Arc::clone(&self.state.shutdown),
             )
         });
@@ -848,9 +846,10 @@ fn handle_owod_notify(method: &str, params: &Map<String, Value>, state: &DaemonS
         LogContext::default(),
         json_fields(json!({ "file": file.unwrap_or("owo.toml") })),
     );
-    if let (Some(logger), Some(cfg_path)) =
-        (state.active_logger(), state.owo_config_path.as_deref())
-    {
+    if let (Some(logger), Some(cfg_path)) = (
+        resolve_active_logger(state.logger.as_deref()),
+        state.owo_config_path.as_deref(),
+    ) {
         let _ = reload_level_from_owo_config(logger, cfg_path, "owod_config_changed");
     }
 }
