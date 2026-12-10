@@ -32,21 +32,19 @@ const PRIMARY_LABELS = Object.freeze({
   select: "Select",
 });
 
+const LIGHT_THEME_IDS = new Set(["slate_light", "monochrome_light"]);
+
 export function resolveThemeFromSearch(search) {
   if (typeof search !== "string" || search.length <= 1) {
     return null;
   }
-  try {
-    const params = new URLSearchParams(search);
-    const raw = params.get("theme");
-    if (typeof raw !== "string") {
-      return null;
-    }
-    const normalized = raw.trim().toLowerCase().replace(/-/g, "_");
-    return VALID_THEME_IDS.has(normalized) ? normalized : null;
-  } catch (_err) {
+  const params = new URLSearchParams(search);
+  const raw = params.get("theme");
+  if (typeof raw !== "string") {
     return null;
   }
+  const normalized = raw.trim().toLowerCase().replace(/-/g, "_");
+  return VALID_THEME_IDS.has(normalized) ? normalized : null;
 }
 
 export function bootstrapEmbeddedEnvironment({
@@ -54,7 +52,8 @@ export function bootstrapEmbeddedEnvironment({
   search = typeof globalThis.location === "object" && typeof globalThis.location?.search === "string"
     ? globalThis.location.search
     : "",
-  docEl = typeof document !== "undefined" ? document.documentElement : null,
+  doc = typeof document !== "undefined" ? document : null,
+  docEl = doc ? doc.documentElement : null,
 } = {}) {
   let embedded = false;
   if (owo && typeof owo.syncEmbeddedMode === "function") {
@@ -76,6 +75,18 @@ export function bootstrapEmbeddedEnvironment({
     theme = owo.getTheme();
   } else if (docEl?.dataset?.owoTheme) {
     theme = docEl.dataset.owoTheme;
+  }
+
+  if (theme && doc) {
+    const scheme = LIGHT_THEME_IDS.has(theme) ? "light" : "dark";
+    const meta = typeof doc.querySelector === "function" ? doc.querySelector('meta[name="color-scheme"]') : null;
+    if (meta && typeof meta.setAttribute === "function") {
+      meta.setAttribute("content", scheme);
+    }
+    const themeSelect = typeof doc.getElementById === "function" ? doc.getElementById("theme-select") : null;
+    if (themeSelect && "value" in themeSelect) {
+      themeSelect.value = theme;
+    }
   }
 
   return { embedded, theme };
@@ -218,7 +229,7 @@ export function mountEmbeddedStudio({
   onToggleTakeover = () => {},
   onEmbeddedChange = () => {},
 } = {}) {
-  const env = bootstrapEmbeddedEnvironment({ docEl: doc?.documentElement || null });
+  const env = bootstrapEmbeddedEnvironment({ doc, docEl: doc?.documentElement || null });
   const ctrl = createEmbeddedStudioController({
     elements: {
       toolList: doc?.getElementById("embedded-tool-list"),
@@ -235,6 +246,7 @@ export function mountEmbeddedStudio({
     },
     tools,
     createIcon,
+    createElement: doc && typeof doc.createElement === "function" ? (tag) => doc.createElement(tag) : undefined,
     getActiveTool,
     onSelectTool,
     onZoomStep,

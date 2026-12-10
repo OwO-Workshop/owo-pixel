@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import {
   EMBEDDED_TOOL_IDS,
   resolveThemeFromSearch,
+  bootstrapEmbeddedEnvironment,
   createEmbeddedStudioController,
+  mountEmbeddedStudio,
 } from "../ui/embedded.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -16,32 +18,17 @@ const UI_DIR = path.resolve(__dirname, "../ui");
 function makeFakeElement(tag = "div") {
   const listeners = new Map();
   const attrs = new Map();
-  const classes = new Set();
   const children = [];
   return {
     tagName: tag.toUpperCase(),
     dataset: {},
     hidden: false,
     disabled: false,
+    value: "",
     textContent: "",
     title: "",
     className: "",
     children,
-    classList: {
-      add: (...names) => names.forEach((n) => classes.add(n)),
-      remove: (...names) => names.forEach((n) => classes.delete(n)),
-      toggle: (name, force) => {
-        if (force === undefined) {
-          if (classes.has(name)) classes.delete(name);
-          else classes.add(name);
-          return classes.has(name);
-        }
-        if (force) classes.add(name);
-        else classes.delete(name);
-        return Boolean(force);
-      },
-      contains: (name) => classes.has(name),
-    },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
     addEventListener: (ev, fn) => {
@@ -211,4 +198,43 @@ test("EmbeddedStudioController wires compact tool strip, zoom, history, and Huma
   ctrl.applyEmbeddedDefaults(true);
   assert.equal(agentFeedList.hidden, true);
   assert.equal(agentFeedToggle.getAttribute("aria-expanded"), "false");
+});
+
+test("bootstrapEmbeddedEnvironment and mountEmbeddedStudio sync light color-scheme and injected doc", () => {
+  const docEl = makeFakeElement("html");
+  docEl.dataset.owoEmbedded = "true";
+  docEl.dataset.owoTheme = "slate_light";
+  const colorSchemeMeta = makeFakeElement("meta");
+  const themeSelect = makeFakeElement("select");
+  const toolList = makeFakeElement("div");
+  const agentFeedToggle = makeFakeElement("button");
+  const agentFeedList = makeFakeElement("ul");
+
+  const elementsById = new Map([
+    ["theme-select", themeSelect],
+    ["embedded-tool-list", toolList],
+    ["agent-feed-toggle", agentFeedToggle],
+    ["agent-feed-list", agentFeedList],
+  ]);
+  const fakeDoc = {
+    documentElement: docEl,
+    getElementById: (id) => elementsById.get(id) || null,
+    querySelector: (sel) => (sel === 'meta[name="color-scheme"]' ? colorSchemeMeta : null),
+    createElement: (tag) => makeFakeElement(tag),
+  };
+
+  const env = bootstrapEmbeddedEnvironment({ owo: null, search: "", doc: fakeDoc });
+  assert.equal(env.embedded, true);
+  assert.equal(env.theme, "slate_light");
+  assert.equal(colorSchemeMeta.getAttribute("content"), "light");
+  assert.equal(themeSelect.value, "slate_light");
+
+  const ctrl = mountEmbeddedStudio({
+    doc: fakeDoc,
+    tools: [{ id: "pencil", label: "Pencil", key: "B" }],
+    getActiveTool: () => "pencil",
+  });
+  ctrl.renderTools();
+  assert.equal(toolList.children.length, 1);
+  assert.equal(agentFeedList.hidden, true);
 });

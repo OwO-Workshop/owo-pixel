@@ -1272,8 +1272,6 @@ html[data-owo-embedded="true"] .pixel-left-dock {
 html[data-owo-embedded="true"] .pixel-app {
   grid-template-columns: minmax(0, 1fr) 264px;
   grid-template-rows: 32px minmax(0, 1fr) auto;
-  height: 100vh;
-  background: var(--owo-bg-window, #101113);
 }
 
 html[data-owo-embedded="true"] .pixel-embedded-strip {
