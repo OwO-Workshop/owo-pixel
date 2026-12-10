@@ -13,12 +13,12 @@ use owo_pixel_core::{
 use owo_pixel_io::{
     AsepriteJsonOptions, ClutExportOptions, GifExportOptions, GifLoopCount,
     OWO_BUDDY_FRAMES_PER_POSE, OWO_BUDDY_LOGICAL_SIZE, OWO_BUDDY_MAX_COLORS_PER_FRAME,
-    OWO_BUDDY_POSE_COUNT, OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoBuddyOptions,
-    OwoMuxAmbientOptions, SpriteSheetLayout, encode_document, encode_frame_png,
+    OWO_BUDDY_POSE_COUNT, OWO_MUX_AMBIENT_DEFAULT_FPS, OpixDecodeLimits, OpixMetadata,
+    OwoBuddyOptions, OwoMuxAmbientOptions, SpriteSheetLayout, encode_document, encode_frame_png,
     encode_owo_engine_clut, export_aseprite_spritesheet_atomic, export_gif_atomic,
     export_owo_buddy_atomic, export_owo_engine_clut_atomic, export_owo_mux_ambient_atomic,
-    export_png_atomic, export_spritesheet_png_atomic, save_aseprite_atomic, save_opix_atomic,
-    write_atomic,
+    export_png_atomic, export_spritesheet_png_atomic, load_opix, save_aseprite_atomic,
+    save_opix_atomic, write_atomic,
 };
 use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,8 @@ const MAX_BEFORE_HASH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Hard upper bound on simultaneously open documents in a single daemon instance.
 pub const MAX_OPEN_DOCUMENTS: usize = 64;
+/// Bounded per-document resize undo/redo snapshot cap.
+pub const MAX_RESIZE_SNAPSHOTS: usize = 16;
 /// Maximum edits permitted inside a single `pixel.paint_batch` RPC call.
 pub const MAX_BATCH_EDITS: usize = 4_096;
 /// Maximum vertices permitted in a single `pixel.selection_op` lasso polygon.
@@ -128,6 +130,12 @@ pub struct ReplaySummary {
     pub state_blake3: String,
 }
 
+#[derive(Debug)]
+struct ResizeSnapshot {
+    bus: CommandBus,
+    selection: Option<SelectionMask>,
+}
+
 /// Authoritative in-memory document + takeover-lock engine inside `libexec/owo-pixeld`.
 #[derive(Debug)]
 pub struct PixelEngine {
@@ -136,6 +144,8 @@ pub struct PixelEngine {
     allowed_roots: Vec<PathBuf>,
     docs: BTreeMap<String, CommandBus>,
     selections: BTreeMap<String, SelectionMask>,
+    resize_undo: BTreeMap<String, Vec<ResizeSnapshot>>,
+    resize_redo: BTreeMap<String, Vec<ResizeSnapshot>>,
     takeover: HumanTakeoverLock,
     approvals: ApprovalStore,
     next_doc_seq: u64,
@@ -153,6 +163,8 @@ impl PixelEngine {
             allowed_roots,
             docs: BTreeMap::new(),
             selections: BTreeMap::new(),
+            resize_undo: BTreeMap::new(),
+            resize_redo: BTreeMap::new(),
             takeover,
             approvals: ApprovalStore::in_memory(),
             next_doc_seq: 1,
@@ -176,6 +188,8 @@ impl PixelEngine {
             allowed_roots,
             docs: BTreeMap::new(),
             selections: BTreeMap::new(),
+            resize_undo: BTreeMap::new(),
+            resize_redo: BTreeMap::new(),
             takeover,
             approvals,
             next_doc_seq: 1,
@@ -202,6 +216,9 @@ impl PixelEngine {
     ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
         match command {
             "pixel.doc_create" => self.cmd_doc_create(args, now_ms),
+            "pixel.doc_open" => self.cmd_doc_open(args, now_ms),
+            "pixel.doc_save" => self.cmd_doc_save(args, now_ms),
+            "pixel.doc_resize" => self.cmd_doc_resize(args, now_ms),
             "pixel.doc_inspect" => self.cmd_doc_inspect(args),
             "pixel.layer_list" => self.cmd_layer_list(args),
             "pixel.palette_get" => self.cmd_palette_get(args),
@@ -1300,12 +1317,115 @@ impl PixelEngine {
         let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
+        let target_batch_id = match args.get("batch_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let id = v.as_u64().ok_or_else(|| {
+                    DaemonError::InvalidParams("batch_id must be a non-negative integer".into())
+                })?;
+                Some(id)
+            }
+        };
+
+        // Check daemon-side resize snapshot stack when CommandBus has no pending undo/redo entries.
+        if target_batch_id.is_none() {
+            let bus_empty = {
+                let bus = self.get_doc(&doc_id)?;
+                if is_redo {
+                    bus.redo_len() == 0
+                } else {
+                    bus.undo_len() == 0
+                }
+            };
+            if bus_empty {
+                let snap = if is_redo {
+                    self.resize_redo.get_mut(&doc_id).and_then(Vec::pop)
+                } else {
+                    self.resize_undo.get_mut(&doc_id).and_then(Vec::pop)
+                };
+                if let Some(prev) = snap {
+                    let cur_bus = self.docs.remove(&doc_id).ok_or_else(|| {
+                        DaemonError::InvalidParams(format!("unknown doc_id '{doc_id}'"))
+                    })?;
+                    let cur_sel = self.selections.remove(&doc_id);
+                    let opposite = if is_redo {
+                        self.resize_undo.entry(doc_id.clone()).or_default()
+                    } else {
+                        self.resize_redo.entry(doc_id.clone()).or_default()
+                    };
+                    opposite.push(ResizeSnapshot {
+                        bus: cur_bus,
+                        selection: cur_sel,
+                    });
+                    if opposite.len() > MAX_RESIZE_SNAPSHOTS {
+                        opposite.remove(0);
+                    }
+                    let width = prev.bus.doc().size().width();
+                    let height = prev.bus.doc().size().height();
+                    let revision = prev.bus.revision();
+                    let undo_len = prev.bus.undo_len();
+                    let redo_len = prev.bus.redo_len();
+                    if let Some(sel) = prev.selection {
+                        self.selections.insert(doc_id.clone(), sel);
+                    }
+                    self.docs.insert(doc_id.clone(), prev.bus);
+                    let kind = if is_redo { "redone" } else { "undone" };
+                    let notif = PixelEventNotification {
+                        topic: TOPIC_DOC_CHANGED.to_owned(),
+                        seq: self.alloc_event_seq(),
+                        doc_id: Some(doc_id.clone()),
+                        revision,
+                        actor: format_actor(&actor),
+                        batch_id: None,
+                        dirty_rect: Some(DirtyRectJson {
+                            x: 0,
+                            y: 0,
+                            w: width,
+                            h: height,
+                        }),
+                        layer_id: None,
+                        frame_id: None,
+                        kind: kind.to_owned(),
+                        label: Some(format!("doc_resize_{kind}")),
+                        takeover_active: None,
+                    };
+                    return Ok((
+                        json!({
+                            "doc_id": doc_id,
+                            "width": width,
+                            "height": height,
+                            "revision": revision,
+                            "undo_len": undo_len,
+                            "redo_len": redo_len,
+                            "dirty_rect": { "x": 0, "y": 0, "w": width, "h": height },
+                        }),
+                        vec![notif],
+                    ));
+                }
+            }
+        }
+
         let bus = self.get_doc_mut(&doc_id)?;
+        if let Some(want_id) = target_batch_id {
+            if is_redo {
+                return Err(DaemonError::InvalidParams(
+                    "batch_id is only supported for pixel.undo".into(),
+                ));
+            }
+            let top = bus.undo_history().last().map(|b| b.batch_id.0);
+            if top != Some(want_id) {
+                return Err(DaemonError::InvalidParams(format!(
+                    "batch_id {want_id} is not at top of undo stack"
+                )));
+            }
+        }
         let ev = if is_redo {
             bus.redo(actor)?
         } else {
             bus.undo(actor)?
         };
+        let width = bus.doc().size().width();
+        let height = bus.doc().size().height();
         let revision = bus.revision();
         let undo_len = bus.undo_len();
         let redo_len = bus.redo_len();
@@ -1315,10 +1435,299 @@ impl PixelEngine {
         Ok((
             json!({
                 "doc_id": doc_id,
+                "width": width,
+                "height": height,
                 "revision": revision,
                 "undo_len": undo_len,
                 "redo_len": redo_len,
+                "batch_id": ev.batch_id.map(|b| b.0),
                 "dirty_rect": ev.dirty_rect.map(DirtyRectJson::from),
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_doc_resize(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let width = req_u16(args, "width")?;
+        let height = req_u16(args, "height")?;
+        let preserve_pixels = args
+            .get("preserve_pixels")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let new_size = CanvasSize::new(width, height).map_err(owo_pixel_core::CoreError::from)?;
+        let doc_limits = self.config.document_limits()?;
+        let hist_limits = self.config.history_limits()?;
+
+        let resized_doc = {
+            let old_bus = self.get_doc(&doc_id)?;
+            resize_document_deterministic(old_bus.doc(), new_size, preserve_pixels, doc_limits)?
+        };
+        let new_bus = CommandBus::new(resized_doc, hist_limits)?;
+
+        let old_bus = self
+            .docs
+            .remove(&doc_id)
+            .ok_or_else(|| DaemonError::InvalidParams(format!("unknown doc_id '{doc_id}'")))?;
+        let old_sel = self.selections.remove(&doc_id);
+        let undo_stack = self.resize_undo.entry(doc_id.clone()).or_default();
+        undo_stack.push(ResizeSnapshot {
+            bus: old_bus,
+            selection: old_sel,
+        });
+        if undo_stack.len() > MAX_RESIZE_SNAPSHOTS {
+            undo_stack.remove(0);
+        }
+        self.resize_redo.remove(&doc_id);
+
+        let revision = new_bus.revision();
+        let first_layer = new_bus.doc().root_layers().first().copied().map(|id| id.0);
+        let first_frame = new_bus.doc().frames().first().map(|f| f.id.0);
+        self.docs.insert(doc_id.clone(), new_bus);
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: Some(DirtyRectJson {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }),
+            layer_id: first_layer,
+            frame_id: first_frame,
+            kind: "doc_resized".to_owned(),
+            label: Some(format!("resize:{width}x{height}")),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "width": width,
+                "height": height,
+                "preserve_pixels": preserve_pixels,
+                "revision": revision,
+                "undo_len": self.resize_undo.get(&doc_id).map_or(0, Vec::len),
+                "redo_len": 0,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_doc_save(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let raw_path = req_str(args, "path")?;
+        let candidate = Path::new(raw_path);
+        reject_traversal_or_control(candidate)?;
+
+        let resolved_in_workspace = resolve_workspace_path(&self.allowed_roots, candidate);
+        let (confined_root, target) = match resolved_in_workspace {
+            Ok(pair) => pair,
+            Err(DaemonError::PathRejected {
+                reason: "outside_confined_root",
+            }) => {
+                // Reject symlink escapes rooted inside workspace; only genuine outside-workspace paths trigger Pillar 5 approval.
+                let starts_inside_root = self.allowed_roots.iter().any(|root| {
+                    candidate.starts_with(root)
+                        || std::fs::canonicalize(root)
+                            .map(|c| candidate.starts_with(&c))
+                            .unwrap_or(false)
+                });
+                if starts_inside_root {
+                    return Err(DaemonError::PathRejected {
+                        reason: "symlink_escape_outside_workspace",
+                    });
+                }
+                let mut approval_args = args.clone();
+                approval_args.insert("format".into(), Value::String("opix".into()));
+                return self.execute_approved_export(
+                    "export_outside_workspace",
+                    &approval_args,
+                    now_ms,
+                    false,
+                );
+            }
+            Err(err) => return Err(err),
+        };
+
+        let (bytes, blake3_hex, revision) = {
+            let bus = self.get_doc(&doc_id)?;
+            let doc = bus.doc();
+            let encoded = encode_document(doc)?;
+            let digest = blake3::hash(&encoded).to_hex().to_string();
+            save_opix_atomic(&target, doc, &OpixMetadata::default(), Some(&confined_root))?;
+            (encoded.len(), digest, bus.revision())
+        };
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: None,
+            layer_id: None,
+            frame_id: None,
+            kind: "doc_saved".to_owned(),
+            label: Some("doc_save".to_owned()),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "path": target.to_string_lossy(),
+                "bytes": bytes,
+                "blake3": blake3_hex,
+                "revision": revision,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_doc_open(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        if self.docs.len() >= MAX_OPEN_DOCUMENTS {
+            return Err(DaemonError::LimitExceeded {
+                kind: "open_documents",
+                limit: MAX_OPEN_DOCUMENTS,
+                requested: self.docs.len() + 1,
+            });
+        }
+        let raw_path = req_str(args, "path")?;
+        let (confined_root, resolved) =
+            resolve_workspace_path(&self.allowed_roots, Path::new(raw_path))?;
+        let project = load_opix(
+            &resolved,
+            &OpixDecodeLimits::default(),
+            Some(&confined_root),
+        )?;
+        let hist_limits = self.config.history_limits()?;
+
+        let doc_id = match args.get("doc_id").and_then(Value::as_str) {
+            Some(id) => {
+                validate_doc_id(id)?;
+                if self.docs.contains_key(id) {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "document '{id}' already exists"
+                    )));
+                }
+                id.to_owned()
+            }
+            None => {
+                let seq = self.next_doc_seq;
+                self.next_doc_seq = self.next_doc_seq.saturating_add(1);
+                format!("doc_{seq}")
+            }
+        };
+
+        let doc = project.document;
+        let width = doc.size().width();
+        let height = doc.size().height();
+        let color_mode = format_color_mode(doc.color_mode());
+        let first_layer = doc.root_layers().first().copied().map(|id| id.0);
+        let first_frame = doc.frames().first().map(|f| f.id.0);
+        let layers: Vec<Value> = doc
+            .root_layers()
+            .iter()
+            .filter_map(|id| doc.layer(*id))
+            .map(|layer| {
+                json!({
+                    "id": layer.id().0,
+                    "name": layer.name(),
+                    "visible": layer.visible(),
+                    "locked": layer.locked(),
+                    "opacity": layer.opacity(),
+                    "blend_mode": format_blend_mode(layer.blend_mode()),
+                })
+            })
+            .collect();
+        let frames: Vec<Value> = doc
+            .frames()
+            .iter()
+            .map(|f| json!({ "id": f.id.0, "duration_ms": f.duration_ms }))
+            .collect();
+        let tags: Vec<Value> = doc
+            .tags()
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "from": t.from_frame,
+                    "to": t.to_frame,
+                    "direction": match t.direction {
+                        TagDirection::Forward => "forward",
+                        TagDirection::Reverse => "reverse",
+                        TagDirection::PingPong => "ping_pong",
+                    },
+                })
+            })
+            .collect();
+        let palette: Vec<[u8; 4]> = doc
+            .palette()
+            .entries()
+            .iter()
+            .map(|c| [c.r, c.g, c.b, c.a])
+            .collect();
+
+        let bus = CommandBus::new(doc, hist_limits)?;
+        self.docs.insert(doc_id.clone(), bus);
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision: 0,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: Some(DirtyRectJson {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }),
+            layer_id: first_layer,
+            frame_id: first_frame,
+            kind: "doc_opened".to_owned(),
+            label: Some("doc_open".to_owned()),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "path": resolved.to_string_lossy(),
+                "width": width,
+                "height": height,
+                "color_mode": color_mode,
+                "revision": 0,
+                "layers": layers,
+                "frames": frames,
+                "tags": tags,
+                "palette": palette,
             }),
             vec![notif],
         ))
@@ -1905,8 +2314,10 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?;
         let bus = self.get_doc(doc_id)?;
         let doc = bus.doc();
-        let layer_id = LayerId(req_u32_default(args, "layer_id", 1)?);
-        let frame_id = FrameId(req_u32_default(args, "frame_id", 1)?);
+        let default_layer_id = doc.root_layers().first().copied().map_or(1, |id| id.0);
+        let default_frame_id = doc.frames().first().map_or(1, |f| f.id.0);
+        let layer_id = LayerId(req_u32_default(args, "layer_id", default_layer_id)?);
+        let frame_id = FrameId(req_u32_default(args, "frame_id", default_frame_id)?);
         let x = req_u16(args, "x")?;
         let y = req_u16(args, "y")?;
         let w = req_u16(args, "w")?;
@@ -3081,4 +3492,103 @@ fn mirror_layer_tree(
         }
     }
     Ok(())
+}
+
+fn resize_document_deterministic(
+    src: &Document,
+    new_size: CanvasSize,
+    preserve_pixels: bool,
+    limits: owo_pixel_core::DocumentLimits,
+) -> Result<Document, DaemonError> {
+    let mut dst = Document::new_with_limits(new_size, src.color_mode(), limits)?;
+    dst.set_palette(src.palette().clone())?;
+    dst.set_wrap(src.wrap_x(), src.wrap_y());
+
+    let default_root = dst.root_layers().first().copied();
+    let mut image_layer_map = Vec::new();
+    let mut reused_default = false;
+    if let Some(def_lid) = default_root
+        && let Some(&first_src_lid) = src.root_layers().first()
+        && let Some(first_src) = src.layer(first_src_lid)
+        && first_src.kind() == LayerKind::Image
+    {
+        dst.rename_layer(def_lid, first_src.name())?;
+        dst.set_layer_visible(def_lid, first_src.visible())?;
+        dst.set_layer_opacity(def_lid, first_src.opacity())?;
+        dst.set_layer_blend_mode(def_lid, first_src.blend_mode())?;
+        image_layer_map.push((first_src_lid, def_lid));
+        reused_default = true;
+        if src.root_layers().len() > 1 {
+            mirror_layer_tree(
+                src,
+                &src.root_layers()[1..],
+                None,
+                &mut dst,
+                &mut image_layer_map,
+            )?;
+        }
+    } else {
+        mirror_layer_tree(src, src.root_layers(), None, &mut dst, &mut image_layer_map)?;
+    }
+    if !reused_default
+        && let Some(def_lid) = default_root
+        && dst.layer_count() > 1
+    {
+        dst.remove_layer(def_lid)?;
+    }
+
+    // Preserve layer locked state after mirroring (locked layers cannot be mutated during setup).
+    let copy_w = src.size().width().min(new_size.width());
+    let copy_h = src.size().height().min(new_size.height());
+
+    for (f_idx, src_frame) in src.frames().iter().enumerate() {
+        let dst_fid = if f_idx == 0 {
+            dst.set_frame_duration(0, src_frame.duration_ms)?;
+            dst.frame_id(0)?
+        } else {
+            dst.add_frame(src_frame.duration_ms)?
+        };
+        if preserve_pixels {
+            for &(src_lid, dst_lid) in &image_layer_map {
+                let Some(cel) = src.cel(src_lid, src_frame.id) else {
+                    continue;
+                };
+                for y in 0..copy_h {
+                    for x in 0..copy_w {
+                        let px =
+                            src.get_pixel(src_lid, src_frame.id, i32::from(x), i32::from(y))?;
+                        let is_empty = match px {
+                            PixelValue::Rgba(c) => c.a == 0,
+                            PixelValue::Index(i) => i == 0,
+                        };
+                        if !is_empty {
+                            dst.set_pixel(dst_lid, dst_fid, i32::from(x), i32::from(y), px)?;
+                        }
+                    }
+                }
+                if dst.cel(dst_lid, dst_fid).is_some() {
+                    dst.set_cel_opacity(dst_lid, dst_fid, cel.opacity)?;
+                }
+            }
+        }
+    }
+
+    for &(src_lid, dst_lid) in &image_layer_map {
+        if let Some(src_layer) = src.layer(src_lid)
+            && src_layer.locked()
+        {
+            dst.set_layer_locked(dst_lid, true)?;
+        }
+    }
+
+    for tag in src.tags() {
+        dst.add_tag(
+            tag.name.clone(),
+            tag.from_frame,
+            tag.to_frame,
+            tag.direction,
+        )?;
+    }
+
+    Ok(dst)
 }
