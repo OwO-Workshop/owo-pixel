@@ -383,12 +383,31 @@ def check_css_tokens(rel_path: str, css_text: str) -> list[dict[str, str]]:
     return violations
 
 
+ALLOWED_UI_WOFF2_FILES = frozenset(
+    {
+        "ui-kit/fonts/sub-SpaceGrotesk-700.woff2",
+        "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
+    }
+)
+ALLOWED_UI_OFL_FILES = frozenset(
+    {
+        "ui-kit/fonts/OFL-SpaceGrotesk.txt",
+        "ui-kit/fonts/OFL-JetBrainsMono.txt",
+    }
+)
+ALLOWED_COMMENT_URLS_RE = re.compile(
+    r"https?://(?:scripts\.sil\.org/OFL|constdecimalserrno\.dev/?|github\.com/JetBrains/JetBrainsMono|github\.com/floriankarsten/space-grotesk)",
+    re.IGNORECASE,
+)
+
+
 def check_ui_content(rel_path: str, content: str) -> list[dict[str, str]]:
     """Check a single UI file for strict-CSP, zero-WASM, zero-CDN hygiene."""
     violations: list[dict[str, str]] = []
     url_scan_content = ALLOWED_XML_NS_RE.sub("", content)
-    if rel_path.lower().endswith(".css"):
-        url_scan_content = re.sub(r"/\*.*?\*/", "", url_scan_content, flags=re.DOTALL)
+    norm_rel = rel_path.replace("\\", "/")
+    if norm_rel.endswith("tokens/tokens.css") or norm_rel.endswith(tuple(ALLOWED_UI_OFL_FILES)):
+        url_scan_content = ALLOWED_COMMENT_URLS_RE.sub("", url_scan_content)
     for code, pat in CSP_FORBIDDEN_PATTERNS:
         target = url_scan_content if code == "external_http_url" else content
         if pat.search(target):
@@ -428,11 +447,13 @@ def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
         if not path.is_file():
             continue
         rel = path.relative_to(ui_root.parent).as_posix()
-        if rel.startswith("ui/ui-kit/fonts/") and path.suffix.lower() == ".woff2":
+        rel_in_ui = path.relative_to(ui_root).as_posix()
+        if rel_in_ui in ALLOWED_UI_WOFF2_FILES:
             raw = path.read_bytes()
-            if not raw.startswith(b"wOF2"):
+            declared_len = int.from_bytes(raw[8:12], "big") if len(raw) >= 12 else -1
+            if not raw.startswith(b"wOF2") or declared_len != len(raw):
                 violations.append(
-                    {"code": "invalid_woff2_font", "file": rel, "message": "font under ui/ui-kit/fonts/ lacks wOF2 header"}
+                    {"code": "invalid_woff2_font", "file": rel, "message": "font under ui-kit/fonts/ failed wOF2 header/length validation"}
                 )
             woff2_total_bytes += len(raw)
             continue
@@ -442,8 +463,6 @@ def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
             violations.append(
                 {"code": "binary_in_ui_scaffold", "file": rel, "message": "unexpected binary file in ui/"}
             )
-            continue
-        if rel.startswith("ui/ui-kit/fonts/OFL-") and path.suffix.lower() == ".txt":
             continue
         violations.extend(check_ui_content(rel, text))
     if woff2_total_bytes > 30720:

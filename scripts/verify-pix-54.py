@@ -29,7 +29,6 @@ import shutil
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -47,8 +46,6 @@ class _QuietCspHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/pixel/events"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", STRICT_CSP)
             self.end_headers()
             try:
                 self.wfile.write(b": connected\n\n")
@@ -127,7 +124,6 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
 
     ui_root = repo_root / "ui"
-    spec_root = repo_root / ".owo-spec"
 
     # 1. Parity against .owo-spec/
     parity_pairs = [
@@ -183,6 +179,8 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
          "missing Pan tool grab/grabbing cursor CSS rules"),
         ("responsive_1120", "@media (max-width: 1120px)" in css,
          "missing @media (max-width: 1120px) responsive breakpoint"),
+        ("no_outline_none", "outline: none" not in css,
+         "ui/styles.css must never suppress :focus-visible with outline: none (BRAND-KIT.md)"),
         ("responsive_860", "@media (max-width: 860px)" in css,
          "missing @media (max-width: 860px) responsive breakpoint"),
     ]
@@ -486,7 +484,7 @@ try {
           const procgenToggle = document.getElementById('procgen-toggle');
 
           // Topbar control heights
-          const ctrlHeights = Array.from(document.querySelectorAll('.pixel-zoom-group, .pixel-topbar-btn, .pixel-topbar .pixel-select'))
+          const ctrlHeights = Array.from(document.querySelectorAll('.pixel-history-group, .pixel-zoom-group, .pixel-topbar-btn, .pixel-topbar .pixel-select, .pixel-topbar .owo-product-badge'))
             .filter((el) => getComputedStyle(el).display !== 'none')
             .map((el) => ({ id: el.id || el.className, h: Math.round(el.getBoundingClientRect().height) }));
           const pillHeights = Array.from(document.querySelectorAll('.pixel-topbar .owo-pill'))
@@ -516,8 +514,6 @@ try {
             topbarScrollW: topbar.scrollWidth,
             topbarClientW: topbar.clientWidth,
             badgeRight: badgeRect ? Math.round(badgeRect.right) : 0,
-            badgeLeft: badgeRect ? Math.round(badgeRect.left) : 0,
-            actionsRight: actionsRect ? Math.round(actionsRect.right) : 0,
             badgeIsRightmost: Boolean(badge && actions && actions.lastElementChild === badge),
             stageWidthPct: stageRect ? Number(((stageRect.width / window.innerWidth) * 100).toFixed(1)) : 0,
             feedTop: feedRect ? Math.round(feedRect.top) : 9999,
@@ -533,7 +529,7 @@ try {
 
         report[`${theme}_${w}x${h}`] = metrics;
 
-        if (w >= 1024 && metrics.topbarScrollW > metrics.topbarClientW) {
+        if (metrics.topbarScrollW > metrics.topbarClientW) {
           errors.push({ code: 'topbar_overflow', message: `${theme} ${w}x${h}: scrollWidth ${metrics.topbarScrollW} > clientWidth ${metrics.topbarClientW}` });
         }
         if (!metrics.badgeIsRightmost || metrics.badgeRight > w + 1) {
@@ -698,20 +694,24 @@ try {
     }
     report.screenshots = shotList;
 
-    // Adversarial keyboard focus-visible audit & long layer/tag names + narrow split-pane stress
+    // Adversarial keyboard Tab focus-visible audit & long layer/tag names + narrow split-pane stress
     await setTheme('owo_brass');
     await setViewport(860, 768);
-    const fuzzRes = await evalJs(`(() => {
+    await evalJs(`(() => {
       const shell = globalThis.__owoPixelShell;
-      const l1 = shell.layerOps.addLayer('VeryLongAdversarialLayerNameThatShouldEllipsizeCleanly_0123456789');
+      shell.layerOps.addLayer('VeryLongAdversarialLayerNameThatShouldEllipsizeCleanly_0123456789');
       shell.timeline.addFrame();
       shell.timeline.addFrame();
       shell.timeline.addTag({ name: 'super_long_adversarial_animation_tag_name_0123456789', from: 0, to: 1, direction: 'forward' });
       shell.timelineOps.refreshTimelineView();
-
-      const swatch = document.querySelector('.pixel-swatch');
-      const cel = document.querySelector('.pixel-cel-cell');
-      const ruler = document.querySelector('.pixel-ruler-cell');
+      document.querySelector('.pixel-swatch')?.focus();
+    })()`);
+    // Dispatch real Tab keypresses to trigger :focus-visible on scrollable grid buttons
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    const fuzzRes = await evalJs(`(() => {
+      const active = document.activeElement;
+      const activeStyle = active ? getComputedStyle(active) : null;
       const tagBtn = document.querySelector('.pixel-tag-action-btn');
       const tagBtnRect = tagBtn ? tagBtn.getBoundingClientRect() : null;
       const toolLabel = document.querySelector('.pixel-tool-label');
@@ -721,9 +721,9 @@ try {
         pageClientW: document.documentElement.clientWidth,
         toolLabelHiddenAt860: toolLabel ? getComputedStyle(toolLabel).display === 'none' : false,
         tagBtnSize: tagBtnRect ? { w: Math.round(tagBtnRect.width), h: Math.round(tagBtnRect.height) } : null,
-        swatchExists: Boolean(swatch),
-        celExists: Boolean(cel),
-        rulerExists: Boolean(ruler),
+        tabFocusedClass: active?.className || '',
+        tabOutlineStyle: activeStyle?.outlineStyle || 'none',
+        tabOutlineOffset: activeStyle?.outlineOffset || '',
       };
     })()`);
     report.fuzz = fuzzRes;
@@ -736,6 +736,9 @@ try {
     }
     if (fuzzRes.tagBtnSize && (fuzzRes.tagBtnSize.w < 24 || fuzzRes.tagBtnSize.h < 24)) {
       errors.push({ code: 'fuzz_tag_btn_target', message: `tag action btn too small: ${JSON.stringify(fuzzRes.tagBtnSize)}` });
+    }
+    if (fuzzRes.tabOutlineStyle === 'none' || fuzzRes.tabOutlineOffset !== '-2px') {
+      errors.push({ code: 'fuzz_tab_focus_ring', message: `Tab focus ring missing or clipped: ${JSON.stringify(fuzzRes)}` });
     }
   }
 

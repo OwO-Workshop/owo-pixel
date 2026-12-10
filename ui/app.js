@@ -2223,10 +2223,10 @@ function initEditorShell() {
         owo.applyTheme(themeSelect.value);
       } else {
         document.documentElement.dataset.owoTheme = themeSelect.value;
+        syncColorSchemeMeta(themeSelect.value);
+        renderer.refreshThemePalette();
+        renderer.scheduleRender();
       }
-      syncColorSchemeMeta(themeSelect.value);
-      renderer.refreshThemePalette();
-      renderer.scheduleRender();
     });
   }
   document.documentElement?.addEventListener?.("owo:theme-change", (ev) => {
