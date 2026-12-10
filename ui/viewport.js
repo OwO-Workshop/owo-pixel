@@ -4,6 +4,50 @@
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 64;
 export const GRID_MIN_ZOOM = 8;
+export const MIN_CANVAS_DIM = 1;
+export const MAX_CANVAS_DIM = 2048;
+
+export const CANVAS_PRESETS = Object.freeze([
+  Object.freeze({ id: "buddy_16", label: "16×16 · OwO Buddy", width: 16, height: 16 }),
+  Object.freeze({ id: "engine_64", label: "64×64 · OwO Engine", width: 64, height: 64 }),
+  Object.freeze({ id: "engine_128", label: "128×128 · OwO Engine", width: 128, height: 128 }),
+  Object.freeze({ id: "mux_ambient_160x18", label: "160×18 · OwO Mux Ambient", width: 160, height: 18 }),
+  Object.freeze({ id: "max_ambient_256x64", label: "256×64 · Max Ambient", width: 256, height: 64 }),
+  Object.freeze({ id: "custom", label: "Custom", width: null, height: null }),
+]);
+
+/** Validate arbitrary integer canvas dimensions in 1..=2048 x 1..=2048 (fail closed). */
+export function validateCanvasDimensions(width, height) {
+  if (typeof width !== "number" || typeof height !== "number") {
+    return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM}` };
+  }
+  if (!Number.isInteger(width) || !Number.isInteger(height)) {
+    return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM}` };
+  }
+  if (width < MIN_CANVAS_DIM || width > MAX_CANVAS_DIM || height < MIN_CANVAS_DIM || height > MAX_CANVAS_DIM) {
+    return { ok: false, error: `canvas dimensions ${width}×${height} out of bounds (${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM})` };
+  }
+  return { ok: true, width, height };
+}
+
+/** Compute largest integer zoom in [1, 64] that fits canvasWidth x canvasHeight inside viewport. */
+export function computeFitZoom(canvasWidth, canvasHeight, viewportWidth, viewportHeight, padding = 16) {
+  const dim = validateCanvasDimensions(
+    Number.isFinite(canvasWidth) ? Math.trunc(canvasWidth) : 0,
+    Number.isFinite(canvasHeight) ? Math.trunc(canvasHeight) : 0
+  );
+  if (!dim.ok) {
+    return MIN_ZOOM;
+  }
+  const vw = Number.isFinite(viewportWidth) ? Math.max(1, Math.trunc(viewportWidth)) : 1;
+  const vh = Number.isFinite(viewportHeight) ? Math.max(1, Math.trunc(viewportHeight)) : 1;
+  const pad = Number.isFinite(padding) && padding >= 0 ? Math.trunc(padding) : 0;
+  const usableW = vw > pad * 2 ? vw - pad * 2 : vw;
+  const usableH = vh > pad * 2 ? vh - pad * 2 : vh;
+  const fitX = Math.floor(usableW / dim.width);
+  const fitY = Math.floor(usableH / dim.height);
+  return clampZoom(Math.min(fitX, fitY));
+}
 
 const GHOST_ALPHA = 0.38;
 
@@ -176,8 +220,8 @@ export class Canvas2DRenderer {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.ctx = opts.ctx || null;
-    this.canvasWidth = Math.max(1, Math.trunc(opts.canvasWidth || 64));
-    this.canvasHeight = Math.max(1, Math.trunc(opts.canvasHeight || 64));
+    this.canvasWidth = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.canvasWidth || 64)));
+    this.canvasHeight = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.canvasHeight || 64)));
     this.viewportWidth = Math.max(1, Math.trunc(opts.viewportWidth || 512));
     this.viewportHeight = Math.max(1, Math.trunc(opts.viewportHeight || 512));
     this.zoom = clampZoom(opts.zoom ?? 4);
@@ -257,6 +301,55 @@ export class Canvas2DRenderer {
   centerCanvas() {
     this.panX = this._centerPanX();
     this.panY = this._centerPanY();
+  }
+
+  fitAndCenter(padding = 16) {
+    this.zoom = computeFitZoom(this.canvasWidth, this.canvasHeight, this.viewportWidth, this.viewportHeight, padding);
+    this.centerCanvas();
+    return this.zoom;
+  }
+
+  /** Resize or recreate the canvas buffer to arbitrary 1..=2048 x 1..=2048 dimensions (fail closed). */
+  resizeCanvas(width, height, options = {}) {
+    const check = validateCanvasDimensions(width, height);
+    if (!check.ok) {
+      return check;
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const preservePixels = Boolean(opts.preservePixels);
+    const oldW = this.canvasWidth;
+    const oldH = this.canvasHeight;
+    const oldFb = preservePixels ? new Uint8ClampedArray(this.framebuffer) : null;
+
+    this.canvasWidth = check.width;
+    this.canvasHeight = check.height;
+    this.onionOverlays = [];
+    this.pendingDirtyCount = 0;
+    this._stagingCanvas = null;
+    this._stagingCtx = null;
+    this._stagingImage = null;
+    this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
+    this._initStaging();
+
+    if (oldFb) {
+      const copyW = Math.min(oldW, this.canvasWidth);
+      const copyH = Math.min(oldH, this.canvasHeight);
+      for (let y = 0; y < copyH; y += 1) {
+        const srcStart = y * oldW * 4;
+        const dstStart = y * this.canvasWidth * 4;
+        this.framebuffer.set(oldFb.subarray(srcStart, srcStart + copyW * 4), dstStart);
+      }
+      if (this._stagingCtx && this._stagingImage) {
+        this._stagingCtx.putImageData(this._stagingImage, 0, 0);
+      }
+    }
+
+    if (opts.fit !== false) {
+      this.fitAndCenter();
+    } else {
+      this.centerCanvas();
+    }
+    return { ok: true, width: this.canvasWidth, height: this.canvasHeight };
   }
 
   panBy(dx, dy) {
@@ -500,9 +593,13 @@ export class Canvas2DRenderer {
     ctx.fillStyle = "#1b1d24";
     ctx.fillRect(originX, originY, drawW, drawH);
     const cell = Math.max(4, this.zoom);
+    const startX = Math.max(0, Math.floor(-originX / cell) * cell);
+    const startY = Math.max(0, Math.floor(-originY / cell) * cell);
+    const endX = Math.min(drawW, this.viewportWidth - originX);
+    const endY = Math.min(drawH, this.viewportHeight - originY);
     ctx.fillStyle = "#232630";
-    for (let y = 0; y < drawH; y += cell) {
-      for (let x = 0; x < drawW; x += cell) {
+    for (let y = startY; y < endY; y += cell) {
+      for (let x = startX; x < endX; x += cell) {
         if ((((x / cell) | 0) + ((y / cell) | 0)) % 2 === 0) {
           ctx.fillRect(originX + x, originY + y, Math.min(cell, drawW - x), Math.min(cell, drawH - y));
         }

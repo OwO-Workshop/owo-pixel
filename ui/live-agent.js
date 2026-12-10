@@ -405,6 +405,12 @@ export class LiveAgentController {
     return this._callRpc("pixel.lock_release", { actor: "human" }, { ok: true, snapshot: local.snapshot });
   }
 
+  /** Clear cached pre-burst undo snapshots (e.g. after a canvas dimension resize). */
+  clearUndoHistory() {
+    this.undoStack = [];
+    this.pulses = [];
+  }
+
   /** Synchronously revert the latest ActorId::Agent BatchId atomically in-memory. */
   undoLatestAgentBatchSync() {
     const target = selectLatestAgentBatch(this.undoStack);
@@ -415,7 +421,8 @@ export class LiveAgentController {
     const ts = Math.trunc(this.nowMs());
 
     // shortcut: restores full pre-burst framebuffer on Cmd+Z; per-pixel delta layers can replace this when multi-layer client compositing syncs with daemon undo.
-    if (this.renderer && target.preBurstFramebuffer) {
+    const expectedBytes = this.renderer ? this.renderer.canvasWidth * this.renderer.canvasHeight * 4 : 0;
+    if (this.renderer && target.preBurstFramebuffer && target.preBurstFramebuffer.length === expectedBytes) {
       this.renderer.applyPatch(
         { x: 0, y: 0, w: this.renderer.canvasWidth, h: this.renderer.canvasHeight },
         target.preBurstFramebuffer

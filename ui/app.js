@@ -1,10 +1,12 @@
 // OwO Pixel WebView editor shell bootstrap (Zero-WASM Canvas2D, strict CSP: script-src 'self').
 
 import {
+  CANVAS_PRESETS,
   Canvas2DRenderer,
   screenToCanvas,
   shouldDrawPixelGrid,
   stepZoom,
+  validateCanvasDimensions,
 } from "./viewport.js";
 import { DirtyRectStreamClient } from "./stream.js";
 import { TimelineController } from "./timeline.js";
@@ -129,6 +131,7 @@ function initEditorShell() {
   const lockBadge = document.getElementById("lock-badge");
   const streamBadge = document.getElementById("stream-badge");
   const hudCoords = document.getElementById("hud-coords");
+  const hudCanvas = document.getElementById("hud-canvas");
   const hudFrame = document.getElementById("hud-frame");
   const hudDirty = document.getElementById("hud-dirty");
   const themeSelect = document.getElementById("theme-select");
@@ -162,10 +165,20 @@ function initEditorShell() {
   const exportDialog = document.getElementById("export-dialog");
   const exportPresetSelect = document.getElementById("export-preset-select");
   const exportSizeSelect = document.getElementById("export-size-select");
+  const exportSizeCanvasOpt = document.getElementById("export-size-canvas-opt");
   const exportClutSelect = document.getElementById("export-clut-select");
   const exportFormatSelect = document.getElementById("export-format-select");
   const exportPathInput = document.getElementById("export-path-input");
   const exportStatus = document.getElementById("export-status");
+
+  // Canvas dimensions (New / Resize) dialog DOM elements
+  const canvasSizeOpenBtn = document.getElementById("canvas-size-open-btn");
+  const canvasSizeDialog = document.getElementById("canvas-size-dialog");
+  const canvasModeSelect = document.getElementById("canvas-mode-select");
+  const canvasPresetSelect = document.getElementById("canvas-preset-select");
+  const canvasWidthInput = document.getElementById("canvas-width-input");
+  const canvasHeightInput = document.getElementById("canvas-height-input");
+  const canvasSizeStatus = document.getElementById("canvas-size-status");
 
   // Live agent painting & Instant Human Takeover Lock DOM elements
   const takeoverBanner = document.getElementById("takeover-banner");
@@ -211,6 +224,15 @@ function initEditorShell() {
     if (tileToggle) {
       tileToggle.setAttribute("aria-pressed", String(renderer.tileWrap));
       tileToggle.classList.toggle("pixel-btn-active", renderer.tileWrap);
+    }
+    if (hudCanvas) {
+      hudCanvas.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} · CLUT-${state.palette.length}`;
+    }
+    if (canvasSizeOpenBtn) {
+      canvasSizeOpenBtn.textContent = `${renderer.canvasWidth}×${renderer.canvasHeight} ▾`;
+    }
+    if (exportSizeCanvasOpt) {
+      exportSizeCanvasOpt.textContent = `Active Canvas (${renderer.canvasWidth}×${renderer.canvasHeight})`;
     }
     if (hudFrame) {
       const cur = timeline.frames[timeline.activeFrameIndex];
@@ -589,7 +611,38 @@ function initEditorShell() {
 
   const exporter = new ExportDialogController({
     docId: state.docId,
+    width: renderer.canvasWidth,
+    height: renderer.canvasHeight,
   });
+
+  function resizeDocument(width, height, options = {}) {
+    const check = validateCanvasDimensions(width, height);
+    if (!check.ok) {
+      return check;
+    }
+    const mode = options && options.mode === "new" ? "new" : "resize";
+    const preservePixels = mode !== "new";
+
+    const tlRes = timeline.resizeCanvas(check.width, check.height, { preservePixels });
+    if (!tlRes.ok) {
+      return tlRes;
+    }
+    const renRes = renderer.resizeCanvas(check.width, check.height, { preservePixels, fit: true });
+    if (!renRes.ok) {
+      return renRes;
+    }
+    procgen.setDimensions(check.width, check.height);
+    exporter.setDimensions(check.width, check.height);
+    liveAgent.clearUndoHistory();
+
+    state.revision += 1;
+    if (procgenStatus) {
+      procgenStatus.textContent = `${check.width}×${check.height} · ${procgen.state.clutBits}-bit`;
+    }
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+    return { ok: true, width: check.width, height: check.height, mode };
+  }
 
   function runProcgenPreview() {
     const preset = procgenBiomeSelect instanceof HTMLSelectElement ? procgenBiomeSelect.value : "rock";
@@ -626,7 +679,8 @@ function initEditorShell() {
     renderer.scheduleRender();
   });
   document.getElementById("zoom-fit-btn")?.addEventListener("click", () => {
-    renderer.centerCanvas();
+    renderer.fitAndCenter();
+    updateViewportHud();
     renderer.scheduleRender();
   });
   tileToggle?.addEventListener("click", () => {
@@ -791,6 +845,82 @@ function initEditorShell() {
     }
   });
 
+  // New / Resize Canvas dialog wiring
+  function syncCanvasSizeDialogInputs() {
+    if (canvasWidthInput instanceof HTMLInputElement) {
+      canvasWidthInput.value = String(renderer.canvasWidth);
+    }
+    if (canvasHeightInput instanceof HTMLInputElement) {
+      canvasHeightInput.value = String(renderer.canvasHeight);
+    }
+    if (canvasPresetSelect instanceof HTMLSelectElement) {
+      const matched = CANVAS_PRESETS.find(
+        (p) => p.width === renderer.canvasWidth && p.height === renderer.canvasHeight
+      );
+      canvasPresetSelect.value = matched ? matched.id : "custom";
+    }
+    if (canvasSizeStatus) {
+      canvasSizeStatus.textContent = `Current: ${renderer.canvasWidth}×${renderer.canvasHeight} · Valid: 1..2048`;
+    }
+  }
+
+  function parseStrictDimInput(raw) {
+    if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+      return NaN;
+    }
+    return Number(raw.trim());
+  }
+
+  canvasSizeOpenBtn?.addEventListener("click", () => {
+    syncCanvasSizeDialogInputs();
+    if (canvasSizeDialog instanceof HTMLDialogElement && typeof canvasSizeDialog.showModal === "function") {
+      canvasSizeDialog.showModal();
+    }
+  });
+  const closeCanvasSizeDialog = () => {
+    if (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open) {
+      canvasSizeDialog.close();
+    }
+  };
+  document.getElementById("canvas-size-close-btn")?.addEventListener("click", closeCanvasSizeDialog);
+  document.getElementById("canvas-size-cancel-btn")?.addEventListener("click", closeCanvasSizeDialog);
+  if (canvasPresetSelect instanceof HTMLSelectElement) {
+    canvasPresetSelect.addEventListener("change", () => {
+      const preset = CANVAS_PRESETS.find((p) => p.id === canvasPresetSelect.value);
+      if (preset && preset.width !== null && preset.height !== null) {
+        if (canvasWidthInput instanceof HTMLInputElement) {
+          canvasWidthInput.value = String(preset.width);
+        }
+        if (canvasHeightInput instanceof HTMLInputElement) {
+          canvasHeightInput.value = String(preset.height);
+        }
+      }
+    });
+  }
+  const markCustomPreset = () => {
+    if (canvasPresetSelect instanceof HTMLSelectElement) {
+      canvasPresetSelect.value = "custom";
+    }
+  };
+  canvasWidthInput?.addEventListener("input", markCustomPreset);
+  canvasHeightInput?.addEventListener("input", markCustomPreset);
+  document.getElementById("canvas-size-apply-btn")?.addEventListener("click", () => {
+    const w = parseStrictDimInput(canvasWidthInput instanceof HTMLInputElement ? canvasWidthInput.value : "");
+    const h = parseStrictDimInput(canvasHeightInput instanceof HTMLInputElement ? canvasHeightInput.value : "");
+    const mode = canvasModeSelect instanceof HTMLSelectElement ? canvasModeSelect.value : "resize";
+    const res = resizeDocument(w, h, { mode });
+    if (!res.ok) {
+      if (canvasSizeStatus) {
+        canvasSizeStatus.textContent = `Rejected: ${res.error}`;
+      }
+      return;
+    }
+    if (canvasSizeStatus) {
+      canvasSizeStatus.textContent = `Applied (${res.mode}): ${res.width}×${res.height}`;
+    }
+    closeCanvasSizeDialog();
+  });
+
   // Export dialog wiring
   function syncExportPresetDefaults() {
     if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportPathInput instanceof HTMLInputElement)) {
@@ -799,6 +929,15 @@ function initEditorShell() {
     const preset = EXPORT_PRESETS[exportPresetSelect.value];
     if (preset) {
       exportPathInput.value = preset.defaultPath;
+    }
+    if (exportSizeSelect instanceof HTMLSelectElement) {
+      if (exportPresetSelect.value === "owo_engine_clut") {
+        if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
+          exportSizeSelect.value = "64";
+        }
+      } else if (exportPresetSelect.value === "sprite_sheet" || exportPresetSelect.value === "aseprite") {
+        exportSizeSelect.value = "canvas";
+      }
     }
   }
 
@@ -831,6 +970,8 @@ function initEditorShell() {
       clutBits,
       format,
       path,
+      width: renderer.canvasWidth,
+      height: renderer.canvasHeight,
       tag: timeline.activeTag ?? undefined,
     });
     if (exportStatus) {
@@ -946,9 +1087,12 @@ function initEditorShell() {
   }, { passive: false });
 
   document.addEventListener("keydown", (ev) => {
+    const anyDialogOpen =
+      (exportDialog instanceof HTMLDialogElement && exportDialog.open) ||
+      (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open);
     // Single-keystroke Cmd+Z / Ctrl+Z atomic ActorId::Agent batch undo
     if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "z") {
-      if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
+      if (anyDialogOpen) {
         return;
       }
       if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) {
@@ -961,7 +1105,7 @@ function initEditorShell() {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) {
       return;
     }
-    if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
+    if (anyDialogOpen) {
       return;
     }
     if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
@@ -1014,7 +1158,7 @@ function initEditorShell() {
   updateViewportHud();
   stream.connect();
 
-  // Expose shell handle for PIX-14 live-watchable agent painting hooks and verification
+  // Expose shell handle for PIX-14/PIX-15 hooks and deterministic verification
   globalThis.__owoPixelShell = Object.freeze({
     renderer,
     stream,
@@ -1023,6 +1167,7 @@ function initEditorShell() {
     procgen,
     exporter,
     liveAgent,
+    resizeDocument,
   });
 }
 

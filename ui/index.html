@@ -32,6 +32,7 @@
       </div>
 
       <div class="owo-topbar-actions">
+        <button id="canvas-size-open-btn" type="button" class="owo-btn owo-mono" aria-label="New or resize canvas">64×64 ▾</button>
         <button id="export-open-btn" type="button" class="owo-btn">Export…</button>
         <span id="lock-badge" class="owo-pill">Lock: Ready</span>
         <label class="pixel-theme-label" for="theme-select">Theme</label>
@@ -211,8 +212,9 @@
 
         <label class="pixel-field-label" for="export-size-select">Size</label>
         <select id="export-size-select" class="pixel-select" aria-label="Export texture size">
-          <option value="64">64×64</option>
-          <option value="128">128×128</option>
+          <option value="canvas" id="export-size-canvas-opt">Active Canvas (64×64)</option>
+          <option value="64">64×64 (OwO Engine)</option>
+          <option value="128">128×128 (OwO Engine)</option>
         </select>
 
         <label class="pixel-field-label" for="export-clut-select">CLUT</label>
@@ -236,6 +238,43 @@
     <div class="pixel-dialog-footer">
       <button id="export-cancel-btn" type="button" class="owo-btn">Cancel</button>
       <button id="export-run-btn" type="button" class="owo-btn pixel-btn-active">Export Now</button>
+    </div>
+  </dialog>
+
+  <dialog id="canvas-size-dialog" class="pixel-dialog" aria-labelledby="canvas-size-dialog-title">
+    <div class="pixel-dialog-header">
+      <h2 id="canvas-size-dialog-title">Canvas Dimensions</h2>
+      <button id="canvas-size-close-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Close canvas dimensions dialog">✕</button>
+    </div>
+    <div class="pixel-dialog-body">
+      <div class="pixel-form-grid">
+        <label class="pixel-field-label" for="canvas-mode-select">Action</label>
+        <select id="canvas-mode-select" class="pixel-select" aria-label="Canvas action mode">
+          <option value="resize">Resize Canvas (keep pixels)</option>
+          <option value="new">New Canvas (clear)</option>
+        </select>
+
+        <label class="pixel-field-label" for="canvas-preset-select">Preset</label>
+        <select id="canvas-preset-select" class="pixel-select" aria-label="Canvas dimension preset">
+          <option value="buddy_16">16×16 · OwO Buddy</option>
+          <option value="engine_64" selected>64×64 · OwO Engine</option>
+          <option value="engine_128">128×128 · OwO Engine</option>
+          <option value="mux_ambient_160x18">160×18 · OwO Mux Ambient</option>
+          <option value="max_ambient_256x64">256×64 · Max Ambient</option>
+          <option value="custom">Custom</option>
+        </select>
+
+        <label class="pixel-field-label" for="canvas-width-input">Width</label>
+        <input id="canvas-width-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas width in pixels">
+
+        <label class="pixel-field-label" for="canvas-height-input">Height</label>
+        <input id="canvas-height-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas height in pixels">
+      </div>
+      <p id="canvas-size-status" class="pixel-export-status owo-mono" role="status">Valid range: 1..2048 × 1..2048</p>
+    </div>
+    <div class="pixel-dialog-footer">
+      <button id="canvas-size-cancel-btn" type="button" class="owo-btn">Cancel</button>
+      <button id="canvas-size-apply-btn" type="button" class="owo-btn pixel-btn-active">Apply</button>
     </div>
   </dialog>
 

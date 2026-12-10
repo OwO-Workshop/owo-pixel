@@ -1,6 +1,8 @@
 // Seeded pure-integer toroidal noise & 8-biome CLUT generator panel controller.
 // Mirrors crates/owo-pixel-procgen/src/presets.rs (.rock .. .foliage) with live DirtyRect previews.
 
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+
 export const BIOME_PRESETS = Object.freeze([
   {
     id: "rock",
@@ -151,8 +153,8 @@ export function serializeProcgenParams(input) {
   const seed = normalizeSeed(opts.seed);
   const clutBits = opts.clutBits === 8 || opts.clut_bits === 8 ? 8 : 4;
   const dither = opts.dither === "none" ? "none" : "bayer4x4";
-  const width = Number.isInteger(opts.width) && opts.width >= 8 && opts.width <= 2048 ? opts.width : 64;
-  const height = Number.isInteger(opts.height) && opts.height >= 8 && opts.height <= 2048 ? opts.height : 64;
+  const width = Number.isInteger(opts.width) && opts.width >= MIN_CANVAS_DIM && opts.width <= MAX_CANVAS_DIM ? opts.width : 64;
+  const height = Number.isInteger(opts.height) && opts.height >= MIN_CANVAS_DIM && opts.height <= MAX_CANVAS_DIM ? opts.height : 64;
   const docId = typeof opts.docId === "string" && opts.docId.trim() ? opts.docId.trim() : "doc-active";
   const layerId = Number.isInteger(opts.layerId) && opts.layerId >= 1 ? opts.layerId : 1;
   const frameId = Number.isInteger(opts.frameId) && opts.frameId >= 1 ? opts.frameId : 1;
@@ -222,13 +224,15 @@ export function generateToroidalPreview(input) {
   const spec = PRESET_LOOKUP.get(preset);
   const stops = spec.clut16;
   const rgba = new Uint8ClampedArray(width * height * 4);
-  const basePeriod = Math.max(2, Math.min(spec.freq, width, height));
-  const detailPeriod = Math.max(2, Math.min(basePeriod * 2, width, height));
+  const basePeriodX = Math.max(1, Math.min(spec.freq, width));
+  const basePeriodY = Math.max(1, Math.min(spec.freq, height));
+  const detailPeriodX = Math.max(1, Math.min(basePeriodX * 2, width));
+  const detailPeriodY = Math.max(1, Math.min(basePeriodY * 2, height));
 
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
-      let n1 = toroidalValueNoise(x, y, width, height, basePeriod, basePeriod, seed);
-      let n2 = toroidalValueNoise(x, y, width, height, detailPeriod, detailPeriod, (seed ^ 0x9e3779b9) >>> 0);
+      let n1 = toroidalValueNoise(x, y, width, height, basePeriodX, basePeriodY, seed);
+      let n2 = toroidalValueNoise(x, y, width, height, detailPeriodX, detailPeriodY, (seed ^ 0x9e3779b9) >>> 0);
       let v = ((n1 * 3 + n2) >> 2) & 0xff;
 
       // Subtle biome-specific structural patterns using pure integer ops
@@ -240,10 +244,10 @@ export function generateToroidalPreview(input) {
           v = (v >> 2);
         }
       } else if (preset === "wood") {
-        const grain = toroidalValueNoise(x, y, width, height, 2, detailPeriod * 2, (seed ^ 0x517cc1b7) >>> 0);
+        const grain = toroidalValueNoise(x, y, width, height, Math.min(2, width), detailPeriodY * 2, (seed ^ 0x517cc1b7) >>> 0);
         v = ((v + grain * 2) / 3) | 0;
       } else if (preset === "rock") {
-        const strata = toroidalValueNoise(x, y, width, height, 2, basePeriod * 2, (seed ^ 0x1337beef) >>> 0);
+        const strata = toroidalValueNoise(x, y, width, height, Math.min(2, width), basePeriodY * 2, (seed ^ 0x1337beef) >>> 0);
         v = ((v + strata) >> 1);
       }
 
@@ -284,8 +288,8 @@ export class ProcgenPanelController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
-    this.width = Math.max(8, Math.trunc(opts.width || 64));
-    this.height = Math.max(8, Math.trunc(opts.height || 64));
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.width || 64)));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.height || 64)));
     this.onPreview = typeof opts.onPreview === "function" ? opts.onPreview : null;
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
 
@@ -296,6 +300,17 @@ export class ProcgenPanelController {
       dither: "bayer4x4",
     };
     this.inFlight = false;
+  }
+
+  /** Update target canvas dimensions in 1..=2048 x 1..=2048 (fail closed). */
+  setDimensions(width, height) {
+    const check = validateCanvasDimensions(width, height);
+    if (!check.ok) {
+      return check;
+    }
+    this.width = check.width;
+    this.height = check.height;
+    return { ok: true, width: this.width, height: this.height };
   }
 
   preview(partial) {
