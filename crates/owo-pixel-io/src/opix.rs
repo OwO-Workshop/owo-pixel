@@ -537,10 +537,8 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
     doc.set_palette(palette)?;
     doc.set_wrap(wrap_x, wrap_y);
 
-    // Remove the default initial layer so decoded layers match exact order and names.
-    if let Some(&initial_layer) = doc.root_layers().first() {
-        doc.remove_layer(initial_layer)?;
-    }
+    // Track the default initial layer so we remove it once the first decoded layer is added.
+    let mut initial_layer = doc.root_layers().first().copied();
 
     // 4. Layers.
     let mut layer_ids: Vec<LayerId> = Vec::with_capacity(layer_count);
@@ -580,7 +578,22 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
             context: "layer_name",
         })?;
 
-        let lid = doc.add_layer(name, kind, parent)?;
+        let lid = if initial_layer.is_some()
+            && doc.layer_count() >= limits.document.max_layers
+            && kind == LayerKind::Image
+            && parent.is_none()
+            && !name.trim().is_empty()
+        {
+            let init = initial_layer.take().expect("checked is_some");
+            doc.rename_layer(init, name)?;
+            init
+        } else {
+            let added = doc.add_layer(name, kind, parent)?;
+            if let Some(init) = initial_layer.take() {
+                doc.remove_layer(init)?;
+            }
+            added
+        };
         doc.set_layer_visible(lid, visible)?;
         doc.set_layer_opacity(lid, opacity)?;
         doc.set_layer_blend_mode(lid, blend_mode)?;

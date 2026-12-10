@@ -442,6 +442,15 @@ impl Document {
         let mut to_remove = Vec::new();
         self.collect_subtree(id, &mut to_remove);
 
+        for &lid in &to_remove {
+            if self.is_layer_effectively_locked(lid)? {
+                return Err(CoreError::LayerLocked(lid));
+            }
+        }
+        if to_remove.len() >= self.layers.len() {
+            return Err(CoreError::CannotDeleteLastLayer);
+        }
+
         match parent {
             Some(parent_id) => {
                 if let Some(parent_layer) = self.layers.get_mut(&parent_id) {
@@ -573,6 +582,26 @@ impl Document {
             .get_mut(&id)
             .ok_or(CoreError::LayerNotFound(id))?;
         layer.blend_mode = blend_mode;
+        Ok(())
+    }
+
+    pub fn rename_layer(&mut self, id: LayerId, name: impl Into<String>) -> Result<(), CoreError> {
+        if self.is_layer_effectively_locked(id)? {
+            return Err(CoreError::LayerLocked(id));
+        }
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > crate::MAX_LAYER_NAME_LEN
+            || trimmed.bytes().any(|b| b == 0)
+        {
+            return Err(CoreError::InvalidLayerName);
+        }
+        let layer = self
+            .layers
+            .get_mut(&id)
+            .ok_or(CoreError::LayerNotFound(id))?;
+        layer.name = trimmed.into();
         Ok(())
     }
 

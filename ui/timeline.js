@@ -9,6 +9,66 @@ export const MIN_FRAME_DURATION_MS = 1;
 export const MAX_FRAME_DURATION_MS = 60000;
 export const DEFAULT_FRAME_DURATION_MS = 100;
 export const TAG_DIRECTIONS = Object.freeze(["forward", "reverse", "ping_pong"]);
+export const BLEND_MODES = Object.freeze(["normal", "multiply", "screen", "overlay", "add", "subtract"]);
+
+/** Exact rounded division by 255 for x in 0..=65025, matching owo-pixel-core::blend::div255. */
+export function div255(x) {
+  if (x >= 65025) {
+    return 255;
+  }
+  if (x <= 0) {
+    return 0;
+  }
+  return ((x + 127) / 255) | 0;
+}
+
+/** Pure-integer separable blend mode channel function matching owo-pixel-core::blend_channel. */
+export function blendChannel(mode, dst, src) {
+  switch (mode) {
+    case "multiply":
+      return div255(dst * src);
+    case "screen":
+      return 255 - div255((255 - dst) * (255 - src));
+    case "overlay":
+      return dst < 128 ? div255(2 * dst * src) : 255 - div255(2 * (255 - dst) * (255 - src));
+    case "add":
+      return dst + src > 255 ? 255 : dst + src;
+    case "subtract":
+      return dst > src ? dst - src : 0;
+    case "normal":
+    default:
+      return src;
+  }
+}
+
+/** Pure-integer Porter-Duff source-over + blend mode matching owo-pixel-core::blend_pixel. */
+export function blendPixel(mode, dstR, dstG, dstB, dstA, srcR, srcG, srcB, srcA, opacity) {
+  if (srcA === 0 || opacity === 0) {
+    return [dstR, dstG, dstB, dstA];
+  }
+  const sa = opacity === 255 ? srcA : div255(srcA * opacity);
+  if (sa === 0) {
+    return [dstR, dstG, dstB, dstA];
+  }
+  if (dstA === 0) {
+    return [srcR, srcG, srcB, sa];
+  }
+  const invSa = 255 - sa;
+  const outA255 = sa * 255 + dstA * invSa;
+  const outA = div255(outA255);
+  if (outA === 0) {
+    return [0, 0, 0, 0];
+  }
+  const half = outA255 >> 1;
+  const br = blendChannel(mode, dstR, srcR);
+  const bg = blendChannel(mode, dstG, srcG);
+  const bb = blendChannel(mode, dstB, srcB);
+  const invDa = 255 - dstA;
+  const r = (((sa * (invDa * srcR + dstA * br) + dstA * invSa * dstR + half) / outA255) | 0);
+  const g = (((sa * (invDa * srcG + dstA * bg) + dstA * invSa * dstG + half) / outA255) | 0);
+  const b = (((sa * (invDa * srcB + dstA * bb) + dstA * invSa * dstB + half) / outA255) | 0);
+  return [r > 255 ? 255 : r, g > 255 ? 255 : g, b > 255 ? 255 : b, outA];
+}
 
 /** Clamp a frame duration to an integer millisecond value in [1, 60000]. */
 export function clampFrameDurationMs(raw) {
@@ -182,6 +242,55 @@ export class TimelineController {
       this._celRefs.set(celKey(id, frame.id), cel.celId);
     }
     return true;
+  }
+
+  /** Remove a non-last layer, reclaiming unreferenced cel buffers and keeping activeLayerId valid. */
+  removeLayer(layerId) {
+    if (this.layerIds.length <= 1) {
+      return false;
+    }
+    const id = Math.trunc(layerId);
+    const idx = this.layerIds.indexOf(id);
+    if (idx === -1) {
+      return false;
+    }
+    this.layerIds.splice(idx, 1);
+    for (const frame of this.frames) {
+      this._celRefs.delete(celKey(id, frame.id));
+    }
+    this._gcUnreferencedCels();
+    if (this.activeLayerId === id) {
+      this.activeLayerId = this.layerIds[Math.min(idx, this.layerIds.length - 1)];
+    }
+    return true;
+  }
+
+  /** Reorder layerId to toIndex (0 = top of stack, length - 1 = bottom) while preserving all cels/links. */
+  reorderLayer(layerId, toIndex) {
+    const id = Math.trunc(layerId);
+    const fromIndex = this.layerIds.indexOf(id);
+    if (fromIndex === -1) {
+      return false;
+    }
+    if (!Number.isInteger(toIndex) || toIndex < 0 || toIndex >= this.layerIds.length) {
+      return false;
+    }
+    if (fromIndex === toIndex) {
+      return false;
+    }
+    this.layerIds.splice(fromIndex, 1);
+    this.layerIds.splice(toIndex, 0, id);
+    return true;
+  }
+
+  /** Move layerId by delta (-1 = up/higher z-order, +1 = down/lower z-order). */
+  moveLayer(layerId, delta) {
+    const id = Math.trunc(layerId);
+    const idx = this.layerIds.indexOf(id);
+    if (idx === -1 || !Number.isInteger(delta)) {
+      return false;
+    }
+    return this.reorderLayer(id, idx + delta);
   }
 
   addFrame(durationMs = DEFAULT_FRAME_DURATION_MS, cloneFromIndex = null) {
@@ -570,7 +679,7 @@ export class TimelineController {
   }
 
   /** Composite visible layers for frameIndex (bottom-to-top, last in layerIds is bottom). */
-  compositeFrame(frameIndex, visibleLayerSet = null) {
+  compositeFrame(frameIndex, visibleLayerSet = null, layerPropsMap = null) {
     const out = new Uint8ClampedArray(this.width * this.height * 4);
     if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= this.frames.length) {
       return out;
@@ -584,35 +693,72 @@ export class TimelineController {
       if (!cel) {
         continue;
       }
+      const props =
+        layerPropsMap instanceof Map
+          ? layerPropsMap.get(layerId)
+          : layerPropsMap && typeof layerPropsMap === "object"
+            ? layerPropsMap[layerId]
+            : null;
+      const opacity = props && props.opacity !== undefined ? clampInt(props.opacity, 0, 255, 255) : 255;
+      if (opacity === 0) {
+        continue;
+      }
+      const rawMode = props && typeof props.blendMode === "string" ? props.blendMode : "normal";
+      const mode = BLEND_MODES.includes(rawMode) ? rawMode : "normal";
       const src = cel.rgba;
       for (let i = 0; i < src.length; i += 4) {
-        const sa = src[i + 3];
+        const srcA = src[i + 3];
+        if (srcA === 0) {
+          continue;
+        }
+        const sa = opacity === 255 ? srcA : div255(srcA * opacity);
         if (sa === 0) {
           continue;
         }
-        if (sa === 255 || out[i + 3] === 0) {
+        const da = out[i + 3];
+        if (da === 0) {
           out[i] = src[i];
           out[i + 1] = src[i + 1];
           out[i + 2] = src[i + 2];
           out[i + 3] = sa;
-        } else {
-          const da = out[i + 3];
-          const inv = 255 - sa;
-          const outA = Math.min(255, sa + (((da * inv + 127) / 255) | 0));
-          const denom = outA * 255;
-          const half = denom >> 1;
-          out[i] = ((src[i] * sa * 255 + out[i] * da * inv + half) / denom) | 0;
-          out[i + 1] = ((src[i + 1] * sa * 255 + out[i + 1] * da * inv + half) / denom) | 0;
-          out[i + 2] = ((src[i + 2] * sa * 255 + out[i + 2] * da * inv + half) / denom) | 0;
-          out[i + 3] = outA;
+          continue;
         }
+        if (mode === "normal" && sa === 255) {
+          out[i] = src[i];
+          out[i + 1] = src[i + 1];
+          out[i + 2] = src[i + 2];
+          out[i + 3] = 255;
+          continue;
+        }
+        const invSa = 255 - sa;
+        const outA255 = sa * 255 + da * invSa;
+        const outA = div255(outA255);
+        if (outA === 0) {
+          out[i] = 0;
+          out[i + 1] = 0;
+          out[i + 2] = 0;
+          out[i + 3] = 0;
+          continue;
+        }
+        const half = outA255 >> 1;
+        const invDa = 255 - da;
+        const br = blendChannel(mode, out[i], src[i]);
+        const bg = blendChannel(mode, out[i + 1], src[i + 1]);
+        const bb = blendChannel(mode, out[i + 2], src[i + 2]);
+        const r = ((sa * (invDa * src[i] + da * br) + da * invSa * out[i] + half) / outA255) | 0;
+        const g = ((sa * (invDa * src[i + 1] + da * bg) + da * invSa * out[i + 1] + half) / outA255) | 0;
+        const b = ((sa * (invDa * src[i + 2] + da * bb) + da * invSa * out[i + 2] + half) / outA255) | 0;
+        out[i] = r > 255 ? 255 : r;
+        out[i + 1] = g > 255 ? 255 : g;
+        out[i + 2] = b > 255 ? 255 : b;
+        out[i + 3] = outA;
       }
     }
     return out;
   }
 
   /** Resolve active onion-skin ghost frames around activeFrameIndex. */
-  getOnionSkinGhosts(visibleLayerSet = null) {
+  getOnionSkinGhosts(visibleLayerSet = null, layerPropsMap = null) {
     if (!this.onionSkin.enabled || this.frames.length <= 1) {
       return [];
     }
@@ -629,7 +775,7 @@ export class TimelineController {
         role: "prev",
         distance: d,
         alpha: Math.max(0.08, baseOpacity / d),
-        rgba: this.compositeFrame(idx, visibleLayerSet),
+        rgba: this.compositeFrame(idx, visibleLayerSet, layerPropsMap),
       });
     }
 
@@ -643,7 +789,7 @@ export class TimelineController {
         role: "next",
         distance: d,
         alpha: Math.max(0.08, baseOpacity / d),
-        rgba: this.compositeFrame(idx, visibleLayerSet),
+        rgba: this.compositeFrame(idx, visibleLayerSet, layerPropsMap),
       });
     }
 

@@ -285,6 +285,10 @@ pub enum PixelCommand {
         layer_id: LayerId,
         blend_mode: BlendMode,
     },
+    RenameLayer {
+        layer_id: LayerId,
+        name: String,
+    },
     AddFrame {
         duration_ms: u32,
     },
@@ -432,6 +436,7 @@ impl PixelCommand {
             Self::SetLayerLocked { .. } => "set_layer_locked",
             Self::SetLayerOpacity { .. } => "set_layer_opacity",
             Self::SetLayerBlendMode { .. } => "set_layer_blend_mode",
+            Self::RenameLayer { .. } => "rename_layer",
             Self::AddFrame { .. } => "add_frame",
             Self::InsertFrame { .. } => "insert_frame",
             Self::RemoveFrame { .. } => "remove_frame",
@@ -1257,6 +1262,10 @@ fn apply_command(
             } else {
                 Ok(layer_subtree_dirty_rect(doc, *layer_id))
             }
+        }
+        PixelCommand::RenameLayer { layer_id, name } => {
+            doc.rename_layer(*layer_id, name.clone())?;
+            Ok(None)
         }
         PixelCommand::AddFrame { duration_ms } => {
             let _ = doc.add_frame(*duration_ms)?;

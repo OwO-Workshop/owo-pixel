@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
-    ActorId, BayerMatrix as CoreBayerMatrix, CanvasSize, ColorMode, CommandBus, Connectivity,
-    DirtyRect, Document, FrameId, Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM, MirrorMode,
-    PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8,
-    Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
+    ActorId, BayerMatrix as CoreBayerMatrix, BlendMode, CanvasSize, ColorMode, CommandBus,
+    Connectivity, DirtyRect, Document, FrameId, Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM,
+    MirrorMode, PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue,
+    Rgba8, Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
 };
 use owo_pixel_io::{
     OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
@@ -451,6 +451,7 @@ impl PixelEngine {
                     "visible": layer.visible(),
                     "locked": layer.locked(),
                     "opacity": layer.opacity(),
+                    "blend_mode": format_blend_mode(layer.blend_mode()),
                 })
             })
             .collect();
@@ -988,6 +989,30 @@ impl PixelEngine {
             "remove" => PixelCommand::RemoveLayer {
                 layer_id: LayerId(req_u32(args, "layer_id")?),
             },
+            "reorder" => {
+                let layer_id = LayerId(req_u32(args, "layer_id")?);
+                let index = req_u32(args, "index")? as usize;
+                let new_parent = match args.get("parent_id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let raw = v
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                DaemonError::InvalidParams(
+                                    "parent_id must be a positive integer".into(),
+                                )
+                            })?;
+                        Some(LayerId(raw))
+                    }
+                };
+                PixelCommand::ReorderLayer {
+                    layer_id,
+                    new_parent,
+                    index,
+                }
+            }
             "set_visible" => PixelCommand::SetLayerVisible {
                 layer_id: LayerId(req_u32(args, "layer_id")?),
                 visible: req_bool(args, "visible")?,
@@ -999,6 +1024,14 @@ impl PixelEngine {
             "set_opacity" => PixelCommand::SetLayerOpacity {
                 layer_id: LayerId(req_u32(args, "layer_id")?),
                 opacity: req_u8(args, "opacity")?,
+            },
+            "set_blend_mode" => PixelCommand::SetLayerBlendMode {
+                layer_id: LayerId(req_u32(args, "layer_id")?),
+                blend_mode: parse_blend_mode(req_str(args, "blend_mode")?)?,
+            },
+            "rename" => PixelCommand::RenameLayer {
+                layer_id: LayerId(req_u32(args, "layer_id")?),
+                name: req_str(args, "name")?.to_owned(),
             },
             other => {
                 return Err(DaemonError::InvalidParams(format!(
@@ -1996,6 +2029,31 @@ fn format_color_mode(mode: ColorMode) -> &'static str {
         ColorMode::Rgba32 => "rgba32",
         ColorMode::Indexed4 => "indexed4",
         ColorMode::Indexed8 => "indexed8",
+    }
+}
+
+fn parse_blend_mode(raw: &str) -> Result<BlendMode, DaemonError> {
+    match raw {
+        "normal" => Ok(BlendMode::Normal),
+        "multiply" => Ok(BlendMode::Multiply),
+        "screen" => Ok(BlendMode::Screen),
+        "overlay" => Ok(BlendMode::Overlay),
+        "add" => Ok(BlendMode::Add),
+        "subtract" => Ok(BlendMode::Subtract),
+        other => Err(DaemonError::InvalidParams(format!(
+            "unsupported blend_mode '{other}' (expected normal|multiply|screen|overlay|add|subtract)"
+        ))),
+    }
+}
+
+fn format_blend_mode(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "normal",
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::Add => "add",
+        BlendMode::Subtract => "subtract",
     }
 }
 

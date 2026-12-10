@@ -121,12 +121,15 @@ impl ParityToolSpec {
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
-                    "op": { "type": "string", "enum": ["add", "remove", "set_visible", "set_locked", "set_opacity"] },
-                    "name": { "type": "string" },
+                    "op": { "type": "string", "enum": ["add", "remove", "reorder", "set_visible", "set_locked", "set_opacity", "set_blend_mode", "rename"] },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 256 },
                     "layer_id": { "type": "integer", "minimum": 1 },
+                    "parent_id": { "type": "integer", "minimum": 1 },
+                    "index": { "type": "integer", "minimum": 0 },
                     "visible": { "type": "boolean" },
                     "locked": { "type": "boolean" },
                     "opacity": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "add", "subtract"] },
                     "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],
