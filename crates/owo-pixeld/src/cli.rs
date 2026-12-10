@@ -321,14 +321,15 @@ pub fn invoke_daemon_command(
     use crate::control::DAEMON_VERSION;
     use crate::ctl::{
         ClientIdentity, CtlClient, HANDSHAKE_TIMEOUT_MS, HelloParams, MAX_FRAME_BYTES,
-        PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
+        MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
     };
 
     let mut client = CtlClient::connect(socket_path, Duration::from_millis(HANDSHAKE_TIMEOUT_MS))?;
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: Some("pixel".to_owned()),
@@ -339,7 +340,15 @@ pub fn invoke_daemon_command(
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         capabilities: vec!["commands".to_owned()],
     };
-    let _ = client.handshake(&hello)?;
+    let hello_res = client.handshake(&hello)?;
+    if hello_res.protocol != PROTOCOL_NAME
+        || hello_res.negotiated_protocol_version.major != PROTOCOL_VERSION.major
+    {
+        return Err(DaemonError::InvalidFrame(format!(
+            "unexpected negotiated owo-ctl protocol {} {}",
+            hello_res.protocol, hello_res.negotiated_protocol_version
+        )));
+    }
 
     let mut params = Map::new();
     params.insert("command".into(), Value::String(command.to_owned()));

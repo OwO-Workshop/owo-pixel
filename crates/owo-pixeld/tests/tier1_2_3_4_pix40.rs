@@ -13,8 +13,8 @@ use std::time::Duration;
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer};
 use owo_pixeld::ctl::{
-    ClientIdentity, CtlClient, HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole,
+    ClientIdentity, CtlClient, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerRole,
 };
 use owo_pixeld::engine::PixelEngine;
 use serde_json::{Map, Value, json};
@@ -418,7 +418,8 @@ fn tier2_uds_roundtrip_resize_save_open_undo_redo() {
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: None,

@@ -1,9 +1,9 @@
-//! Canonical `owo-ctl/v1` Ability Manifest for `libexec/owo-pixeld` (`service_id = "pixel"`).
+//! Canonical `owo-ctl` SemVer 2.0.0 Ability Manifest for `libexec/owo-pixeld` (`service_id = "pixel"`).
 //!
 //! All canonical CLI/MCP parity commands are derived directly from [`crate::parity::PARITY_TOOLS`]
 //! so `abilities.get`, `owo_pixel_*` MCP `tools/list`, and `bin/owo pixel` CLI share one schema.
 
-use serde::{Deserialize, Serialize};
+pub use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
 use serde_json::{Map, Value, json};
 
 use crate::parity::{PARITY_TOOLS, ToolTier};
@@ -17,45 +17,6 @@ pub const TOPIC_DIRTY_RECT: &str = "pixel.dirty_rect";
 pub const TOPIC_LOCK_CHANGED: &str = "pixel.lock.changed";
 /// Event topic emitted whenever a document is created or exported.
 pub const TOPIC_DOC_CHANGED: &str = "pixel.doc.changed";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskTier {
-    ReadOnly,
-    Write,
-    Privileged,
-    Physical,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSpec {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Map<String, Value>,
-    pub output_schema: Map<String, Value>,
-    pub risk_tier: RiskTier,
-    pub requires_approval: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventSpec {
-    pub topic: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceSpec {
-    pub surface: String,
-    pub title: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AbilityManifest {
-    pub commands: Vec<CommandSpec>,
-    pub events: Vec<EventSpec>,
-    pub surfaces: Vec<SurfaceSpec>,
-}
 
 fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
     let mut map = Map::new();
@@ -93,6 +54,10 @@ fn cmd(
         output_schema: empty_obj_schema(),
         risk_tier,
         requires_approval,
+        async_job: false,
+        idempotent: false,
+        deprecated: false,
+        since_version: None,
     }
 }
 
@@ -250,20 +215,25 @@ pub fn pixel_ability_manifest() -> AbilityManifest {
                 topic: TOPIC_DIRTY_RECT.to_owned(),
                 description: "Live-watchable dirty rectangle, actor, batch, and revision event."
                     .to_owned(),
+                payload_schema: None,
             },
             EventSpec {
                 topic: TOPIC_LOCK_CHANGED.to_owned(),
                 description: "Instant Human Takeover Lock state transition event.".to_owned(),
+                payload_schema: None,
             },
             EventSpec {
                 topic: TOPIC_DOC_CHANGED.to_owned(),
                 description: "Document creation or confined workspace export event.".to_owned(),
+                payload_schema: None,
             },
         ],
         surfaces: vec![SurfaceSpec {
             surface: "pixel".to_owned(),
+            path: None,
             title: "OwO Pixel".to_owned(),
             description: "Zero-WASM Canvas2D pixel art & animation editor.".to_owned(),
+            route_params: Vec::new(),
         }],
     }
 }

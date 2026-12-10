@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
+owo-ctl = { version = "2.0.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-pixel-core = { path = "../owo-pixel-core" }
 owo-pixel-io = { path = "../owo-pixel-io" }
 owo-pixel-procgen = { path = "../owo-pixel-procgen" }

@@ -18,8 +18,9 @@ use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer, write_raw_frame};
 use owo_pixeld::ctl::{
     ClientIdentity, CtlClient, Envelope, ErrorCode, HelloParams, HelloResult, HelloSnapshot,
-    LIVENESS_TIMEOUT_MS, MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole, read_frame, write_frame,
+    LIVENESS_TIMEOUT_MS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat, ThemePreset, read_frame,
+    write_frame,
 };
 use owo_pixeld::error::DaemonError;
 use owo_pixeld::peer_auth::{bind_secure_unix_listener, verify_peer};
@@ -46,7 +47,8 @@ fn connect_and_hello(sock: &Path, instance: &str) -> CtlClient {
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: None,
@@ -116,10 +118,34 @@ fn end_to_end_control_sock_fanout_takeover_and_confinement() {
         health.get("daemon_status").and_then(Value::as_str),
         Some("healthy")
     );
+    assert_eq!(
+        health
+            .get("daemon_protocol_version")
+            .and_then(Value::as_str),
+        Some(PROTOCOL_VERSION_STR)
+    );
+    assert_eq!(
+        health
+            .get("services")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("protocol_version"))
+            .and_then(Value::as_str),
+        Some(PROTOCOL_VERSION_STR)
+    );
 
     let abilities = writer
         .call("abilities.get", Map::new())
         .expect("abilities.get");
+    assert_eq!(
+        abilities
+            .get("products")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|p| p.get("protocol_version"))
+            .and_then(Value::as_str),
+        Some(PROTOCOL_VERSION_STR)
+    );
     assert!(
         abilities
             .get("products")
@@ -330,9 +356,14 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
                 assert_eq!(method, "hello");
                 assert_eq!(params["role"], "product");
                 assert_eq!(params["client"]["service_id"], "pixel");
+                assert_eq!(params["protocol_version"], PROTOCOL_VERSION_STR);
+                assert_eq!(params["min_protocol_version"], PROTOCOL_VERSION_STR);
                 let res = HelloResult {
                     protocol: PROTOCOL_NAME.to_owned(),
-                    negotiated_version: PROTOCOL_VERSION,
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                    server_protocol_version: PROTOCOL_VERSION,
+                    server_min_protocol_version: MIN_PROTOCOL_VERSION,
+                    protocol_compat: Some(ProtocolCompat::Current),
                     daemon_version: "0.1.0".to_owned(),
                     session_id: "ses_0000000100000001".to_owned(),
                     max_frame_bytes: MAX_FRAME_BYTES as u32,
@@ -340,7 +371,7 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
                     idle_timeout_ms: LIVENESS_TIMEOUT_MS,
                     capabilities: vec!["registry".into()],
                     snapshot: HelloSnapshot {
-                        theme_preset: "owo_brass".to_owned(),
+                        theme_preset: ThemePreset::OwoBrass,
                         config_rev: 1,
                     },
                 };
@@ -366,6 +397,8 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
             Envelope::Req { id, method, params } => {
                 assert_eq!(method, "register");
                 assert_eq!(params["service_id"], "pixel");
+                assert_eq!(params["protocol_version"], PROTOCOL_VERSION_STR);
+                assert_eq!(params["negotiated_protocol_version"], PROTOCOL_VERSION_STR);
                 saw_reg_clone.store(true, Ordering::SeqCst);
                 let mut res = Map::new();
                 res.insert("registered".into(), Value::Bool(true));

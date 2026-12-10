@@ -1,4 +1,4 @@
-//! `libexec/owo-pixeld` `owo-ctl/v1` control plane:
+//! `libexec/owo-pixeld` `owo-ctl` SemVer 2.0.0 control plane:
 //! - Standalone `0600` `AF_UNIX` `control.sock` listener (`getpeereid()` + `LOCAL_PEERTOKEN`).
 //! - Opportunistic `owod.sock` product registration bridge with exponential backoff fallback.
 //! - Live-watchable `PixelEvent` / `DirtyRect` fan-out to subscribed `owo ui pixel` clients.
@@ -20,9 +20,11 @@ use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest};
 use crate::config::PixelConfig;
 use crate::ctl::{
     ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
-    HelloResult, HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RESERVED_HEALTH_SLOTS,
-    WRITE_TIMEOUT_MS, is_valid_topic_pattern, read_frame, write_frame,
+    HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat, RESERVED_HEALTH_SLOTS, ServerConfig,
+    ThemePreset, WRITE_TIMEOUT_MS, is_valid_topic_pattern, negotiate_hello_params, read_frame,
+    write_frame,
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
@@ -360,6 +362,21 @@ impl DaemonServer {
     }
 }
 
+/// Build the canonical `owo-ctl` SemVer 2.0.0 [`ServerConfig`] for `owo-pixeld`.
+#[must_use]
+pub fn pixel_server_config() -> ServerConfig {
+    ServerConfig {
+        daemon_version: DAEMON_VERSION.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        allow_legacy_v1: false,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        ping_interval_ms: PING_INTERVAL_MS,
+        idle_timeout_ms: LIVENESS_TIMEOUT_MS,
+        capabilities: vec!["events".into(), "commands".into(), "health".into()],
+    }
+}
+
 fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
     let mut delay_ms: u64 = 50;
     while !state.shutdown.load(Ordering::SeqCst) {
@@ -367,7 +384,8 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
             let hello = HelloParams {
                 protocol: PROTOCOL_NAME.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
-                min_version: PROTOCOL_VERSION,
+                min_protocol_version: MIN_PROTOCOL_VERSION,
+                spec_version: None,
                 role: PeerRole::Product,
                 client: ClientIdentity {
                     service_id: Some(PIXEL_SERVICE_ID.to_owned()),
@@ -378,10 +396,12 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                 max_frame_bytes: MAX_FRAME_BYTES as u32,
                 capabilities: vec!["events".into(), "commands".into()],
             };
-            if client.handshake(&hello).is_ok() {
+            if let Ok(hello_res) = client.handshake(&hello) {
                 let reg_val = json!({
                     "service_id": PIXEL_SERVICE_ID,
                     "version": DAEMON_VERSION,
+                    "protocol_version": PROTOCOL_VERSION_STR,
+                    "negotiated_protocol_version": hello_res.negotiated_protocol_version.to_string(),
                     "pid": std::process::id(),
                     "capabilities": ["events", "commands"],
                     "direct_socket_path": state.control_socket_path.to_string_lossy(),
@@ -486,28 +506,14 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     };
     let max_frame_bytes = match first_env {
         Envelope::Req { id, method, params } if method == "hello" => {
-            let parsed: Result<HelloParams, _> = serde_json::from_value(Value::Object(params));
-            match parsed {
-                Ok(hello)
-                    if hello.protocol == PROTOCOL_NAME
-                        && hello.min_version <= PROTOCOL_VERSION
-                        && hello.protocol_version >= PROTOCOL_VERSION =>
-                {
-                    let negotiated = (hello.max_frame_bytes as usize).clamp(4_096, MAX_FRAME_BYTES);
-                    let res = HelloResult {
-                        protocol: PROTOCOL_NAME.to_owned(),
-                        negotiated_version: PROTOCOL_VERSION,
-                        daemon_version: DAEMON_VERSION.to_owned(),
-                        session_id,
-                        max_frame_bytes: negotiated as u32,
-                        ping_interval_ms: PING_INTERVAL_MS,
-                        idle_timeout_ms: LIVENESS_TIMEOUT_MS,
-                        capabilities: vec!["events".into(), "commands".into(), "health".into()],
-                        snapshot: HelloSnapshot {
-                            theme_preset: "owo_brass".to_owned(),
-                            config_rev: 1,
-                        },
-                    };
+            let server_cfg = pixel_server_config();
+            let snapshot = HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            };
+            match negotiate_hello_params(params, &server_cfg, session_id, snapshot) {
+                Ok(res) => {
+                    let negotiated = (res.max_frame_bytes as usize).clamp(4_096, MAX_FRAME_BYTES);
                     let Ok(Value::Object(res_map)) = serde_json::to_value(&res) else {
                         return;
                     };
@@ -525,29 +531,12 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                     }
                     negotiated
                 }
-                Ok(_) => {
-                    let _ = write_frame(
-                        &mut stream,
-                        &Envelope::ResErr {
-                            id,
-                            error: ErrorObject::new(
-                                ErrorCode::UnsupportedVersion,
-                                "unsupported owo-ctl protocol version",
-                            ),
-                        },
-                        MAX_FRAME_BYTES,
-                    );
-                    return;
-                }
                 Err(err) => {
                     let _ = write_frame(
                         &mut stream,
                         &Envelope::ResErr {
                             id,
-                            error: ErrorObject::new(
-                                ErrorCode::InvalidParams,
-                                format!("invalid hello params: {err}"),
-                            ),
+                            error: err.to_error_object(),
                         },
                         MAX_FRAME_BYTES,
                     );
@@ -664,7 +653,8 @@ fn dispatch_envelope(
         Envelope::Pong { .. }
         | Envelope::Notify { .. }
         | Envelope::ResOk { .. }
-        | Envelope::ResErr { .. } => true,
+        | Envelope::ResErr { .. }
+        | _ => true,
     }
 }
 
@@ -683,6 +673,9 @@ fn handle_request(
                     "service_id": PIXEL_SERVICE_ID,
                     "status": "healthy",
                     "version": DAEMON_VERSION,
+                    "protocol_version": PROTOCOL_VERSION_STR,
+                    "negotiated_protocol_version": PROTOCOL_VERSION_STR,
+                    "protocol_compat": ProtocolCompat::Current,
                     "uptime_secs": state.uptime_secs(),
                     "heartbeat_age_ms": 0,
                     "ui_hang_count": 0,
@@ -694,6 +687,9 @@ fn handle_request(
             let val = json!({
                 "daemon_status": "healthy",
                 "daemon_uptime_secs": state.uptime_secs(),
+                "daemon_version": DAEMON_VERSION,
+                "daemon_protocol_version": PROTOCOL_VERSION_STR,
+                "daemon_min_protocol_version": MIN_PROTOCOL_VERSION_STR,
                 "services": services,
             });
             Ok((expect_obj(val)?, Vec::new()))
@@ -706,6 +702,9 @@ fn handle_request(
                     "online": true,
                     "version": DAEMON_VERSION,
                     "pid": std::process::id(),
+                    "protocol_version": PROTOCOL_VERSION_STR,
+                    "negotiated_protocol_version": PROTOCOL_VERSION_STR,
+                    "protocol_compat": ProtocolCompat::Current,
                     "capabilities": ["events", "commands", "health"],
                     "abilities": pixel_ability_manifest(),
                 }])

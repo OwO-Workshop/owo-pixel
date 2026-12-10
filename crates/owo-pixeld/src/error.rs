@@ -293,3 +293,27 @@ impl From<std::io::Error> for DaemonError {
         Self::Io(value)
     }
 }
+
+#[cfg(unix)]
+impl From<owo_ctl::CtlError> for DaemonError {
+    fn from(value: owo_ctl::CtlError) -> Self {
+        match value {
+            owo_ctl::CtlError::InvalidFrame(msg) => Self::InvalidFrame(msg),
+            owo_ctl::CtlError::FrameTooLarge { len, max } => Self::FrameTooLarge {
+                limit: max,
+                actual: len,
+            },
+            owo_ctl::CtlError::JsonDepthExceeded { max_depth } => {
+                Self::JsonDepthExceeded { max_depth }
+            }
+            owo_ctl::CtlError::InvalidUtf8(_) => Self::InvalidUtf8,
+            owo_ctl::CtlError::InvalidParams(msg) => Self::InvalidParams(msg),
+            owo_ctl::CtlError::Remote(obj) => Self::Remote(obj),
+            owo_ctl::CtlError::Io { source, .. } => Self::Io(source),
+            owo_ctl::CtlError::Timeout(msg) => {
+                Self::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))
+            }
+            other => Self::Remote(other.to_error_object()),
+        }
+    }
+}

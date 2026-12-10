@@ -123,6 +123,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-ctl"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-pixel-core"
 version = "0.1.0"
 dependencies = [
@@ -153,6 +162,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "libc",
+ "owo-ctl",
  "owo-pixel-core",
  "owo-pixel-io",
  "owo-pixel-procgen",
