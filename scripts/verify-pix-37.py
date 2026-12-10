@@ -115,8 +115,9 @@ assert.equal(nl.state, 'stopped');
 assert.equal(nl.activeFrameIndex, 2);
 assert.equal(nl.sequencePos, 2);
 
-// Re-pressing play() from stopped-at-end must rewind to 0 and replay
-nl.play();
+// Re-pressing play() from stopped-at-end must rewind to 0 and report frameChanged: true
+const rewindSnap = nl.play();
+assert.equal(rewindSnap.frameChanged, true, 'non-looping play() rewind must report frameChanged: true');
 assert.equal(nl.state, 'playing');
 assert.equal(nl.sequencePos, 0);
 assert.equal(nl.activeFrameIndex, 0);
@@ -531,6 +532,14 @@ assert.equal(byId.get('timeline-tag-dialog').open, false);
 assert.equal(timeline.tags.length, 1);
 assert.deepEqual(timeline.tags[0], { name: 'walk_cycle', from: 1, to: 3, direction: 'forward' });
 
+// Duplicate tag name in create mode rejected fail-closed
+byId.get('timeline-add-tag-btn').click();
+byId.get('timeline-tag-name-input').value = 'walk_cycle';
+byId.get('timeline-tag-save-btn').click();
+assert.equal(byId.get('timeline-tag-dialog').open, true, 'duplicate create must stay open');
+assert.equal(byId.get('timeline-tag-status').dataset.tone, 'error');
+byId.get('timeline-tag-cancel-btn').click();
+
 // Activate tag & change #timeline-dir-select -> updates active tag & syncs
 byId.get('timeline-tag-select').value = 'walk_cycle';
 byId.get('timeline-tag-select').dispatchEvent({ type: 'change' });
@@ -559,29 +568,36 @@ assert.equal(timeline.tags[0].name, 'sprint');
 
 // F. Incremental playback DOM updates: zero replaceChildren() & focused duration input untouched
 timeline.setActiveTag(null);
+timeline.seekFrame(0);
 shell.timelineOps.refreshTimelineView();
 const grid = byId.get('timeline-grid');
 const tagBars = byId.get('timeline-tag-bars');
 const tagSelect = byId.get('timeline-tag-select');
+const linkSourceSelect = byId.get('timeline-link-source-select');
 const gridRebuildsBefore = grid.replaceChildrenCount;
 const barsRebuildsBefore = tagBars.replaceChildrenCount;
 const selectRebuildsBefore = tagSelect.replaceChildrenCount;
+const linkSourceRebuildsBefore = linkSourceSelect.replaceChildrenCount;
 
 // Start playback and focus duration input while typing
+rafQueue.length = 0;
 byId.get('timeline-play-btn').click();
 durInput.focus();
 durInput.value = '33'; // user mid-typing
 
-// Drive 3 playback rAF ticks advancing frames
+// Drive playback rAF ticks FIFO and verify frames actually advance
+const startFrame = timeline.activeFrameIndex;
 let now = 1000;
-for (let i = 0; i < 4; i += 1) {
-  const cb = rafQueue.pop();
-  if (cb) cb(now);
+for (let i = 0; i < 6 && rafQueue.length > 0; i += 1) {
+  const cb = rafQueue.shift();
+  cb(now);
   now += 120;
 }
+assert.notEqual(timeline.activeFrameIndex, startFrame, 'playback ticks must advance activeFrameIndex');
 assert.equal(grid.replaceChildrenCount, gridRebuildsBefore, 'playback tick must NOT rebuild timeline-grid');
 assert.equal(tagBars.replaceChildrenCount, barsRebuildsBefore, 'playback tick must NOT rebuild timeline-tag-bars');
 assert.equal(tagSelect.replaceChildrenCount, selectRebuildsBefore, 'playback tick must NOT rebuild timeline-tag-select');
+assert.equal(linkSourceSelect.replaceChildrenCount, linkSourceRebuildsBefore, 'playback tick must NOT rebuild timeline-link-source-select');
 assert.equal(durInput.value, '33', 'playback tick must NOT overwrite focused duration input');
 durInput.blur();
 byId.get('timeline-play-btn').click(); // pause

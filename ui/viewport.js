@@ -283,7 +283,7 @@ export function readDocumentStagePalette() {
 /** Pure-integer cool-blue (prev) / warm-amber (next) tint into dstRgba for onion-skin staging canvas. */
 export function tintOnionGhostRgba(srcRgba, dstRgba, role) {
   const isPrev = role !== "next";
-  const len = Math.min(srcRgba.length, dstRgba.length);
+  const len = Math.min(srcRgba.length, dstRgba.length) & ~3;
   for (let off = 0; off < len; off += 4) {
     const a = srcRgba[off + 3];
     if (a === 0) {
