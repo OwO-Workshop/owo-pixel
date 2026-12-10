@@ -134,8 +134,8 @@ export function validateWorkspaceExportPath(rawPath) {
 
 /** Extract a human-readable error string from any daemon JSON-RPC response, or null on success. */
 export function extractDaemonError(response) {
-  if (!response || typeof response !== "object") {
-    return null;
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    return "invalid daemon response";
   }
   if (response.error !== undefined && response.error !== null) {
     if (typeof response.error === "string") {
@@ -313,7 +313,14 @@ export function triggerBrowserDownload(blob, filename, env = {}) {
     anchor.parentNode.removeChild(anchor);
   }
   if (typeof urlApi.revokeObjectURL === "function") {
-    urlApi.revokeObjectURL(objectUrl);
+    const revoke = () => urlApi.revokeObjectURL(objectUrl);
+    if (typeof env.scheduleRevoke === "function") {
+      env.scheduleRevoke(revoke);
+    } else if (typeof globalThis.setTimeout === "function") {
+      globalThis.setTimeout(revoke, 1000);
+    } else {
+      revoke();
+    }
   }
   return { ok: true, filename, objectUrl };
 }
@@ -379,6 +386,13 @@ export async function exportStandaloneBrowser(params, hooks = {}) {
       error: `${label} export requires the owo-pixeld daemon (launch via 'owo ui pixel')`,
     };
   }
+  if (isBrowserAmbient && params.gif_preview) {
+    return {
+      ok: false,
+      daemonRequired: true,
+      error: "owo_mux_ambient gif_preview requires the owo-pixeld daemon (launch via 'owo ui pixel')",
+    };
+  }
 
   const getFrames = typeof hooks.getFrames === "function" ? hooks.getFrames : null;
   if (!getFrames) {
@@ -388,6 +402,9 @@ export async function exportStandaloneBrowser(params, hooks = {}) {
     };
   }
   const source = getFrames(params);
+  if (source && source.ok === false) {
+    return { ok: false, error: source.error || "failed to resolve export frames" };
+  }
   if (!source || !Array.isArray(source.frames) || source.frames.length === 0) {
     return { ok: false, error: "no frames available to export" };
   }
@@ -397,74 +414,59 @@ export async function exportStandaloneBrowser(params, hooks = {}) {
   const downloader = typeof hooks.download === "function" ? hooks.download : (b, f) => triggerBrowserDownload(b, f, hooks);
 
   try {
+    // Render PNG strip before triggering any download so a render failure never leaves orphaned JSON.
+    const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
     const downloaded = [];
     if (isBrowserPng) {
       const pngName = baseName.toLowerCase().endsWith(".png") ? baseName : replaceExtension(baseName, "png");
-      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
       const dl = downloader(pngBlob, pngName);
       if (!dl.ok) {
         return dl;
       }
       downloaded.push(pngName);
-    } else if (isBrowserJson) {
+    } else {
       const jsonName = baseName.toLowerCase().endsWith(".json") ? baseName : replaceExtension(baseName, "json");
       const pngName = replaceExtension(jsonName, "png");
       const stem = jsonName.replace(/\.json$/i, "");
-      const atlas = {
-        frames: frames.map((f, idx) => ({
-          filename: `${stem} ${idx}.opix`,
-          frame: { x: idx * width, y: 0, w: width, h: height },
-          rotated: false,
-          trimmed: false,
-          spriteSourceSize: { x: 0, y: 0, w: width, h: height },
-          sourceSize: { w: width, h: height },
-          duration: f.durationMs || 100,
-        })),
-        meta: {
-          app: "owo-pixel",
-          image: pngName,
-          format: "RGBA8888",
-          size: { w: width * frames.length, h: height },
-          scale: "1",
-        },
-      };
-      const jsonBlob = new BlobCtor([JSON.stringify(atlas, null, 2)], { type: "application/json" });
+      const payload = isBrowserJson
+        ? {
+            frames: frames.map((f, idx) => ({
+              filename: `${stem} ${idx}.opix`,
+              frame: { x: idx * width, y: 0, w: width, h: height },
+              rotated: false,
+              trimmed: false,
+              spriteSourceSize: { x: 0, y: 0, w: width, h: height },
+              sourceSize: { w: width, h: height },
+              duration: f.durationMs || 100,
+            })),
+            meta: {
+              app: "owo-pixel",
+              image: pngName,
+              format: "RGBA8888",
+              size: { w: width * frames.length, h: height },
+              scale: "1",
+            },
+          }
+        : {
+            schema_version: 1,
+            id: params.id || stem.toLowerCase(),
+            label: params.label || params.id || stem.toLowerCase(),
+            width,
+            height,
+            sheet_width: width * frames.length,
+            sheet_height: height,
+            fps: params.fps || AMBIENT_DEFAULT_FPS,
+            frame_count: frames.length,
+            frame_durations_ms: frames.map((f) => f.durationMs || AMBIENT_DEFAULT_FRAME_DURATION_MS),
+            loop: params.loop !== false,
+            sheet_png: pngName,
+          };
+      const jsonBlob = new BlobCtor([JSON.stringify(payload, null, 2)], { type: "application/json" });
       const dlJson = downloader(jsonBlob, jsonName);
       if (!dlJson.ok) {
         return dlJson;
       }
       downloaded.push(jsonName);
-      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
-      const dlPng = downloader(pngBlob, pngName);
-      if (!dlPng.ok) {
-        return dlPng;
-      }
-      downloaded.push(pngName);
-    } else if (isBrowserAmbient) {
-      const jsonName = baseName.toLowerCase().endsWith(".json") ? baseName : replaceExtension(baseName, "json");
-      const pngName = replaceExtension(jsonName, "png");
-      const id = params.id || jsonName.replace(/\.json$/i, "").toLowerCase();
-      const manifest = {
-        schema_version: 1,
-        id,
-        label: params.label || id,
-        width,
-        height,
-        sheet_width: width * frames.length,
-        sheet_height: height,
-        fps: params.fps || AMBIENT_DEFAULT_FPS,
-        frame_count: frames.length,
-        frame_durations_ms: frames.map((f) => f.durationMs || AMBIENT_DEFAULT_FRAME_DURATION_MS),
-        loop: params.loop !== false,
-        sheet_png: pngName,
-      };
-      const jsonBlob = new BlobCtor([JSON.stringify(manifest, null, 2)], { type: "application/json" });
-      const dlJson = downloader(jsonBlob, jsonName);
-      if (!dlJson.ok) {
-        return dlJson;
-      }
-      downloaded.push(jsonName);
-      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
       const dlPng = downloader(pngBlob, pngName);
       if (!dlPng.ok) {
         return dlPng;

@@ -332,6 +332,42 @@ fn tier2_export_workspace_all_formats_and_presets_on_fresh_workspace() {
             .starts_with(&PNG_SIGNATURE)
     );
 
+    // 4b. Reverse & PingPong tagged JSON exports expand frames once and record forward direction
+    engine
+        .dispatch_command(
+            "pixel.frame_mutate",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "multi",
+                "op": "add_tag",
+                "name": "bounce",
+                "from_frame": 0,
+                "to_frame": 2,
+                "direction": "pingpong"
+            })),
+            2_035,
+        )
+        .expect("add pingpong tag");
+    let (res_pp, _) = engine
+        .dispatch_command(
+            "pixel.export_workspace",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "multi",
+                "preset": "sprite_sheet",
+                "format": "json",
+                "tag": "bounce",
+                "path": "exports/atlas/bounce.json"
+            })),
+            2_036,
+        )
+        .expect("export pingpong json");
+    assert_eq!(res_pp["frame_count"], 4); // 0, 1, 2, 1
+    let pp_atlas: Value =
+        serde_json::from_slice(&fs::read(ws.join("exports/atlas/bounce.json")).expect("read pp"))
+            .expect("parse pp");
+    assert_eq!(pp_atlas["meta"]["frameTags"][0]["direction"], "forward");
+
     // 5. Multi-frame sprite_sheet PNG (all 3 frames)
     let (res_sheet, _) = engine
         .dispatch_command(

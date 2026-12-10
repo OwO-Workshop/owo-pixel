@@ -174,7 +174,7 @@ export function validateTagRange(tag, frameCount) {
   return { ok: true, value: { name, from: tag.from, to: tag.to, direction } };
 }
 
-function buildRangeSequence(from, to, direction) {
+export function buildRangeSequence(from, to, direction) {
   if (to < from) {
     return [];
   }

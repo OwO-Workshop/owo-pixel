@@ -1366,38 +1366,22 @@ impl PixelEngine {
         };
 
         // Fail closed on conflicting preset + format combinations.
-        match (preset, format) {
-            (Some("opix"), f) if f != "opix" => {
+        if let Some(p) = preset {
+            let valid = if p == "sprite_sheet" {
+                matches!(format, "png" | "gif" | "json")
+            } else {
+                format == default_format
+            };
+            if !valid {
+                let expected = if p == "sprite_sheet" {
+                    "'png', 'gif', or 'json'"
+                } else {
+                    default_format
+                };
                 return Err(DaemonError::InvalidParams(format!(
-                    "preset 'opix' requires format 'opix', got '{f}'"
+                    "preset '{p}' requires format {expected}, got '{format}'"
                 )));
             }
-            (Some("owo_engine_clut"), f) if f != "png" => {
-                return Err(DaemonError::InvalidParams(format!(
-                    "preset 'owo_engine_clut' requires format 'png', got '{f}'"
-                )));
-            }
-            (Some("owo_buddy"), f) if f != "png" => {
-                return Err(DaemonError::InvalidParams(format!(
-                    "preset 'owo_buddy' requires format 'png', got '{f}'"
-                )));
-            }
-            (Some("sprite_sheet"), f) if !matches!(f, "png" | "gif" | "json") => {
-                return Err(DaemonError::InvalidParams(format!(
-                    "preset 'sprite_sheet' requires format 'png', 'gif', or 'json', got '{f}'"
-                )));
-            }
-            (Some("aseprite"), f) if f != "aseprite" => {
-                return Err(DaemonError::InvalidParams(format!(
-                    "preset 'aseprite' requires format 'aseprite', got '{f}'"
-                )));
-            }
-            (Some("owo_mux_ambient"), f) if f != "owo_mux_ambient" => {
-                return Err(DaemonError::InvalidParams(format!(
-                    "preset 'owo_mux_ambient' requires format 'owo_mux_ambient', got '{f}'"
-                )));
-            }
-            _ => {}
         }
 
         let req_width = optional_export_dim(args, "width")?;
@@ -1433,49 +1417,25 @@ impl PixelEngine {
                 "emit_clut_json is only valid for preset 'owo_engine_clut'".into(),
             ));
         }
-        if let Some(val) = args.get("max_opaque_colors") {
-            if preset != Some("owo_buddy") {
-                return Err(DaemonError::InvalidParams(
-                    "max_opaque_colors is only valid for preset 'owo_buddy'".into(),
-                ));
-            }
-            let n = val.as_u64().ok_or_else(|| {
-                DaemonError::InvalidParams("max_opaque_colors must be a positive integer".into())
-            })?;
-            if n != OWO_BUDDY_MAX_COLORS_PER_FRAME as u64 {
-                return Err(DaemonError::InvalidParams(format!(
-                    "owo_buddy requires max_opaque_colors = {OWO_BUDDY_MAX_COLORS_PER_FRAME}, got {n}"
-                )));
-            }
-        }
-        if let Some(val) = args.get("poses") {
-            if preset != Some("owo_buddy") {
-                return Err(DaemonError::InvalidParams(
-                    "poses is only valid for preset 'owo_buddy'".into(),
-                ));
-            }
-            let n = val.as_u64().ok_or_else(|| {
-                DaemonError::InvalidParams("poses must be a positive integer".into())
-            })?;
-            if n != OWO_BUDDY_POSE_COUNT as u64 {
-                return Err(DaemonError::InvalidParams(format!(
-                    "owo_buddy requires poses = {OWO_BUDDY_POSE_COUNT}, got {n}"
-                )));
-            }
-        }
-        if let Some(val) = args.get("frames_per_pose") {
-            if preset != Some("owo_buddy") {
-                return Err(DaemonError::InvalidParams(
-                    "frames_per_pose is only valid for preset 'owo_buddy'".into(),
-                ));
-            }
-            let n = val.as_u64().ok_or_else(|| {
-                DaemonError::InvalidParams("frames_per_pose must be a positive integer".into())
-            })?;
-            if n != OWO_BUDDY_FRAMES_PER_POSE as u64 {
-                return Err(DaemonError::InvalidParams(format!(
-                    "owo_buddy requires frames_per_pose = {OWO_BUDDY_FRAMES_PER_POSE}, got {n}"
-                )));
+        for (key, expected) in [
+            ("max_opaque_colors", OWO_BUDDY_MAX_COLORS_PER_FRAME as u64),
+            ("poses", OWO_BUDDY_POSE_COUNT as u64),
+            ("frames_per_pose", OWO_BUDDY_FRAMES_PER_POSE as u64),
+        ] {
+            if let Some(val) = args.get(key) {
+                if preset != Some("owo_buddy") {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "{key} is only valid for preset 'owo_buddy'"
+                    )));
+                }
+                let n = val.as_u64().ok_or_else(|| {
+                    DaemonError::InvalidParams(format!("{key} must be a positive integer"))
+                })?;
+                if n != expected {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "owo_buddy requires {key} = {expected}, got {n}"
+                    )));
+                }
             }
         }
         let frame_index = req_u32_default(args, "frame_index", 0)? as usize;
@@ -3051,28 +3011,15 @@ fn subset_doc_for_tag(doc: &Document, tag_name: &str) -> Result<Document, Daemon
     sub.set_palette(doc.palette().clone())?;
     sub.set_wrap(doc.wrap_x(), doc.wrap_y());
 
-    // Mirror flat image layers from `doc` onto `sub`, reusing `sub`'s default layer 1 for the first.
-    let mut src_layers: Vec<LayerId> = Vec::new();
-    collect_image_layers_preorder(doc, doc.root_layers(), &mut src_layers);
-    let mut layer_map: Vec<(LayerId, LayerId)> = Vec::with_capacity(src_layers.len());
-    for (idx, &src_lid) in src_layers.iter().enumerate() {
-        let Some(src_layer) = doc.layer(src_lid) else {
-            continue;
-        };
-        let dst_lid = if idx == 0 {
-            let default_lid = sub.root_layers()[0];
-            sub.rename_layer(default_lid, src_layer.name())?;
-            default_lid
-        } else {
-            sub.add_layer(src_layer.name(), LayerKind::Image, None)?
-        };
-        sub.set_layer_visible(dst_lid, src_layer.visible())?;
-        sub.set_layer_opacity(dst_lid, src_layer.opacity())?;
-        sub.set_layer_blend_mode(dst_lid, src_layer.blend_mode())?;
-        layer_map.push((src_lid, dst_lid));
+    // Mirror the full layer tree (preserving Group visibility, opacity, blend_mode, and hierarchy).
+    let mut image_layer_map: Vec<(LayerId, LayerId)> = Vec::new();
+    let placeholder_lid = sub.root_layers()[0];
+    mirror_layer_tree(doc, doc.root_layers(), None, &mut sub, &mut image_layer_map)?;
+    if !image_layer_map.is_empty() {
+        sub.remove_layer(placeholder_lid)?;
     }
 
-    // Create frames matching the tag sequence and copy cels.
+    // Create frames matching the expanded tag playback sequence and copy cels.
     for (out_idx, &src_frame_idx) in seq.iter().enumerate() {
         let src_frame = doc.frames().get(src_frame_idx).ok_or_else(|| {
             DaemonError::InvalidParams(format!(
@@ -3086,7 +3033,7 @@ fn subset_doc_for_tag(doc: &Document, tag_name: &str) -> Result<Document, Daemon
             sub.add_frame(src_frame.duration_ms)?
         };
         let src_fid = src_frame.id;
-        for &(src_lid, dst_lid) in &layer_map {
+        for &(src_lid, dst_lid) in &image_layer_map {
             if let Some(cel) = doc.cel(src_lid, src_fid)
                 && let Some(buf) = doc.cel_buffer(cel.data_id)
             {
@@ -3095,24 +3042,43 @@ fn subset_doc_for_tag(doc: &Document, tag_name: &str) -> Result<Document, Daemon
             }
         }
     }
+    // `seq` already expanded Reverse/PingPong order, so record Forward to avoid double-applying it.
     sub.add_tag(
         tag.name.clone(),
         0,
         seq.len().saturating_sub(1),
-        tag.direction,
+        TagDirection::Forward,
     )?;
     Ok(sub)
 }
 
-fn collect_image_layers_preorder(doc: &Document, roots: &[LayerId], out: &mut Vec<LayerId>) {
-    for &lid in roots {
-        if let Some(layer) = doc.layer(lid) {
-            if layer.kind() == LayerKind::Image {
-                out.push(lid);
-            }
-            if !layer.children().is_empty() {
-                collect_image_layers_preorder(doc, layer.children(), out);
-            }
+fn mirror_layer_tree(
+    src_doc: &Document,
+    roots: &[LayerId],
+    dst_parent: Option<LayerId>,
+    dst_doc: &mut Document,
+    image_layer_map: &mut Vec<(LayerId, LayerId)>,
+) -> Result<(), DaemonError> {
+    for &src_lid in roots {
+        let Some(src_layer) = src_doc.layer(src_lid) else {
+            continue;
+        };
+        let dst_lid = dst_doc.add_layer(src_layer.name(), src_layer.kind(), dst_parent)?;
+        dst_doc.set_layer_visible(dst_lid, src_layer.visible())?;
+        dst_doc.set_layer_opacity(dst_lid, src_layer.opacity())?;
+        dst_doc.set_layer_blend_mode(dst_lid, src_layer.blend_mode())?;
+        if src_layer.kind() == LayerKind::Image {
+            image_layer_map.push((src_lid, dst_lid));
+        }
+        if !src_layer.children().is_empty() {
+            mirror_layer_tree(
+                src_doc,
+                src_layer.children(),
+                Some(dst_lid),
+                dst_doc,
+                image_layer_map,
+            )?;
         }
     }
+    Ok(())
 }

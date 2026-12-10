@@ -12,6 +12,7 @@ import { DirtyRectStreamClient } from "./stream.js";
 import {
   BLEND_MODES,
   TimelineController,
+  buildRangeSequence,
   durationMsToFps,
   fpsToDurationMs,
 } from "./timeline.js";
@@ -1485,14 +1486,10 @@ function initEditorShell() {
           let indices = timeline.frames.map((_, i) => i);
           if (typeof reqParams.tag === "string" && reqParams.tag) {
             const found = timeline.tags.find((t) => t.name === reqParams.tag);
-            if (found) {
-              const from = Math.max(0, found.from);
-              const to = Math.min(timeline.frames.length - 1, found.to);
-              indices = [];
-              for (let i = from; i <= to; i += 1) {
-                indices.push(i);
-              }
+            if (!found) {
+              return { ok: false, error: `animation tag '${reqParams.tag}' not found` };
             }
+            indices = buildRangeSequence(found.from, found.to, found.direction);
           }
           const frames = indices.map((fIdx) => ({
             rgba: timeline.compositeFrame(fIdx, state.layers),

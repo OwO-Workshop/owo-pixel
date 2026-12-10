@@ -44,8 +44,8 @@ pub fn resolve_confined_path(root: &Path, candidate: &Path) -> Result<PathBuf, I
             Component::Normal(seg) => {
                 curr.push(seg);
                 let has_more = components
-                    .peek()
-                    .is_some_and(|next| !matches!(next, Component::CurDir));
+                    .clone()
+                    .any(|next| !matches!(next, Component::CurDir));
                 match fs::symlink_metadata(&curr) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
@@ -158,7 +158,7 @@ pub(crate) fn write_atomic_batch(
 ) -> Result<(), IoError> {
     use std::collections::BTreeSet;
 
-    let mut targets = Vec::with_capacity(items.len());
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(items.len());
     let mut seen = BTreeSet::new();
 
     for &(path, _) in items {
@@ -188,9 +188,7 @@ pub(crate) fn write_atomic_batch(
                 });
             }
         };
-        if let Some(root) = confined_root {
-            validate_confined_parent_ancestors(root, &target)?;
-        } else if !parent.is_dir() {
+        if confined_root.is_none() && !parent.is_dir() {
             return Err(IoError::PathRejected {
                 reason: "parent_not_directory",
             });
@@ -199,6 +197,13 @@ pub(crate) fn write_atomic_batch(
             return Err(IoError::PathRejected {
                 reason: "duplicate_export_target_path",
             });
+        }
+        for (existing, _) in &targets {
+            if target.starts_with(existing) || existing.starts_with(&target) {
+                return Err(IoError::PathRejected {
+                    reason: "conflicting_export_target_paths",
+                });
+            }
         }
         targets.push((target, parent));
     }
@@ -323,22 +328,12 @@ fn resolve_target_path(path: &Path, confined_root: Option<&Path>) -> Result<Path
     }
 }
 
-fn validate_confined_parent_ancestors(confined_root: &Path, target: &Path) -> Result<(), IoError> {
-    walk_confined_parent_dir(confined_root, target, false).map(|_| ())
-}
-
+/// Walk `target.parent()` strictly inside canonical `confined_root` component-by-component,
+/// creating missing subdirectories while rejecting symlinks, non-directory ancestors, `..`
+/// traversal, and escapes outside `confined_root`.
+///
+/// Assumes single-writer workspace confinement (no hostile local process racing directory swaps).
 fn ensure_confined_parent_dir(confined_root: &Path, target: &Path) -> Result<PathBuf, IoError> {
-    walk_confined_parent_dir(confined_root, target, true)
-}
-
-/// Walk `target.parent()` strictly inside canonical `confined_root` component-by-component.
-/// Rejects symlinks, non-directory ancestors, `..` traversal, and escapes outside `confined_root`.
-/// When `create_missing` is `true`, creates missing subdirectories one component at a time.
-fn walk_confined_parent_dir(
-    confined_root: &Path,
-    target: &Path,
-    create_missing: bool,
-) -> Result<PathBuf, IoError> {
     let root_canon = fs::canonicalize(confined_root)?;
     if !root_canon.is_dir() {
         return Err(IoError::PathRejected {
@@ -374,27 +369,23 @@ fn walk_confined_parent_dir(
                             });
                         }
                     }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        if create_missing {
-                            match fs::create_dir(&curr) {
-                                Ok(()) => {}
-                                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                                    let meta = fs::symlink_metadata(&curr)?;
-                                    if meta.file_type().is_symlink() {
-                                        return Err(IoError::PathRejected {
-                                            reason: "symlink_not_allowed",
-                                        });
-                                    }
-                                    if !meta.is_dir() {
-                                        return Err(IoError::PathRejected {
-                                            reason: "parent_not_directory",
-                                        });
-                                    }
-                                }
-                                Err(e) => return Err(IoError::Io(e)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => match fs::create_dir(&curr) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&curr)?;
+                            if meta.file_type().is_symlink() {
+                                return Err(IoError::PathRejected {
+                                    reason: "symlink_not_allowed",
+                                });
+                            }
+                            if !meta.is_dir() {
+                                return Err(IoError::PathRejected {
+                                    reason: "parent_not_directory",
+                                });
                             }
                         }
-                    }
+                        Err(e) => return Err(IoError::Io(e)),
+                    },
                     Err(err) => return Err(IoError::Io(err)),
                 }
             }
@@ -546,15 +537,34 @@ mod tests {
         let outside = unique_test_dir("outside_escape");
         fs::write(root.join("not_a_dir"), b"file").expect("create regular file");
 
-        // Regular file in parent path rejected
-        let err = write_atomic(Path::new("not_a_dir/out.png"), b"x", Some(&root))
-            .expect_err("file parent must fail");
+        // Regular file in parent path rejected (including with intermediate '.' segments)
+        for bad in ["not_a_dir/out.png", "not_a_dir/./out.png"] {
+            let err =
+                write_atomic(Path::new(bad), b"x", Some(&root)).expect_err("file parent must fail");
+            assert!(matches!(
+                err,
+                IoError::PathRejected {
+                    reason: "parent_not_directory"
+                }
+            ));
+        }
+
+        // Batch rejects ancestor/descendant target conflicts before creating any directories
+        let err = write_atomic_batch(
+            &[
+                (Path::new("exports/a"), b"a"),
+                (Path::new("exports/a/b"), b"b"),
+            ],
+            Some(&root),
+        )
+        .expect_err("ancestor/descendant batch conflict must fail");
         assert!(matches!(
             err,
             IoError::PathRejected {
-                reason: "parent_not_directory"
+                reason: "conflicting_export_target_paths"
             }
         ));
+        assert!(!root.join("exports").exists());
 
         // Traversal rejected
         let err = write_atomic(Path::new("exports/../escape.png"), b"x", Some(&root))

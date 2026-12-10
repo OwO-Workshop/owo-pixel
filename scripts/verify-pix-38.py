@@ -133,6 +133,7 @@ assert.equal(errRes2.error, 'PATH_REJECTED: outside root');
 // 5. Real standalone browser download (PNG & JSON & Ambient) vs honest daemon-required error
 const downloads = [];
 const revoked = [];
+const scheduledRevokes = [];
 const mockEnv = {
   document: {
     body: { appendChild() {} },
@@ -165,6 +166,7 @@ const mockEnv = {
     createObjectURL(blob) { return `blob:mock-${downloads.length}-${blob.type || 'bin'}`; },
     revokeObjectURL(url) { revoked.push(url); },
   },
+  scheduleRevoke(fn) { scheduledRevokes.push(fn); },
   Blob: class MockBlob {
     constructor(parts, opts) { this.parts = parts; this.type = opts?.type || ''; }
   },
@@ -185,13 +187,16 @@ const localCtrl = new ExportDialogController({
   localExporter: (params) => exportStandaloneBrowser(params, mockEnv),
 });
 
-// PNG sprite sheet triggers real browser download
+// PNG sprite sheet triggers real browser download with deferred revoke
 const pngDl = await localCtrl.export({ presetId: 'sprite_sheet', format: 'png', path: 'exports/hero.png' });
 assert.equal(pngDl.ok, true);
 assert.equal(pngDl.mode, 'browser_download');
 assert.deepEqual(pngDl.filenames, ['hero.png']);
 assert.equal(downloads.length, 1);
 assert.equal(downloads[0].download, 'hero.png');
+assert.equal(revoked.length, 0, 'revokeObjectURL must be deferred, not synchronous');
+assert.equal(scheduledRevokes.length, 1);
+scheduledRevokes.pop()();
 assert.equal(revoked.length, 1);
 
 // JSON sprite sheet triggers real JSON + PNG browser downloads
@@ -200,6 +205,54 @@ assert.equal(jsonDl.ok, true);
 assert.equal(jsonDl.mode, 'browser_download');
 assert.deepEqual(jsonDl.filenames, ['hero.json', 'hero.png']);
 assert.equal(downloads.length, 3);
+
+// PNG render failure (toBlob -> null) must leave 0 orphaned downloads
+const failDownloads = [];
+const failEnv = {
+  ...mockEnv,
+  document: {
+    ...mockEnv.document,
+    createElement(tag) {
+      if (tag === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              imageSmoothingEnabled: true,
+              createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+              putImageData() {},
+            };
+          },
+          toBlob(cb) { cb(null); },
+        };
+      }
+      return { click() { failDownloads.push(1); } };
+    },
+  },
+};
+const failJson = await exportStandaloneBrowser(
+  { preset: 'sprite_sheet', format: 'json', path: 'exports/fail.json' },
+  failEnv
+);
+assert.equal(failJson.ok, false);
+assert.equal(failDownloads.length, 0, 'toBlob failure must not download orphaned JSON');
+
+// Ambient gif_preview in standalone mode must fail closed with daemonRequired
+const ambGif = await localCtrl.export({
+  presetId: 'owo_mux_ambient',
+  path: 'exports/amb.json',
+  width: 160,
+  height: 18,
+  gifPreview: true,
+});
+assert.equal(ambGif.ok, false);
+assert.equal(ambGif.daemonRequired, true);
+
+// Tag sequence helper honors reverse and ping_pong
+const { buildRangeSequence } = await import('./ui/timeline.js');
+assert.deepEqual(buildRangeSequence(0, 2, 'reverse'), [2, 1, 0]);
+assert.deepEqual(buildRangeSequence(0, 2, 'ping_pong'), [0, 1, 2, 1]);
 
 // Daemon-only binary formats fail honestly (never fake local success)
 for (const req of [
@@ -331,8 +384,13 @@ for (const p of badPaths) {
   assert.equal(validateWorkspaceExportPath(p).ok, false, `path ${String(p)} must fail`);
 }
 
-// Malformed daemon error payloads must never yield "[object Object]" or throw
+// Malformed daemon error payloads (including null/undefined/primitives) must fail closed and never yield "[object Object]"
 const payloads = [
+  null,
+  undefined,
+  'raw-string',
+  42,
+  [],
   { error: {} },
   { error: { code: 'ERR' } },
   { error: { message: 'boom' } },
