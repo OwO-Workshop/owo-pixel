@@ -10,7 +10,7 @@ Part of **The OwO Line** (`OwO-Workshop`, Layer 2). The master charter, policies
 4. **Security-Focused to a Fault (Fail Closed):**
    - **Zone B1 Zero-Network Host Daemon:** `libexec/owo-pixeld` carries zero outbound network entitlements (`local_only = true`); local `0600` `AF_UNIX` `control.sock` (`getpeereid()` + `LOCAL_PEERTOKEN`) only.
    - **Export Path Confinement & Bounded Decoders:** Reject `..` path traversal, NUL bytes, symlink escapes, and oversized canvas/frame/layer/undo allocations before allocating.
-   - **Pillar 5 MCP Governance & Instant Human Takeover Lock:** `services.pixel` defaults to `read-only`; `baseline_overwrite`, `export_outside_workspace`, and `config_write` require `prompt-user` Micro-Approval Cards; agents can never override or release an active human takeover lock.
+   - **Pillar 5 MCP Governance & Instant Human Takeover Lock:** `services.pixel` defaults to `allow` (Start-Free Default); `baseline_overwrite`, `export_outside_workspace`, and `config_write` Micro-Approval Cards are opt-in via `mcp-policy.toml` (`mode = "prompt-user"` or `allow_unapproved_* = false`); existing malformed/symlinked/world-accessible `mcp-policy.toml` files fail closed to `deny`; agents can never override or release an active human takeover lock.
    - **Shared Runtime Core:** Homebrew formula declares `depends_on "owo"` with zero forced sibling product installs.
 
 ## Verification Commands

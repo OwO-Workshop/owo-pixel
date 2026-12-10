@@ -12,7 +12,7 @@ use owo_pixeld::parity::{
     PARITY_TOOLS, ToolTier, find_by_cli_subcommand, find_by_ctl_command, find_by_mcp_name,
     verify_parity_invariants,
 };
-use owo_pixeld::policy::{McpPolicy, PolicyDecision, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyDecision, PolicyTier};
 use serde_json::{Map, Value, json};
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -91,7 +91,10 @@ fn parity_table_bijection_and_cli_mcp_schema_verification() {
         let mcp = format!("owo_pixel_{id}");
         let spec = find_by_mcp_name(&mcp).expect("prompt-user tool in parity table");
         assert_eq!(spec.tier, ToolTier::PromptUser);
-        assert!(spec.requires_approval);
+        assert!(
+            !spec.requires_approval,
+            "Micro-Approval Cards are opt-in under Start-Free Default"
+        );
         assert_eq!(
             find_by_cli_subcommand(spec.cli_subcommand).map(|s| s.id),
             Some(id)
@@ -176,34 +179,95 @@ fn mcp_policy_fail_closed_and_tier_enforcement() {
         }
     ));
 
-    // Allow policy allows Read-Only & Workspace Write, but STILL requires approval for PromptUser.
-    let allow = McpPolicy::for_pixel_mode(PolicyTier::Allow);
+    // Default-open policy allows Read-Only, Workspace Write, AND PromptUser with zero approval prompts.
+    let open = McpPolicy::default_open();
+    assert_eq!(open.effective_pixel_tier(None), PolicyTier::Allow);
     assert_eq!(
-        allow.evaluate_tool("owo_pixel_draw", None),
-        PolicyDecision::Allow
+        open.approval_requirements(None),
+        ApprovalRequirements::default()
     );
-    for privileged in [
-        "owo_pixel_baseline_overwrite",
-        "owo_pixel_export_outside_workspace",
-        "owo_pixel_config_write",
-    ] {
-        assert!(matches!(
-            allow.evaluate_tool(privileged, None),
-            PolicyDecision::RequireApproval {
-                reason: "pillar5_prompt_user_invariant"
-            }
-        ));
+    for spec in PARITY_TOOLS {
+        assert_eq!(
+            open.evaluate_tool(spec.mcp_tool, None),
+            PolicyDecision::Allow,
+            "default_open must allow {}",
+            spec.mcp_tool
+        );
     }
 
-    // Fail-closed TOML violations degrade to Off (including missing required default_action).
+    // Minimal `schema_version = 1` TOML resolves to default-open Allow.
+    let minimal = McpPolicy::parse_toml_strict("schema_version = 1\n").expect("minimal policy");
+    assert_eq!(minimal.effective_pixel_tier(None), PolicyTier::Allow);
+    assert_eq!(
+        minimal.evaluate_tool("owo_pixel_config_write", None),
+        PolicyDecision::Allow
+    );
+
+    // Explicit opt-in `allow_unapproved_* = false` requires approval only for that action.
+    let opt_in_toml = r#"
+schema_version = 1
+default_action = "allow"
+[services.pixel]
+mode = "allow"
+allow_unapproved_baseline_overwrite = false
+allow_unapproved_outside_workspace_export = true
+allow_unapproved_config_write = false
+"#;
+    let opt_in = McpPolicy::parse_toml_strict(opt_in_toml).expect("opt-in policy");
+    assert_eq!(
+        opt_in.approval_requirements(None),
+        ApprovalRequirements {
+            baseline_overwrite: true,
+            export_outside_workspace: false,
+            config_write: true,
+        }
+    );
+    assert!(matches!(
+        opt_in.evaluate_tool("owo_pixel_baseline_overwrite", None),
+        PolicyDecision::RequireApproval {
+            reason: "policy_opt_in_prompt_user"
+        }
+    ));
+    assert_eq!(
+        opt_in.evaluate_tool("owo_pixel_export_outside_workspace", None),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        opt_in.evaluate_tool("owo_pixel_config_write", None),
+        PolicyDecision::RequireApproval {
+            reason: "policy_opt_in_prompt_user"
+        }
+    ));
+
+    // `mode = "prompt-user"` stages approval for WorkspaceWrite and PromptUser tools.
+    let prompt_user = McpPolicy::for_pixel_mode(PolicyTier::PromptUser);
+    assert_eq!(
+        prompt_user.approval_requirements(None),
+        ApprovalRequirements::all_required()
+    );
+    assert_eq!(
+        prompt_user.evaluate_tool("owo_pixel_inspect", None),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        prompt_user.evaluate_tool("owo_pixel_draw", None),
+        PolicyDecision::RequireApproval {
+            reason: "policy_prompt_user"
+        }
+    ));
+
+    // `mode = "deny"` alias maps to PolicyTier::Off.
+    let deny_pol = McpPolicy::parse_toml_strict(
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.pixel]\nmode = \"deny\"\n",
+    )
+    .expect("deny alias");
+    assert_eq!(deny_pol.effective_pixel_tier(None), PolicyTier::Off);
+
+    // Fail-closed TOML violations still degrade to Off.
     let bad_policies = [
-        "schema_version = 1\n[services.pixel]\nmode = \"allow\"\n",
         "schema_version = 2\ndefault_action = \"off\"\n",
         "schema_version = 1\ndefault_action = \"off\"\nfail_closed_on_invalid = false\n",
         "schema_version = 1\ndefault_action = \"off\"\nimmutable_via_mcp = false\n",
-        "schema_version = 1\ndefault_action = \"off\"\n[services.pixel]\nmode = \"allow\"\nallow_unapproved_baseline_overwrite = true\n",
-        "schema_version = 1\ndefault_action = \"off\"\n[services.pixel]\nmode = \"allow\"\nallow_unapproved_outside_workspace_export = true\n",
-        "schema_version = 1\ndefault_action = \"off\"\n[services.pixel]\nmode = \"allow\"\nallow_unapproved_config_write = true\n",
         "schema_version = 1\ndefault_action = \"off\"\n[services.pixel]\nmode = \"allow\"\nallow_network_access = true\n",
         "not valid toml {{{",
     ];
@@ -257,11 +321,21 @@ tool_denylist = ["owo_pixel_draw"]
         }
     ));
 
-    // World/group-readable policy file fails closed to Off on Unix.
+    // Missing vs corrupt/symlink/mode-0644/oversized `load_or_default_open` & `load_fail_closed`.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = temp_test_dir("perms");
+
+        // Absent file -> default_open() under load_or_default_open, Off under load_fail_closed.
+        let missing_path = dir.join("absent-mcp-policy.toml");
+        let missing_open = McpPolicy::load_or_default_open(&missing_path);
+        assert_eq!(missing_open.effective_pixel_tier(None), PolicyTier::Allow);
+        assert!(missing_open.degraded_reason.is_none());
+        let missing_closed = McpPolicy::load_fail_closed(&missing_path);
+        assert_eq!(missing_closed.effective_pixel_tier(None), PolicyTier::Off);
+
+        // Existing valid file with mode 0644 fails closed to Off even under load_or_default_open!
         let pol_path = dir.join("mcp-policy.toml");
         fs::write(
             &pol_path,
@@ -269,12 +343,61 @@ tool_denylist = ["owo_pixel_draw"]
         )
         .expect("write policy");
         fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
-        let degraded = McpPolicy::load_fail_closed(&pol_path);
-        assert_eq!(degraded.effective_pixel_tier(None), PolicyTier::Off);
+        assert_eq!(
+            McpPolicy::load_fail_closed(&pol_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+        assert_eq!(
+            McpPolicy::load_or_default_open(&pol_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
 
+        // Existing valid file with mode 0600 loads as Allow.
         fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
-        let ok = McpPolicy::load_fail_closed(&pol_path);
-        assert_eq!(ok.effective_pixel_tier(None), PolicyTier::Allow);
+        assert_eq!(
+            McpPolicy::load_fail_closed(&pol_path).effective_pixel_tier(None),
+            PolicyTier::Allow
+        );
+        assert_eq!(
+            McpPolicy::load_or_default_open(&pol_path).effective_pixel_tier(None),
+            PolicyTier::Allow
+        );
+
+        // Symlinked policy file (and dangling symlink) fails closed to Off via O_NOFOLLOW!
+        let sym_path = dir.join("sym-policy.toml");
+        symlink(&pol_path, &sym_path).expect("symlink");
+        assert_eq!(
+            McpPolicy::load_or_default_open(&sym_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+        let dangling_sym = dir.join("dangling-policy.toml");
+        symlink(dir.join("nonexistent-target.toml"), &dangling_sym).expect("dangling symlink");
+        assert_eq!(
+            McpPolicy::load_or_default_open(&dangling_sym).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+
+        // Corrupt existing file fails closed to Off!
+        let corrupt_path = dir.join("corrupt.toml");
+        fs::write(&corrupt_path, "not valid toml {{{").expect("write corrupt");
+        fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert_eq!(
+            McpPolicy::load_or_default_open(&corrupt_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+
+        // Oversized (> 64 KiB) existing file fails closed to Off!
+        let oversized_path = dir.join("oversized.toml");
+        let mut oversized = String::from("schema_version = 1\n# ");
+        oversized.push_str(&"x".repeat(owo_pixeld::policy::MAX_POLICY_FILE_BYTES + 16));
+        fs::write(&oversized_path, oversized).expect("write oversized");
+        fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        assert_eq!(
+            McpPolicy::load_or_default_open(&oversized_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

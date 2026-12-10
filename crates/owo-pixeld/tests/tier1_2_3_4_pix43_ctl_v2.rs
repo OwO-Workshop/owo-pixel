@@ -305,6 +305,7 @@ fn tier2_live_uds_cli_daemon_and_mock_owod_advertise_semver_2_0_0() {
         control_socket_path: control_sock.clone(),
         owod_socket_path: Some(owod_sock),
         allowed_roots_override: Some(vec![workspace]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind daemon");
     let state = server.state();
@@ -536,6 +537,7 @@ fn tier3_sim_owod_bridge_rejects_incompatible_major_then_recovers() {
         control_socket_path: control_sock.clone(),
         owod_socket_path: Some(owod_sock),
         allowed_roots_override: Some(vec![base.clone()]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind daemon");
     let state = server.state();
@@ -622,6 +624,7 @@ fn tier4_fuzz_hello_semver_fields_fail_closed_zero_leaks() {
         control_socket_path: control_sock.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![base.clone()]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind daemon");
     let state = server.state();

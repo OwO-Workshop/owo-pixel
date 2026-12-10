@@ -31,6 +31,7 @@ use crate::error::DaemonError;
 use crate::paths::{
     default_config_path, expand_tilde, reject_traversal_or_control, resolve_workspace_path,
 };
+use crate::policy::ApprovalRequirements;
 use crate::takeover::HumanTakeoverLock;
 
 /// Maximum width or height permitted in a single `pixel.read_region` RPC call (`64x64`).
@@ -148,6 +149,7 @@ pub struct PixelEngine {
     resize_redo: BTreeMap<String, Vec<ResizeSnapshot>>,
     takeover: HumanTakeoverLock,
     approvals: ApprovalStore,
+    approval_requirements: ApprovalRequirements,
     next_doc_seq: u64,
     event_seq: u64,
 }
@@ -167,6 +169,7 @@ impl PixelEngine {
             resize_redo: BTreeMap::new(),
             takeover,
             approvals: ApprovalStore::in_memory(),
+            approval_requirements: ApprovalRequirements::default(),
             next_doc_seq: 1,
             event_seq: 1,
         })
@@ -192,9 +195,21 @@ impl PixelEngine {
             resize_redo: BTreeMap::new(),
             takeover,
             approvals,
+            approval_requirements: ApprovalRequirements::default(),
             next_doc_seq: 1,
             event_seq: 1,
         })
+    }
+
+    /// Configure opt-in Pillar 5 Micro-Approval Card requirements derived from `mcp-policy.toml`.
+    pub fn set_approval_requirements(&mut self, requirements: ApprovalRequirements) {
+        self.approval_requirements = requirements;
+    }
+
+    /// Active opt-in Pillar 5 Micro-Approval Card requirements.
+    #[must_use]
+    pub fn approval_requirements(&self) -> ApprovalRequirements {
+        self.approval_requirements
     }
 
     #[must_use]
@@ -2502,14 +2517,18 @@ impl PixelEngine {
             "after_blake3": after_blake3,
             "bytes": encoded.len(),
         });
-        let approval_id = self.require_or_consume_approval(
-            action,
-            args,
-            Some(&after_blake3),
-            diff_preview,
-            &actor,
-            now_ms,
-        )?;
+        let approval_id = if self.approval_requirements.required_for(action) {
+            Some(self.require_or_consume_approval(
+                action,
+                args,
+                Some(&after_blake3),
+                diff_preview,
+                &actor,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
         write_atomic(&target, &encoded, confined_root.as_deref())?;
 
         let notif = PixelEventNotification {
@@ -2523,7 +2542,7 @@ impl PixelEngine {
             layer_id: None,
             frame_id: None,
             kind: action.to_owned(),
-            label: Some(approval_id.clone()),
+            label: Some(approval_id.clone().unwrap_or_else(|| action.to_owned())),
             takeover_active: None,
         };
 
@@ -2583,14 +2602,18 @@ impl PixelEngine {
             "after_blake3": after_blake3,
             "bytes": config_toml.len(),
         });
-        let approval_id = self.require_or_consume_approval(
-            "config_write",
-            args,
-            Some(&after_blake3),
-            diff_preview,
-            &actor,
-            now_ms,
-        )?;
+        let approval_id = if self.approval_requirements.required_for("config_write") {
+            Some(self.require_or_consume_approval(
+                "config_write",
+                args,
+                Some(&after_blake3),
+                diff_preview,
+                &actor,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
         write_atomic(&target, config_toml.as_bytes(), None)?;
 
         // Refresh derived engine state from the newly persisted config.
@@ -2612,7 +2635,11 @@ impl PixelEngine {
             layer_id: None,
             frame_id: None,
             kind: "config_written".to_owned(),
-            label: Some(approval_id.clone()),
+            label: Some(
+                approval_id
+                    .clone()
+                    .unwrap_or_else(|| "config_write".to_owned()),
+            ),
             takeover_active: None,
         };
 
@@ -2643,15 +2670,28 @@ impl PixelEngine {
         let Some(spec) = crate::parity::find_by_ctl_command(command) else {
             return Err(DaemonError::MethodNotFound(command.to_owned()));
         };
-        if spec.tier != crate::parity::ToolTier::WorkspaceWrite || spec.id != action {
+        if !matches!(
+            spec.tier,
+            crate::parity::ToolTier::WorkspaceWrite | crate::parity::ToolTier::PromptUser
+        ) || spec.id != action
+        {
             return Err(DaemonError::PolicyDenied {
                 reason: "approved_invoke_scope_mismatch",
                 detail: format!(
-                    "approved_invoke only wraps WorkspaceWrite parity tools (got command='{command}', action='{action}')"
+                    "approved_invoke only wraps WorkspaceWrite or PromptUser parity tools (got command='{command}', action='{action}')"
                 ),
             });
         }
         crate::cli::validate_arguments_against_schema(spec, inner_args)?;
+        if spec.tier == crate::parity::ToolTier::PromptUser {
+            // Enforce Pillar 5 approval inside the privileged handler itself so content_blake3
+            // binding, diff preview, and single-use token verification run once without double-consuming.
+            let prev = self.approval_requirements;
+            self.approval_requirements = ApprovalRequirements::all_required();
+            let res = self.dispatch_command(spec.ctl_command, inner_args, now_ms);
+            self.approval_requirements = prev;
+            return res;
+        }
         let actor = parse_actor(inner_args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         // Bind target document revision (when doc exists) so post-staging mutations invalidate the token.

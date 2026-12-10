@@ -262,11 +262,11 @@ impl McpServer {
             return mcp_tool_error(id, err.code(), &err.to_string(), None);
         }
 
-        // Under `mode = "prompt-user"`, route WorkspaceWrite tools through the daemon's
-        // Pillar 5 Micro-Approval Card gate so unapproved calls stage a card and replay
-        // with a human-confirmed `approval_token` succeeds atomically.
+        // Whenever policy requires approval (under `mode = "prompt-user"` or opt-in
+        // `allow_unapproved_* = false`), route through `pixel.approved_invoke` so the daemon
+        // stages/verifies a Pillar 5 Micro-Approval Card even if the daemon itself started default-open.
         let dispatch_res = if matches!(decision, PolicyDecision::RequireApproval { .. })
-            && spec.tier == ToolTier::WorkspaceWrite
+            && matches!(spec.tier, ToolTier::WorkspaceWrite | ToolTier::PromptUser)
         {
             let mut wrapper = Map::new();
             wrapper.insert("command".into(), Value::String(spec.ctl_command.to_owned()));

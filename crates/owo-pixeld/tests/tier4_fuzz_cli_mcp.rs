@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::engine::PixelEngine;
 use owo_pixeld::mcp::McpServer;
-use owo_pixeld::policy::{McpPolicy, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyTier};
 use serde_json::{Map, Value, json};
 
 struct SplitMix64(u64);
@@ -51,6 +51,7 @@ fn fuzz_10k_malformed_mcp_external_paths_and_approval_bypasses() {
         Some(root.join("pixel.toml")),
     )
     .expect("create engine");
+    engine.set_approval_requirements(ApprovalRequirements::all_required());
 
     // Seed one document.
     let mut create_args = Map::new();
@@ -248,6 +249,45 @@ fn fuzz_10k_malformed_mcp_external_paths_and_approval_bypasses() {
         !root.join("pixel.toml").exists(),
         "no unauthorized config may exist"
     );
+
+    // 4. Fuzz config_write targeting mcp-policy.toml & malformed/symlinked/world-writable mcp-policy.toml.
+    let mut cfg_attack = Map::new();
+    cfg_attack.insert(
+        "path".into(),
+        Value::String(root.join("mcp-policy.toml").to_string_lossy().to_string()),
+    );
+    cfg_attack.insert(
+        "config_toml".into(),
+        Value::String("schema_version = 1\nlocal_only = true\n".into()),
+    );
+    let cfg_err = engine
+        .dispatch_command("pixel.config_write", &cfg_attack, 20_000)
+        .expect_err("config_write targeting mcp-policy.toml must fail");
+    assert_eq!(cfg_err.code(), "PATH_REJECTED");
+
+    let bad_policy_path = root.join("bad-policy.toml");
+    for (idx, payload) in [
+        "not valid toml {{{",
+        "schema_version = 99\n",
+        "schema_version = 1\nfail_closed_on_invalid = false\n",
+        "schema_version = 1\nimmutable_via_mcp = false\n",
+        "schema_version = 1\n[services.pixel]\nallow_network_access = true\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&bad_policy_path, payload).expect("write bad policy");
+        fs::set_permissions(&bad_policy_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let pol = McpPolicy::load_or_default_open(&bad_policy_path);
+        assert_eq!(
+            pol.effective_pixel_tier(None),
+            PolicyTier::Off,
+            "malformed policy #{idx} must fail closed"
+        );
+        ops += 1;
+    }
+
     assert!(ops >= 10_000);
     println!("FUZZ_OPS={ops}");
 

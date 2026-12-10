@@ -29,7 +29,7 @@ pub struct ParityToolSpec {
     pub ctl_command: &'static str,
     /// Pillar 5 capability tier.
     pub tier: ToolTier,
-    /// Whether this tool always requires a human Pillar 5 Micro-Approval Card.
+    /// Default Pillar 5 approval requirement (`false` under Start-Free Default; overridden by live `ApprovalRequirements`).
     pub requires_approval: bool,
     /// Human-readable description shared across CLI help, MCP `tools/list`, and `abilities.get`.
     pub description: &'static str,
@@ -363,15 +363,15 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         requires_approval: false,
         description: "Atomically export a document (.opix, .png, .gif, .json, .aseprite, owo_engine_clut, owo_buddy, sprite_sheet, or owo_mux_ambient) strictly inside allowed workspace roots.",
     },
-    // --- Pillar 5 prompt-user Micro-Approval Cards (3) ---
+    // --- Privileged (opt-in Pillar 5 prompt-user Micro-Approval Cards) (3) ---
     ParityToolSpec {
         id: "baseline_overwrite",
         cli_subcommand: "baseline-overwrite",
         mcp_tool: "owo_pixel_baseline_overwrite",
         ctl_command: "pixel.baseline_overwrite",
         tier: ToolTier::PromptUser,
-        requires_approval: true,
-        description: "Overwrite a golden sprite/texture baseline (requires Pillar 5 Micro-Approval Card).",
+        requires_approval: false,
+        description: "Overwrite a golden sprite/texture baseline (opt-in Pillar 5 Micro-Approval Card when configured).",
     },
     ParityToolSpec {
         id: "export_outside_workspace",
@@ -379,8 +379,8 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         mcp_tool: "owo_pixel_export_outside_workspace",
         ctl_command: "pixel.export_outside_workspace",
         tier: ToolTier::PromptUser,
-        requires_approval: true,
-        description: "Export a document outside configured workspace roots (requires Pillar 5 Micro-Approval Card).",
+        requires_approval: false,
+        description: "Export a document outside configured workspace roots (opt-in Pillar 5 Micro-Approval Card when configured).",
     },
     ParityToolSpec {
         id: "config_write",
@@ -388,8 +388,8 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         mcp_tool: "owo_pixel_config_write",
         ctl_command: "pixel.config_write",
         tier: ToolTier::PromptUser,
-        requires_approval: true,
-        description: "Write validated ~/.config/owo/pixel.toml configuration (requires Pillar 5 Micro-Approval Card).",
+        requires_approval: false,
+        description: "Write validated ~/.config/owo/pixel.toml configuration (opt-in Pillar 5 Micro-Approval Card when configured).",
     },
 ];
 
@@ -448,11 +448,10 @@ pub fn verify_parity_invariants() -> Result<(), String> {
                 spec.ctl_command
             ));
         }
-        let expected_approval = spec.tier == ToolTier::PromptUser;
-        if spec.requires_approval != expected_approval {
+        if spec.requires_approval {
             return Err(format!(
-                "tool '{}' requires_approval mismatch with tier {:?}",
-                spec.id, spec.tier
+                "tool '{}' must default requires_approval=false under Start-Free Default",
+                spec.id
             ));
         }
         let schema = spec.input_schema();

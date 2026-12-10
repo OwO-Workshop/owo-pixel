@@ -28,6 +28,7 @@ enum Command {
     },
     Serve {
         config_path: Option<PathBuf>,
+        policy_path: Option<PathBuf>,
         socket_override: Option<PathBuf>,
         owod_override: Option<PathBuf>,
         state_dir_override: Option<PathBuf>,
@@ -40,6 +41,7 @@ where
     I: Iterator<Item = String>,
 {
     let mut config_path = None;
+    let mut policy_path = None;
     let mut socket_override = None;
     let mut owod_override = None;
     let mut state_dir_override = None;
@@ -111,6 +113,11 @@ where
                 let val = args.next().ok_or("--config requires a path argument")?;
                 config_path = Some(PathBuf::from(val));
             }
+            "--policy" => {
+                let val = args.next().ok_or("--policy requires a path argument")?;
+                policy_path = Some(PathBuf::from(val));
+                saw_serve_flag = true;
+            }
             "--socket" => {
                 let val = args.next().ok_or("--socket requires a path argument")?;
                 socket_override = Some(PathBuf::from(val));
@@ -138,6 +145,7 @@ where
     if saw_serve_flag || config_path.is_some() {
         return Ok(Command::Serve {
             config_path,
+            policy_path,
             socket_override,
             owod_override,
             state_dir_override,
@@ -151,7 +159,7 @@ fn usage() {
     println!(
         "owo-pixeld {} (opix v{})\n\
          Usage:\n  \
-           owo-pixeld [--serve] [--config <path>] [--socket <path>] [--owod-socket <path>] [--state-dir <path>] [--standalone]\n  \
+           owo-pixeld [--serve] [--config <path>] [--policy <path>] [--socket <path>] [--owod-socket <path>] [--state-dir <path>] [--standalone]\n  \
            owo-pixeld cli [--socket <path>] [--actor <actor>] <subcommand> [flags...]\n  \
            owo-pixeld mcp [--socket <path>] [--policy <path>] [--profile <name>]\n  \
            owo-pixeld --validate-config [--config <path>] | --version | --help",
@@ -243,12 +251,14 @@ fn main() -> ExitCode {
         }) => run_mcp_command(socket_override, policy_path, profile),
         Ok(Command::Serve {
             config_path,
+            policy_path,
             socket_override,
             owod_override,
             state_dir_override,
             standalone,
         }) => serve_daemon(
             config_path,
+            policy_path,
             socket_override,
             owod_override,
             state_dir_override,
@@ -302,13 +312,29 @@ fn run_cli_command(_cli_args: &[String]) -> ExitCode {
 }
 
 #[cfg(unix)]
+fn load_policy(
+    policy_path: Option<PathBuf>,
+) -> Result<owo_pixeld::policy::McpPolicy, owo_pixeld::error::DaemonError> {
+    use owo_pixeld::policy::McpPolicy;
+    match policy_path {
+        Some(p) => {
+            reject_traversal_or_control(&p)?;
+            Ok(McpPolicy::load_fail_closed(&p))
+        }
+        None => Ok(match expand_tilde("~/.config/owo/mcp-policy.toml") {
+            Ok(p) => McpPolicy::load_or_default_open(&p),
+            Err(_) => McpPolicy::default_open(),
+        }),
+    }
+}
+
+#[cfg(unix)]
 fn run_mcp_command(
     socket_override: Option<PathBuf>,
     policy_path: Option<PathBuf>,
     profile: Option<String>,
 ) -> ExitCode {
     use owo_pixeld::mcp::McpServer;
-    use owo_pixeld::policy::McpPolicy;
 
     let socket = match socket_override {
         Some(p) => {
@@ -326,18 +352,12 @@ fn run_mcp_command(
             }
         },
     };
-    let policy = match policy_path {
-        Some(p) => {
-            if let Err(err) = reject_traversal_or_control(&p) {
-                eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
-                return ExitCode::FAILURE;
-            }
-            McpPolicy::load_fail_closed(&p)
+    let policy = match load_policy(policy_path) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+            return ExitCode::FAILURE;
         }
-        None => match expand_tilde("~/.config/owo/mcp-policy.toml") {
-            Ok(p) => McpPolicy::load_fail_closed(&p),
-            Err(_) => McpPolicy::fail_closed_off("missing HOME for default mcp-policy.toml"),
-        },
     };
     let server = McpServer::new(socket, policy, profile);
     let stdin = std::io::stdin();
@@ -364,6 +384,7 @@ fn run_mcp_command(
 #[cfg(unix)]
 fn serve_daemon(
     config_path: Option<PathBuf>,
+    policy_path: Option<PathBuf>,
     socket_override: Option<PathBuf>,
     owod_override: Option<PathBuf>,
     state_dir_override: Option<PathBuf>,
@@ -423,6 +444,15 @@ fn serve_daemon(
         resolve_owod_socket(owod_override)
     };
 
+    let policy = match load_policy(policy_path) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            return ExitCode::FAILURE;
+        }
+    };
+    let approval_requirements = policy.approval_requirements(None);
+
     let opts = DaemonOptions {
         config,
         config_path: Some(cfg_path),
@@ -430,6 +460,7 @@ fn serve_daemon(
         control_socket_path,
         owod_socket_path,
         allowed_roots_override: None,
+        approval_requirements,
     };
     match DaemonServer::bind(opts).and_then(DaemonServer::serve) {
         Ok(()) => ExitCode::SUCCESS,
@@ -443,6 +474,7 @@ fn serve_daemon(
 #[cfg(not(unix))]
 fn serve_daemon(
     _config_path: Option<PathBuf>,
+    _policy_path: Option<PathBuf>,
     _socket_override: Option<PathBuf>,
     _owod_override: Option<PathBuf>,
     _state_dir_override: Option<PathBuf>,

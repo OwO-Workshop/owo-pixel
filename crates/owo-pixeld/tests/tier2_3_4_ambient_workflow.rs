@@ -48,6 +48,7 @@ impl LiveDaemon {
             control_socket_path: socket.clone(),
             owod_socket_path: None,
             allowed_roots_override: Some(vec![workspace.clone()]),
+            approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
         })
         .expect("bind daemon");
         let state = server.state();

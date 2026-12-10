@@ -17,7 +17,7 @@ use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer};
 use owo_pixeld::engine::PixelEngine;
 use owo_pixeld::mcp::McpServer;
-use owo_pixeld::policy::{McpPolicy, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyTier};
 use serde_json::{Map, Value, json};
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -115,6 +115,7 @@ fn config_write_preserves_active_takeover_lock_and_clears_removed_allowed_roots(
         Some(cfg_path.clone()),
     )
     .expect("engine");
+    engine.set_approval_requirements(ApprovalRequirements::all_required());
 
     // Engage Instant Human Takeover Lock.
     engine
@@ -408,18 +409,25 @@ fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
         .expect_err("ReadOnly scope must be rejected");
     assert_eq!(ro_err.code(), "POLICY_DENIED");
 
+    let cfg_dir = temp_dir("approved-invoke-pu");
+    let pu_cfg_path = cfg_dir.join("pixel.toml");
     let pu_err = engine
         .dispatch_command(
             "pixel.approved_invoke",
             &map_from(json!({
                 "command": "pixel.config_write",
                 "action": "config_write",
-                "arguments": { "actor": "agent:mcp", "config_toml": "schema_version = 1\n" }
+                "arguments": {
+                    "actor": "agent:mcp",
+                    "path": pu_cfg_path.to_string_lossy(),
+                    "config_toml": "schema_version = 1\n"
+                }
             })),
             1_150,
         )
-        .expect_err("PromptUser scope must be rejected");
-    assert_eq!(pu_err.code(), "POLICY_DENIED");
+        .expect_err("PromptUser via approved_invoke must enforce Pillar 5 approval");
+    assert_eq!(pu_err.code(), "APPROVAL_REQUIRED");
+    let _ = fs::remove_dir_all(&cfg_dir);
 
     // 2. Schema-invalid arguments must fail closed BEFORE staging any ApprovalCard.
     let bad_schema = engine
@@ -437,7 +445,8 @@ fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
     let (list_val, _) = engine
         .dispatch_command("pixel.approval_list", &Map::new(), 1_250)
         .expect("list");
-    assert_eq!(list_val["approvals"].as_array().map(Vec::len), Some(0));
+    // Only the 1 valid PromptUser card from step 1 exists; bad_schema staged zero cards.
+    assert_eq!(list_val["approvals"].as_array().map(Vec::len), Some(1));
 
     // 3. Document revision mutation between staging and replay invalidates the approval token.
     let stage_err = engine
@@ -513,6 +522,7 @@ fn mcp_prompt_user_stages_and_executes_workspace_write_with_approval_token() {
         control_socket_path: socket.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![ws]),
+        approval_requirements: ApprovalRequirements::all_required(),
     })
     .expect("bind");
     let state = server.state();
@@ -643,6 +653,7 @@ fn daemon_honors_config_path_override_in_config_write() {
         control_socket_path: socket.clone(),
         owod_socket_path: None,
         allowed_roots_override: None,
+        approval_requirements: ApprovalRequirements::all_required(),
     })
     .expect("bind");
     let state = server.state();

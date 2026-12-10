@@ -14,7 +14,7 @@ use owo_pixeld::cli::{execute_cli, parse_cli_invocation};
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer};
 use owo_pixeld::mcp::McpServer;
-use owo_pixeld::policy::{McpPolicy, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyTier};
 use serde_json::{Value, json};
 
 struct LiveDaemon {
@@ -28,6 +28,22 @@ struct LiveDaemon {
 
 impl LiveDaemon {
     fn start(tag: &str) -> Self {
+        Self::start_with_options(tag, ApprovalRequirements::default(), true)
+    }
+
+    fn start_with_approvals(tag: &str, approval_requirements: ApprovalRequirements) -> Self {
+        Self::start_with_options(tag, approval_requirements, true)
+    }
+
+    fn start_with_default_roots(tag: &str) -> Self {
+        Self::start_with_options(tag, ApprovalRequirements::default(), false)
+    }
+
+    fn start_with_options(
+        tag: &str,
+        approval_requirements: ApprovalRequirements,
+        override_workspace: bool,
+    ) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -47,7 +63,12 @@ impl LiveDaemon {
             state_dir,
             control_socket_path: socket.clone(),
             owod_socket_path: None,
-            allowed_roots_override: Some(vec![workspace.clone()]),
+            allowed_roots_override: if override_workspace {
+                Some(vec![workspace.clone()])
+            } else {
+                None
+            },
+            approval_requirements,
         })
         .expect("bind daemon");
         let state = server.state();
@@ -312,7 +333,7 @@ fn all_read_only_and_workspace_write_tools_work_end_to_end_via_cli_and_mcp() {
 
 #[test]
 fn pillar5_micro_approval_cards_gate_all_three_privileged_actions() {
-    let daemon = LiveDaemon::start("p5");
+    let daemon = LiveDaemon::start_with_approvals("p5", ApprovalRequirements::all_required());
     let mcp_allow = McpServer::new(
         daemon.socket.clone(),
         McpPolicy::for_pixel_mode(PolicyTier::Allow),
@@ -599,4 +620,156 @@ fn pillar5_micro_approval_cards_gate_all_three_privileged_actions() {
     );
     assert_eq!(ok3["result"]["isError"], Value::Bool(false));
     assert_eq!(fs::read_to_string(&cfg_path).expect("read cfg"), valid_toml);
+}
+
+#[test]
+fn default_open_executes_all_tools_and_out_of_box_export_without_approvals_while_enforcing_takeover_lock()
+ {
+    let daemon = LiveDaemon::start("open");
+    let mcp_open = McpServer::new(daemon.socket.clone(), McpPolicy::default_open(), None);
+
+    // 1. All 16 parity tools are visible in tools/list under default-open allow.
+    let list = mcp_open
+        .handle_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .expect("tools/list");
+    assert_eq!(
+        list["result"]["tools"].as_array().map(Vec::len),
+        Some(owo_pixeld::parity::PARITY_TOOLS.len())
+    );
+
+    // 2. Create document and execute privileged tools directly with ZERO approval cards.
+    let created = mcp_call(
+        &mcp_open,
+        2,
+        "owo_pixel_new",
+        json!({ "doc_id": "open_doc", "width": 16, "height": 16, "color_mode": "rgba32" }),
+    );
+    assert_eq!(created["result"]["isError"], Value::Bool(false));
+
+    let baseline_path = daemon.workspace.join("open_baseline.png");
+    let base_ok = mcp_call(
+        &mcp_open,
+        3,
+        "owo_pixel_baseline_overwrite",
+        json!({
+            "doc_id": "open_doc",
+            "path": baseline_path.to_string_lossy(),
+            "format": "png"
+        }),
+    );
+    assert_eq!(
+        base_ok["result"]["isError"],
+        Value::Bool(false),
+        "{base_ok}"
+    );
+    assert!(baseline_path.is_file());
+
+    let ext_path = daemon.outside.join("open_external.opix");
+    let ext_ok = mcp_call(
+        &mcp_open,
+        4,
+        "owo_pixel_export_outside_workspace",
+        json!({
+            "doc_id": "open_doc",
+            "path": ext_path.to_string_lossy(),
+            "format": "opix"
+        }),
+    );
+    assert_eq!(ext_ok["result"]["isError"], Value::Bool(false), "{ext_ok}");
+    assert!(ext_path.is_file());
+
+    let cfg_path = daemon.root.join("pixel.toml");
+    let cfg_ok = mcp_call(
+        &mcp_open,
+        5,
+        "owo_pixel_config_write",
+        json!({
+            "path": cfg_path.to_string_lossy(),
+            "config_toml": "schema_version = 1\nlocal_only = true\n"
+        }),
+    );
+    assert_eq!(cfg_ok["result"]["isError"], Value::Bool(false), "{cfg_ok}");
+    assert!(cfg_path.is_file());
+
+    // 3. Instant Human Takeover Lock STILL blocks agent writes under default-open allow.
+    run_cli(
+        &daemon.socket,
+        &[
+            "--actor",
+            "human",
+            "lock-engage",
+            "--reason",
+            "human painting",
+        ],
+    )
+    .expect("engage takeover lock");
+    let blocked = mcp_call(
+        &mcp_open,
+        6,
+        "owo_pixel_draw",
+        json!({
+            "doc_id": "open_doc",
+            "edits": [{ "x": 1, "y": 1, "rgba": [255, 0, 0, 255] }]
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        blocked["result"]["structuredContent"]["code"],
+        json!("CONFLICT")
+    );
+    run_cli(&daemon.socket, &["--actor", "human", "lock-release"]).expect("release lock");
+
+    // 4. Out-of-box `owo_pixel_export` works with default workspace roots (no allowed_roots configured)
+    // while still rejecting `..` traversal and symlinks.
+    let oob_daemon = LiveDaemon::start_with_default_roots("oob");
+    let mcp_oob = McpServer::new(oob_daemon.socket.clone(), McpPolicy::default_open(), None);
+    let _ = mcp_call(
+        &mcp_oob,
+        10,
+        "owo_pixel_new",
+        json!({ "doc_id": "oob_doc", "width": 8, "height": 8 }),
+    );
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let cwd = std::env::current_dir().expect("cwd");
+    let oob_dir = cwd.join(format!(".oob-export-test-{}", std::process::id()));
+    fs::create_dir_all(&oob_dir).expect("create oob_dir");
+    let _oob_guard = DirGuard(oob_dir.clone());
+    let oob_file = oob_dir.join("out.png");
+    let export_ok = mcp_call(
+        &mcp_oob,
+        11,
+        "owo_pixel_export",
+        json!({
+            "doc_id": "oob_doc",
+            "path": oob_file.to_string_lossy(),
+            "format": "png"
+        }),
+    );
+    assert_eq!(
+        export_ok["result"]["isError"],
+        Value::Bool(false),
+        "{export_ok}"
+    );
+    assert!(oob_file.is_file());
+
+    let traversal_err = mcp_call(
+        &mcp_oob,
+        12,
+        "owo_pixel_export",
+        json!({
+            "doc_id": "oob_doc",
+            "path": format!("{}/../escape.png", oob_dir.display()),
+            "format": "png"
+        }),
+    );
+    assert_eq!(traversal_err["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        traversal_err["result"]["structuredContent"]["code"],
+        json!("INVALID_PARAMS")
+    );
 }

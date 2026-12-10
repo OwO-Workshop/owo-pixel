@@ -187,6 +187,7 @@ fn fuzz_10k_concurrent_ops_storms_and_traversal_probes() {
         control_socket_path: sock.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![workspace.clone()]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind fuzz daemon");
     let state = server.state();
