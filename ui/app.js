@@ -9,7 +9,7 @@ import {
   validateCanvasDimensions,
 } from "./viewport.js";
 import { DirtyRectStreamClient } from "./stream.js";
-import { TimelineController } from "./timeline.js";
+import { BLEND_MODES, TimelineController } from "./timeline.js";
 import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
 import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
 import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
@@ -65,10 +65,12 @@ function initEditorShell() {
     secondaryColorIndex: palette.secondaryColorIndex,
     palette: palette.palette,
     layers: [
-      { id: 1, name: "Layer 1", visible: true },
-      { id: 2, name: "Background", visible: true },
+      { id: 1, name: "Layer 1", visible: true, locked: false, opacity: 255, blendMode: "normal" },
+      { id: 2, name: "Background", visible: true, locked: false, opacity: 255, blendMode: "normal" },
     ],
+    nextLayerId: 3,
     activeLayerId: 1,
+    renamingLayerId: null,
     revision: 0,
     takeoverActive: false,
     drawing: false,
@@ -115,16 +117,33 @@ function initEditorShell() {
     return new Set(state.layers.filter((l) => l.visible).map((l) => l.id));
   }
 
+  function layerPropsMap() {
+    const map = new Map();
+    for (const layer of state.layers) {
+      map.set(layer.id, { opacity: layer.opacity, blendMode: layer.blendMode });
+    }
+    return map;
+  }
+
+  function getLayerById(layerId) {
+    return state.layers.find((l) => l.id === layerId) || null;
+  }
+
   function writeCelPixel(layerId, frameIndex, x, y, rgba) {
+    const layer = getLayerById(layerId);
+    if (layer && (layer.locked || !layer.visible)) {
+      return false;
+    }
     const cel = timeline.getCel(layerId, frameIndex);
     if (!cel || x < 0 || y < 0 || x >= renderer.canvasWidth || y >= renderer.canvasHeight) {
-      return;
+      return false;
     }
     const off = (y * renderer.canvasWidth + x) * 4;
     cel.rgba[off] = rgba[0] & 255;
     cel.rgba[off + 1] = rgba[1] & 255;
     cel.rgba[off + 2] = rgba[2] & 255;
     cel.rgba[off + 3] = rgba[3] & 255;
+    return true;
   }
 
   // Seed a clean 4x4 OwO Brass corner registration mark on first boot
@@ -149,6 +168,13 @@ function initEditorShell() {
   const themeSelect = document.getElementById("theme-select");
   const toolList = document.getElementById("tool-list");
   const layerList = document.getElementById("layer-list");
+  const layerUpBtn = document.getElementById("layer-up-btn");
+  const layerDownBtn = document.getElementById("layer-down-btn");
+  const layerDelBtn = document.getElementById("layer-del-btn");
+  const layerBlendSelect = document.getElementById("layer-blend-select");
+  const layerOpacityInput = document.getElementById("layer-opacity-input");
+  const layerOpacityReadout = document.getElementById("layer-opacity-readout");
+  const layerFeedback = document.getElementById("layer-feedback");
   const paletteGrid = document.getElementById("palette-grid");
   const paletteActiveHex = document.getElementById("palette-active-hex");
   const paletteFgChip = document.getElementById("palette-fg-chip");
@@ -221,12 +247,13 @@ function initEditorShell() {
 
   function compositeActiveFrameToCanvas() {
     const vis = visibleLayerSet();
-    const composite = timeline.compositeFrame(timeline.activeFrameIndex, vis);
+    const props = layerPropsMap();
+    const composite = timeline.compositeFrame(timeline.activeFrameIndex, vis, props);
     renderer.applyPatch(
       { x: 0, y: 0, w: renderer.canvasWidth, h: renderer.canvasHeight },
       composite
     );
-    renderer.setOnionOverlays(timeline.getOnionSkinGhosts(vis));
+    renderer.setOnionOverlays(timeline.getOnionSkinGhosts(vis, props));
     renderer.scheduleRender();
   }
 
@@ -309,36 +336,383 @@ function initEditorShell() {
     }
   }
 
+  function setLayerFeedback(message) {
+    if (!layerFeedback) {
+      return;
+    }
+    const text = typeof message === "string" ? message : "";
+    layerFeedback.textContent = text;
+    layerFeedback.hidden = text.length === 0;
+  }
+
+  function checkActiveLayerWritable(actionLabel = "edit") {
+    const layer = getLayerById(state.activeLayerId);
+    if (!layer) {
+      const message = "No active layer selected";
+      setLayerFeedback(message);
+      return { ok: false, reason: "no_layer", message };
+    }
+    if (layer.locked) {
+      const message = `Layer "${layer.name}" is locked — unlock to ${actionLabel}`;
+      setLayerFeedback(message);
+      return { ok: false, reason: "locked", message };
+    }
+    if (!layer.visible) {
+      const message = `Layer "${layer.name}" is hidden — show layer to ${actionLabel}`;
+      setLayerFeedback(message);
+      return { ok: false, reason: "hidden", message };
+    }
+    setLayerFeedback("");
+    return { ok: true, layer };
+  }
+
+  function addLayer(customName = null) {
+    const nextId = state.nextLayerId;
+    state.nextLayerId += 1;
+    const name =
+      typeof customName === "string" && customName.trim().length > 0
+        ? customName.trim().slice(0, 256)
+        : `Layer ${nextId}`;
+    state.layers.unshift({
+      id: nextId,
+      name,
+      visible: true,
+      locked: false,
+      opacity: 255,
+      blendMode: "normal",
+    });
+    timeline.addLayer(nextId);
+    state.activeLayerId = nextId;
+    timeline.selectCell(nextId, timeline.activeFrameIndex);
+    setLayerFeedback("");
+    renderLayers();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    return { ok: true, id: nextId };
+  }
+
+  function deleteLayer(layerId) {
+    const idx = state.layers.findIndex((l) => l.id === layerId);
+    if (idx === -1) {
+      return { ok: false, reason: "not_found" };
+    }
+    const layer = state.layers[idx];
+    if (layer.locked) {
+      const message = `Layer "${layer.name}" is locked — unlock to delete`;
+      setLayerFeedback(message);
+      return { ok: false, reason: "locked", message };
+    }
+    if (state.layers.length <= 1) {
+      const message = "Cannot delete the last remaining layer";
+      setLayerFeedback(message);
+      return { ok: false, reason: "last_layer", message };
+    }
+    if (!timeline.removeLayer(layerId)) {
+      return { ok: false, reason: "timeline_rejected" };
+    }
+    state.layers.splice(idx, 1);
+    state.activeLayerId = timeline.activeLayerId;
+    if (state.renamingLayerId === layerId) {
+      state.renamingLayerId = null;
+    }
+    setLayerFeedback("");
+    renderLayers();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    return { ok: true, activeLayerId: state.activeLayerId };
+  }
+
+  function moveLayer(layerId, delta) {
+    const idx = state.layers.findIndex((l) => l.id === layerId);
+    if (idx === -1 || !Number.isInteger(delta) || delta === 0) {
+      return { ok: false, reason: "invalid_move" };
+    }
+    const target = idx + delta;
+    if (target < 0 || target >= state.layers.length) {
+      return { ok: false, reason: "out_of_bounds" };
+    }
+    if (!timeline.moveLayer(layerId, delta)) {
+      return { ok: false, reason: "timeline_rejected" };
+    }
+    const [item] = state.layers.splice(idx, 1);
+    state.layers.splice(target, 0, item);
+    setLayerFeedback("");
+    renderLayers();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    return { ok: true, index: target };
+  }
+
+  function setLayerLocked(layerId, locked) {
+    const layer = getLayerById(layerId);
+    if (!layer) {
+      return { ok: false, reason: "not_found" };
+    }
+    layer.locked = Boolean(locked);
+    if (layer.locked && state.renamingLayerId === layerId) {
+      state.renamingLayerId = null;
+    }
+    setLayerFeedback("");
+    renderLayers();
+    return { ok: true, locked: layer.locked };
+  }
+
+  function setLayerVisible(layerId, visible) {
+    const layer = getLayerById(layerId);
+    if (!layer) {
+      return { ok: false, reason: "not_found" };
+    }
+    layer.visible = Boolean(visible);
+    setLayerFeedback("");
+    renderLayers();
+    compositeActiveFrameToCanvas();
+    return { ok: true, visible: layer.visible };
+  }
+
+  function setLayerOpacity(layerId, rawOpacity) {
+    const layer = getLayerById(layerId);
+    if (!layer) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (
+      rawOpacity === null ||
+      rawOpacity === undefined ||
+      typeof rawOpacity === "boolean" ||
+      (typeof rawOpacity === "string" && rawOpacity.trim().length === 0)
+    ) {
+      return { ok: false, reason: "invalid_opacity" };
+    }
+    const n = Math.trunc(Number(rawOpacity));
+    if (!Number.isFinite(n)) {
+      return { ok: false, reason: "invalid_opacity" };
+    }
+    layer.opacity = Math.max(0, Math.min(255, n));
+    syncActiveLayerControls();
+    compositeActiveFrameToCanvas();
+    return { ok: true, opacity: layer.opacity };
+  }
+
+  function setLayerBlendMode(layerId, blendMode) {
+    const layer = getLayerById(layerId);
+    if (!layer) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (typeof blendMode !== "string" || !BLEND_MODES.includes(blendMode)) {
+      return { ok: false, reason: "invalid_blend_mode" };
+    }
+    layer.blendMode = blendMode;
+    syncActiveLayerControls();
+    compositeActiveFrameToCanvas();
+    return { ok: true, blendMode: layer.blendMode };
+  }
+
+  const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function renameLayer(layerId, rawName) {
+    const layer = getLayerById(layerId);
+    if (!layer) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (layer.locked) {
+      const message = `Layer "${layer.name}" is locked — unlock to rename`;
+      setLayerFeedback(message);
+      return { ok: false, reason: "locked", message };
+    }
+    const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+    const byteLen = utf8Encoder ? utf8Encoder.encode(trimmed).length : trimmed.length;
+    if (trimmed.length === 0 || byteLen > 256 || trimmed.includes("\0")) {
+      const message = "Layer name must be 1..256 UTF-8 bytes";
+      setLayerFeedback(message);
+      return { ok: false, reason: "invalid_name", message };
+    }
+    layer.name = trimmed;
+    state.renamingLayerId = null;
+    setLayerFeedback("");
+    renderLayers();
+    renderTimeline();
+    return { ok: true, name: layer.name };
+  }
+
+  function syncActiveLayerControls() {
+    const activeIdx = state.layers.findIndex((l) => l.id === state.activeLayerId);
+    const active = activeIdx >= 0 ? state.layers[activeIdx] : null;
+    if (layerUpBtn instanceof HTMLButtonElement) {
+      layerUpBtn.disabled = !active || activeIdx <= 0;
+    }
+    if (layerDownBtn instanceof HTMLButtonElement) {
+      layerDownBtn.disabled = !active || activeIdx >= state.layers.length - 1;
+    }
+    if (layerDelBtn instanceof HTMLButtonElement) {
+      layerDelBtn.disabled = !active || active.locked || state.layers.length <= 1;
+    }
+    if (layerBlendSelect instanceof HTMLSelectElement) {
+      layerBlendSelect.value = active ? active.blendMode : "normal";
+      layerBlendSelect.disabled = !active;
+    }
+    if (layerOpacityInput instanceof HTMLInputElement) {
+      layerOpacityInput.value = active ? String(active.opacity) : "255";
+      layerOpacityInput.disabled = !active;
+    }
+    if (layerOpacityReadout) {
+      const pct = active ? Math.round((active.opacity * 100) / 255) : 100;
+      layerOpacityReadout.textContent = `${pct}%`;
+    }
+  }
+
   function renderLayers() {
+    syncActiveLayerControls();
     if (!layerList) {
       return;
     }
     layerList.replaceChildren();
-    for (const layer of state.layers) {
+    const total = state.layers.length;
+    for (let idx = 0; idx < total; idx += 1) {
+      const layer = state.layers[idx];
       const li = document.createElement("li");
       li.className = "pixel-layer-item";
+      li.dataset.layerId = String(layer.id);
       li.dataset.active = String(layer.id === state.activeLayerId);
+      li.dataset.locked = String(layer.locked);
+      li.dataset.visible = String(layer.visible);
 
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = layer.name;
+      if (state.renamingLayerId === layer.id && !layer.locked) {
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "pixel-layer-rename-input";
+        input.maxLength = 256;
+        input.value = layer.name;
+        input.setAttribute("aria-label", `Rename ${layer.name}`);
+        let settled = false;
+        const commit = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          const res = renameLayer(layer.id, input.value);
+          if (!res.ok) {
+            state.renamingLayerId = null;
+            renderLayers();
+          }
+        };
+        input.addEventListener("click", (ev) => ev.stopPropagation());
+        input.addEventListener("keydown", (ev) => {
+          ev.stopPropagation();
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            commit();
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            settled = true;
+            state.renamingLayerId = null;
+            renderLayers();
+          }
+        });
+        input.addEventListener("blur", commit);
+        li.appendChild(input);
+      } else {
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "pixel-layer-name";
+        nameSpan.textContent = layer.name;
+        nameSpan.title = "Double-click to rename";
+        nameSpan.addEventListener("dblclick", (ev) => {
+          ev.stopPropagation();
+          if (layer.locked) {
+            setLayerFeedback(`Layer "${layer.name}" is locked — unlock to rename`);
+            return;
+          }
+          state.renamingLayerId = layer.id;
+          renderLayers();
+          const input = layerList.querySelector(".pixel-layer-rename-input");
+          if (input instanceof HTMLInputElement) {
+            input.focus();
+            input.select();
+          }
+        });
+        li.appendChild(nameSpan);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "pixel-layer-actions";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "pixel-layer-action-btn owo-mono";
+      upBtn.dataset.action = "up";
+      upBtn.textContent = "↑";
+      upBtn.title = "Move layer up";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        moveLayer(layer.id, -1);
+      });
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "pixel-layer-action-btn owo-mono";
+      downBtn.dataset.action = "down";
+      downBtn.textContent = "↓";
+      downBtn.title = "Move layer down";
+      downBtn.disabled = idx === total - 1;
+      downBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        moveLayer(layer.id, 1);
+      });
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "pixel-layer-action-btn owo-mono";
+      lockBtn.dataset.action = "lock";
+      lockBtn.textContent = layer.locked ? "LK" : "UL";
+      lockBtn.title = layer.locked ? "Unlock layer" : "Lock layer";
+      lockBtn.setAttribute("aria-pressed", String(layer.locked));
+      lockBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        setLayerLocked(layer.id, !layer.locked);
+      });
+
       const visBtn = document.createElement("button");
       visBtn.type = "button";
       visBtn.className = "pixel-layer-vis owo-mono";
+      visBtn.dataset.action = "vis";
       visBtn.textContent = layer.visible ? "ON" : "OFF";
+      visBtn.title = layer.visible ? "Hide layer" : "Show layer";
+      visBtn.setAttribute("aria-pressed", String(layer.visible));
       visBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        layer.visible = !layer.visible;
-        renderLayers();
-        compositeActiveFrameToCanvas();
+        setLayerVisible(layer.id, !layer.visible);
       });
 
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "pixel-layer-action-btn owo-mono";
+      delBtn.dataset.action = "delete";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete layer";
+      delBtn.disabled = total <= 1 || layer.locked;
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        deleteLayer(layer.id);
+      });
+
+      actions.append(upBtn, downBtn, lockBtn, visBtn, delBtn);
+
       li.addEventListener("click", () => {
+        if (state.activeLayerId === layer.id) {
+          return;
+        }
         state.activeLayerId = layer.id;
         timeline.selectCell(layer.id, timeline.activeFrameIndex);
-        renderLayers();
+        setLayerFeedback("");
+        // Update active markers in place so click 1 -> click 2 dblclick on nameSpan is never detached.
+        for (const child of layerList.children) {
+          if (child && child.dataset) {
+            child.dataset.active = String(Number(child.dataset.layerId) === state.activeLayerId);
+          }
+        }
+        syncActiveLayerControls();
         renderTimeline();
       });
-      li.append(nameSpan, visBtn);
+      li.appendChild(actions);
       layerList.appendChild(li);
     }
   }
@@ -773,13 +1147,27 @@ function initEditorShell() {
     renderer.scheduleRender();
   });
   document.getElementById("layer-add-btn")?.addEventListener("click", () => {
-    const nextId = state.layers.length + 1;
-    state.layers.unshift({ id: nextId, name: `Layer ${nextId}`, visible: true });
-    timeline.addLayer(nextId);
-    state.activeLayerId = nextId;
-    renderLayers();
-    renderTimeline();
+    addLayer();
   });
+  layerDelBtn?.addEventListener("click", () => {
+    deleteLayer(state.activeLayerId);
+  });
+  layerUpBtn?.addEventListener("click", () => {
+    moveLayer(state.activeLayerId, -1);
+  });
+  layerDownBtn?.addEventListener("click", () => {
+    moveLayer(state.activeLayerId, 1);
+  });
+  if (layerBlendSelect instanceof HTMLSelectElement) {
+    layerBlendSelect.addEventListener("change", () => {
+      setLayerBlendMode(state.activeLayerId, layerBlendSelect.value);
+    });
+  }
+  if (layerOpacityInput instanceof HTMLInputElement) {
+    layerOpacityInput.addEventListener("input", () => {
+      setLayerOpacity(state.activeLayerId, layerOpacityInput.value);
+    });
+  }
 
   // Palette dock custom color picker, FG/BG swap, and swatch CRUD listeners
   paletteSwapBtn?.addEventListener("click", () => {
@@ -859,6 +1247,9 @@ function initEditorShell() {
     }
   });
   timelineLinkBtn?.addEventListener("click", () => {
+    if (!checkActiveLayerWritable("link/unlink cel").ok) {
+      return;
+    }
     const fIdx = timeline.activeFrameIndex;
     if (timeline.isLinkedCel(state.activeLayerId, fIdx)) {
       timeline.unlinkCel(state.activeLayerId, fIdx);
@@ -945,6 +1336,13 @@ function initEditorShell() {
   });
   document.getElementById("procgen-preview-btn")?.addEventListener("click", runProcgenPreview);
   document.getElementById("procgen-apply-btn")?.addEventListener("click", async () => {
+    const writable = checkActiveLayerWritable("apply procgen");
+    if (!writable.ok) {
+      if (procgenStatus) {
+        procgenStatus.textContent = writable.message;
+      }
+      return;
+    }
     const previewRes = runProcgenPreview();
     if (!previewRes.ok) {
       return;
@@ -1197,8 +1595,9 @@ function initEditorShell() {
       const color = isEraser
         ? [0, 0, 0, 0]
         : sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
-      writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color);
-      wrote += 1;
+      if (writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color)) {
+        wrote += 1;
+      }
     }
     return wrote;
   }
@@ -1211,6 +1610,9 @@ function initEditorShell() {
       return;
     }
     if (state.activeTool === "eraser" || state.activeTool === "pencil") {
+      if (!checkActiveLayerWritable(state.activeTool === "eraser" ? "erase" : "draw").ok) {
+        return;
+      }
       const isEraser = state.activeTool === "eraser";
       const prev = phase === "move" ? state.lastCanvasPt : null;
       const canInterpolate =
@@ -1234,6 +1636,9 @@ function initEditorShell() {
         palette.pickColor(px, useSecondary ? "secondary" : "primary");
       }
     } else if (state.activeTool === "fill" && phase === "down") {
+      if (!checkActiveLayerWritable("fill").ok) {
+        return;
+      }
       const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
       if (!cel) {
         return;
@@ -1253,6 +1658,10 @@ function initEditorShell() {
         updateViewportHud();
       }
     } else if (state.activeTool === "line" || state.activeTool === "rect") {
+      if (!checkActiveLayerWritable(`draw ${state.activeTool}`).ok) {
+        state.dragOrigin = null;
+        return;
+      }
       const dx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
       const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
@@ -1548,7 +1957,7 @@ function initEditorShell() {
   stream.connect();
   void palette.syncFromDaemon();
 
-  // Expose shell handle for PIX-14/PIX-15 hooks and deterministic verification
+  // Expose shell handle for PIX-14/PIX-15/PIX-34 hooks and deterministic verification
   globalThis.__owoPixelShell = Object.freeze({
     renderer,
     stream,
@@ -1560,6 +1969,19 @@ function initEditorShell() {
     exporter,
     liveAgent,
     resizeDocument,
+    layerOps: Object.freeze({
+      addLayer,
+      deleteLayer,
+      moveLayer,
+      setLayerLocked,
+      setLayerVisible,
+      setLayerOpacity,
+      setLayerBlendMode,
+      renameLayer,
+      checkActiveLayerWritable,
+      applyPointerToolAt,
+      compositeActiveFrameToCanvas,
+    }),
   });
 }
 

@@ -608,10 +608,8 @@ pub fn decode_aseprite(
     }
 
     // 3. Layers & group hierarchy (defer locked=true until cels are populated).
-    let initial_layers: Vec<LayerId> = doc.root_layers().to_vec();
-    for lid in initial_layers {
-        doc.remove_layer(lid)?;
-    }
+    // Remove default initial layer once the first decoded layer is added to preserve last-layer invariant.
+    let mut initial_layer = doc.root_layers().first().copied();
 
     let mut layer_ids: Vec<Option<LayerId>> = Vec::with_capacity(parsed_layers.len());
     let mut group_stack: Vec<LayerId> = Vec::new();
@@ -632,7 +630,22 @@ pub fn decode_aseprite(
             continue;
         };
 
-        let lid = doc.add_layer(parsed.name.clone(), kind, parent)?;
+        let lid = if initial_layer.is_some()
+            && doc.layer_count() >= limits.document.max_layers
+            && kind == LayerKind::Image
+            && parent.is_none()
+            && !parsed.name.trim().is_empty()
+        {
+            let init = initial_layer.take().expect("checked is_some");
+            doc.rename_layer(init, parsed.name.clone())?;
+            init
+        } else {
+            let added = doc.add_layer(parsed.name.clone(), kind, parent)?;
+            if let Some(init) = initial_layer.take() {
+                doc.remove_layer(init)?;
+            }
+            added
+        };
         doc.set_layer_visible(lid, parsed.visible)?;
         doc.set_layer_opacity(lid, parsed.opacity)?;
         doc.set_layer_blend_mode(lid, parsed.blend_mode)?;

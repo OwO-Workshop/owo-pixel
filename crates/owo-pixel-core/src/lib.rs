@@ -78,6 +78,8 @@ pub const DEFAULT_MAX_UNDO_BATCHES: usize = 100;
 pub const MAX_ACTOR_SESSION_ID_LEN: usize = 128;
 /// Maximum UTF-8 byte length for a batch label.
 pub const MAX_BATCH_LABEL_LEN: usize = 128;
+/// Maximum UTF-8 byte length for a layer name.
+pub const MAX_LAYER_NAME_LEN: usize = 256;
 
 /// Validation error for bounded canvas dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,8 @@ pub enum CoreError {
     NotAGroup(LayerId),
     CannotHaveCelOnGroup(LayerId),
     LayerLocked(LayerId),
+    CannotDeleteLastLayer,
+    InvalidLayerName,
     CycleDetected {
         layer: LayerId,
         new_parent: LayerId,

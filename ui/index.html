@@ -122,7 +122,31 @@
       <section id="layer-dock" class="pixel-panel" aria-label="Layer dock">
         <div class="pixel-dock-header">
           <h2>Layers</h2>
-          <button id="layer-add-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Add layer">+</button>
+          <div class="pixel-inline-row">
+            <button id="layer-up-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Move layer up" title="Move active layer up">↑</button>
+            <button id="layer-down-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Move layer down" title="Move active layer down">↓</button>
+            <button id="layer-add-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Add layer" title="Add layer">+</button>
+            <button id="layer-del-btn" type="button" class="owo-btn pixel-btn-sm" aria-label="Delete layer" title="Delete active layer">×</button>
+          </div>
+        </div>
+        <div class="pixel-layer-controls">
+          <div class="pixel-inline-row">
+            <label class="pixel-field-label" for="layer-blend-select">Blend</label>
+            <select id="layer-blend-select" class="pixel-select" aria-label="Active layer blend mode">
+              <option value="normal">Normal</option>
+              <option value="multiply">Multiply</option>
+              <option value="screen">Screen</option>
+              <option value="overlay">Overlay</option>
+              <option value="add">Add</option>
+              <option value="subtract">Subtract</option>
+            </select>
+          </div>
+          <div class="pixel-inline-row">
+            <label class="pixel-field-label" for="layer-opacity-input">Opacity</label>
+            <input id="layer-opacity-input" type="range" class="pixel-range" min="0" max="255" step="1" value="255" aria-label="Active layer opacity">
+            <span id="layer-opacity-readout" class="owo-mono pixel-layer-opacity-readout">100%</span>
+          </div>
+          <div id="layer-feedback" class="pixel-layer-feedback owo-mono" role="status" aria-live="polite" hidden></div>
         </div>
         <ul id="layer-list" class="pixel-layer-list"></ul>
       </section>
