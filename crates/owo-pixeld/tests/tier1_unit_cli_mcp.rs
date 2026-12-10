@@ -386,6 +386,18 @@ tool_denylist = ["owo_pixel_draw"]
             PolicyTier::Off
         );
 
+        // Oversized (> 64 KiB) existing file fails closed to Off!
+        let oversized_path = dir.join("oversized.toml");
+        let mut oversized = String::from("schema_version = 1\n# ");
+        oversized.push_str(&"x".repeat(owo_pixeld::policy::MAX_POLICY_FILE_BYTES + 16));
+        fs::write(&oversized_path, oversized).expect("write oversized");
+        fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        assert_eq!(
+            McpPolicy::load_or_default_open(&oversized_path).effective_pixel_tier(None),
+            PolicyTier::Off
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

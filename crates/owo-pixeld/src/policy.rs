@@ -354,7 +354,10 @@ impl McpPolicy {
     pub fn approval_requirements(&self, profile: Option<&str>) -> ApprovalRequirements {
         let tier = self.effective_pixel_tier(profile);
         if self.degraded_reason.is_some()
-            || matches!(tier, PolicyTier::Off | PolicyTier::PromptUser)
+            || matches!(
+                tier,
+                PolicyTier::Off | PolicyTier::ReadOnly | PolicyTier::PromptUser
+            )
         {
             return ApprovalRequirements::all_required();
         }

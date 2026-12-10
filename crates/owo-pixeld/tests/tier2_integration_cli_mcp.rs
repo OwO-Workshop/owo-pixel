@@ -729,9 +729,16 @@ fn default_open_executes_all_tools_and_out_of_box_export_without_approvals_while
         "owo_pixel_new",
         json!({ "doc_id": "oob_doc", "width": 8, "height": 8 }),
     );
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let cwd = std::env::current_dir().expect("cwd");
     let oob_dir = cwd.join(format!(".oob-export-test-{}", std::process::id()));
     fs::create_dir_all(&oob_dir).expect("create oob_dir");
+    let _oob_guard = DirGuard(oob_dir.clone());
     let oob_file = oob_dir.join("out.png");
     let export_ok = mcp_call(
         &mcp_oob,
@@ -765,6 +772,4 @@ fn default_open_executes_all_tools_and_out_of_box_export_without_approvals_while
         traversal_err["result"]["structuredContent"]["code"],
         json!("INVALID_PARAMS")
     );
-
-    let _ = fs::remove_dir_all(&oob_dir);
 }

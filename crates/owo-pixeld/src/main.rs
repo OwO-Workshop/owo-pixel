@@ -312,13 +312,29 @@ fn run_cli_command(_cli_args: &[String]) -> ExitCode {
 }
 
 #[cfg(unix)]
+fn load_policy(
+    policy_path: Option<PathBuf>,
+) -> Result<owo_pixeld::policy::McpPolicy, owo_pixeld::error::DaemonError> {
+    use owo_pixeld::policy::McpPolicy;
+    match policy_path {
+        Some(p) => {
+            reject_traversal_or_control(&p)?;
+            Ok(McpPolicy::load_fail_closed(&p))
+        }
+        None => Ok(match expand_tilde("~/.config/owo/mcp-policy.toml") {
+            Ok(p) => McpPolicy::load_or_default_open(&p),
+            Err(_) => McpPolicy::default_open(),
+        }),
+    }
+}
+
+#[cfg(unix)]
 fn run_mcp_command(
     socket_override: Option<PathBuf>,
     policy_path: Option<PathBuf>,
     profile: Option<String>,
 ) -> ExitCode {
     use owo_pixeld::mcp::McpServer;
-    use owo_pixeld::policy::McpPolicy;
 
     let socket = match socket_override {
         Some(p) => {
@@ -336,18 +352,12 @@ fn run_mcp_command(
             }
         },
     };
-    let policy = match policy_path {
-        Some(p) => {
-            if let Err(err) = reject_traversal_or_control(&p) {
-                eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
-                return ExitCode::FAILURE;
-            }
-            McpPolicy::load_fail_closed(&p)
+    let policy = match load_policy(policy_path) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-pixeld mcp [{}]: {err}", err.code());
+            return ExitCode::FAILURE;
         }
-        None => match expand_tilde("~/.config/owo/mcp-policy.toml") {
-            Ok(p) => McpPolicy::load_or_default_open(&p),
-            Err(_) => McpPolicy::default_open(),
-        },
     };
     let server = McpServer::new(socket, policy, profile);
     let stdin = std::io::stdin();
@@ -381,7 +391,6 @@ fn serve_daemon(
     standalone: bool,
 ) -> ExitCode {
     use owo_pixeld::control::{DaemonOptions, DaemonServer};
-    use owo_pixeld::policy::McpPolicy;
 
     let cfg_path = match config_path {
         Some(p) => {
@@ -435,18 +444,12 @@ fn serve_daemon(
         resolve_owod_socket(owod_override)
     };
 
-    let policy = match policy_path {
-        Some(p) => {
-            if let Err(err) = reject_traversal_or_control(&p) {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
-                return ExitCode::FAILURE;
-            }
-            McpPolicy::load_fail_closed(&p)
+    let policy = match load_policy(policy_path) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            return ExitCode::FAILURE;
         }
-        None => match expand_tilde("~/.config/owo/mcp-policy.toml") {
-            Ok(p) => McpPolicy::load_or_default_open(&p),
-            Err(_) => McpPolicy::default_open(),
-        },
     };
     let approval_requirements = policy.approval_requirements(None);
 

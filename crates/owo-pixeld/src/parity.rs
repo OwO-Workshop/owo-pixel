@@ -29,7 +29,7 @@ pub struct ParityToolSpec {
     pub ctl_command: &'static str,
     /// Pillar 5 capability tier.
     pub tier: ToolTier,
-    /// Whether this tool always requires a human Pillar 5 Micro-Approval Card.
+    /// Default Pillar 5 approval requirement (`false` under Start-Free Default; overridden by live `ApprovalRequirements`).
     pub requires_approval: bool,
     /// Human-readable description shared across CLI help, MCP `tools/list`, and `abilities.get`.
     pub description: &'static str,

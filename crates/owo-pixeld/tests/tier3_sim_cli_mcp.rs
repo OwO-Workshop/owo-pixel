@@ -515,6 +515,57 @@ fn sim_policy_profile_switching_with_active_human_takeover_lock() {
         }),
     );
 
+    // 3b. Opt-in prompt-user ALSO gates PromptUser privileged tools against a default-open daemon!
+    let sim_cfg = daemon.root.join("pixel.toml");
+    let staged_cfg = mcp_prompt
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_pixel_config_write",
+                "arguments": {
+                    "path": sim_cfg.to_string_lossy(),
+                    "config_toml": "schema_version = 1\nlocal_only = true\n"
+                }
+            }
+        }))
+        .expect("staged config_write");
+    assert_eq!(staged_cfg["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        staged_cfg["result"]["structuredContent"]["code"],
+        json!("APPROVAL_REQUIRED")
+    );
+    assert!(!sim_cfg.exists());
+    let cfg_apr_id = staged_cfg["result"]["structuredContent"]["details"]["approval_id"]
+        .as_str()
+        .expect("cfg_apr_id")
+        .to_owned();
+    let cfg_token = run_cli(
+        &daemon.socket,
+        &[
+            "--actor",
+            "human",
+            "approval-confirm",
+            "--approval-id",
+            &cfg_apr_id,
+        ],
+    )["approval_token"]
+        .as_str()
+        .expect("cfg_token")
+        .to_owned();
+    let _ = run_mcp(
+        &mcp_prompt,
+        52,
+        "owo_pixel_config_write",
+        json!({
+            "path": sim_cfg.to_string_lossy(),
+            "config_toml": "schema_version = 1\nlocal_only = true\n",
+            "approval_token": cfg_token
+        }),
+    );
+    assert!(sim_cfg.is_file());
+
     // 4. Active Instant Human Takeover Lock blocks default-open agent writes until human releases.
     let _ = run_cli(
         &daemon.socket,

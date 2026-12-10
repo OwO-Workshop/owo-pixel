@@ -212,10 +212,6 @@ impl PixelEngine {
         self.approval_requirements
     }
 
-    fn approval_required_for(&self, action: &str) -> bool {
-        self.approval_requirements.required_for(action)
-    }
-
     #[must_use]
     pub fn document_count(&self) -> usize {
         self.docs.len()
@@ -2521,7 +2517,7 @@ impl PixelEngine {
             "after_blake3": after_blake3,
             "bytes": encoded.len(),
         });
-        let approval_id = if self.approval_required_for(action) {
+        let approval_id = if self.approval_requirements.required_for(action) {
             Some(self.require_or_consume_approval(
                 action,
                 args,
@@ -2606,7 +2602,7 @@ impl PixelEngine {
             "after_blake3": after_blake3,
             "bytes": config_toml.len(),
         });
-        let approval_id = if self.approval_required_for("config_write") {
+        let approval_id = if self.approval_requirements.required_for("config_write") {
             Some(self.require_or_consume_approval(
                 "config_write",
                 args,
@@ -2674,15 +2670,28 @@ impl PixelEngine {
         let Some(spec) = crate::parity::find_by_ctl_command(command) else {
             return Err(DaemonError::MethodNotFound(command.to_owned()));
         };
-        if spec.tier != crate::parity::ToolTier::WorkspaceWrite || spec.id != action {
+        if !matches!(
+            spec.tier,
+            crate::parity::ToolTier::WorkspaceWrite | crate::parity::ToolTier::PromptUser
+        ) || spec.id != action
+        {
             return Err(DaemonError::PolicyDenied {
                 reason: "approved_invoke_scope_mismatch",
                 detail: format!(
-                    "approved_invoke only wraps WorkspaceWrite parity tools (got command='{command}', action='{action}')"
+                    "approved_invoke only wraps WorkspaceWrite or PromptUser parity tools (got command='{command}', action='{action}')"
                 ),
             });
         }
         crate::cli::validate_arguments_against_schema(spec, inner_args)?;
+        if spec.tier == crate::parity::ToolTier::PromptUser {
+            // Enforce Pillar 5 approval inside the privileged handler itself so content_blake3
+            // binding, diff preview, and single-use token verification run once without double-consuming.
+            let prev = self.approval_requirements;
+            self.approval_requirements = ApprovalRequirements::all_required();
+            let res = self.dispatch_command(spec.ctl_command, inner_args, now_ms);
+            self.approval_requirements = prev;
+            return res;
+        }
         let actor = parse_actor(inner_args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         // Bind target document revision (when doc exists) so post-staging mutations invalidate the token.

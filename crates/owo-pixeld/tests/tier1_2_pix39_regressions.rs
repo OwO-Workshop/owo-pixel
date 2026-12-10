@@ -419,8 +419,8 @@ fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
             })),
             1_150,
         )
-        .expect_err("PromptUser scope must be rejected");
-    assert_eq!(pu_err.code(), "POLICY_DENIED");
+        .expect_err("PromptUser via approved_invoke must enforce Pillar 5 approval");
+    assert_eq!(pu_err.code(), "APPROVAL_REQUIRED");
 
     // 2. Schema-invalid arguments must fail closed BEFORE staging any ApprovalCard.
     let bad_schema = engine
@@ -438,7 +438,8 @@ fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
     let (list_val, _) = engine
         .dispatch_command("pixel.approval_list", &Map::new(), 1_250)
         .expect("list");
-    assert_eq!(list_val["approvals"].as_array().map(Vec::len), Some(0));
+    // Only the 1 valid PromptUser card from step 1 exists; bad_schema staged zero cards.
+    assert_eq!(list_val["approvals"].as_array().map(Vec::len), Some(1));
 
     // 3. Document revision mutation between staging and replay invalidates the approval token.
     let stage_err = engine

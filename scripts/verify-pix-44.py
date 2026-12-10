@@ -97,7 +97,7 @@ def _start_daemon(
             _, err = proc.communicate(timeout=2)
             raise RuntimeError(f"daemon exited early: {err}")
         time.sleep(0.02)
-    proc.terminate()
+    _stop_daemon(proc)
     raise RuntimeError("timed out waiting for control.sock")
 
 
@@ -162,10 +162,14 @@ def scenario_default_open(bin_path: Path) -> dict[str, Any]:
                 env,
             )
             tools = replies[0]["result"]["tools"]
-            assert len(tools) == 16, f"expected 16 tools, got {len(tools)}"
-            assert replies[1]["result"]["isError"] is False, replies[1]
-            assert replies[2]["result"]["isError"] is False, replies[2]
-            assert export_path.is_file(), "out-of-box export did not write sprite.png"
+            if len(tools) != 16:
+                raise RuntimeError(f"expected 16 tools, got {len(tools)}")
+            if replies[1]["result"]["isError"] is not False:
+                raise RuntimeError(f"owo_pixel_new failed: {replies[1]}")
+            if replies[2]["result"]["isError"] is not False:
+                raise RuntimeError(f"owo_pixel_export failed: {replies[2]}")
+            if not export_path.is_file():
+                raise RuntimeError("out-of-box export did not write sprite.png")
             return {
                 "scenario": "default-open",
                 "ok": True,
@@ -324,7 +328,8 @@ def scenario_takeover_lock(bin_path: Path) -> tuple[bool, dict[str, Any]]:
                 timeout=10,
                 check=False,
             )
-            assert lock_proc.returncode == 0, f"lock-engage failed: {lock_proc.stderr}"
+            if lock_proc.returncode != 0:
+                raise RuntimeError(f"lock-engage failed: {lock_proc.stderr}")
 
             replies = _mcp_exchange(
                 bin_path,
@@ -379,26 +384,24 @@ def main(argv: list[str] | None = None) -> int:
         out = scenario_default_open(bin_path)
         print(json.dumps(out))
         return 0
-    if args.scenario == "fail-closed-corrupt":
-        allowed, out = scenario_fail_closed_policy(bin_path, "corrupt")
+
+    negative_runners: dict[str, tuple[Any, str]] = {
+        "fail-closed-corrupt": (lambda: scenario_fail_closed_policy(bin_path, "corrupt"), "POLICY_FAIL_CLOSED"),
+        "fail-closed-symlink": (lambda: scenario_fail_closed_policy(bin_path, "symlink"), "POLICY_FAIL_CLOSED"),
+        "fail-closed-world-writable": (
+            lambda: scenario_fail_closed_policy(bin_path, "world-writable"),
+            "POLICY_FAIL_CLOSED",
+        ),
+        "opt-in-prompt-user": (lambda: scenario_opt_in_prompt_user(bin_path), "APPROVAL_REQUIRED"),
+        "takeover-lock": (lambda: scenario_takeover_lock(bin_path), "CONFLICT"),
+    }
+    if args.scenario in negative_runners:
+        runner, expected_code = negative_runners[args.scenario]
+        allowed, out = runner()
         print(json.dumps(out))
-        return 0 if allowed else 1
-    if args.scenario == "fail-closed-symlink":
-        allowed, out = scenario_fail_closed_policy(bin_path, "symlink")
-        print(json.dumps(out))
-        return 0 if allowed else 1
-    if args.scenario == "fail-closed-world-writable":
-        allowed, out = scenario_fail_closed_policy(bin_path, "world-writable")
-        print(json.dumps(out))
-        return 0 if allowed else 1
-    if args.scenario == "opt-in-prompt-user":
-        allowed, out = scenario_opt_in_prompt_user(bin_path)
-        print(json.dumps(out))
-        return 0 if allowed else 1
-    if args.scenario == "takeover-lock":
-        allowed, out = scenario_takeover_lock(bin_path)
-        print(json.dumps(out))
-        return 0 if allowed else 1
+        if allowed:
+            return 0
+        return 1 if out.get("code") == expected_code else 2
 
     # Full suite: assert positive succeeds AND all 5 negative security scenarios fail closed.
     results: list[dict[str, Any]] = [scenario_default_open(bin_path)]
