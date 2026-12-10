@@ -166,8 +166,8 @@ assert.equal(ff4.length, 1, '4-way fill must not cross diagonal');
 const ff8 = floodFillCoords(cel, 4, 4, 0, 0, { connectivity: 8 });
 assert.equal(ff8.length, 2, '8-way fill must cross diagonal');
 
-// No-op fill with identical color changes 0 pixels
-const noopRes = floodFillCel(cel, 4, 4, 0, 0, red, { connectivity: 8 });
+// No-op fill with identical color changes 0 pixels (including typed-array fillRgba)
+const noopRes = floodFillCel(cel, 4, 4, 0, 0, new Uint8ClampedArray(red), { connectivity: 8 });
 assert.equal(noopRes.changed, 0, 'no-op fill must report 0 changed pixels');
 
 // Real fill with blue changes 2 pixels
@@ -795,6 +795,26 @@ const revBeforeNoopFill = state.revision;
 // Clicking on already-painted primary color at (41, 21) is a no-op
 canvas.dispatch('pointerdown', { button: 0, pointerId: 10, ...toClient(41, 21) });
 assert.equal(state.revision, revBeforeNoopFill, 'No-op Flood Fill must not bump revision');
+
+// 9. Mid-drag tool switch clears active preview cleanly
+pressKey('l');
+canvas.dispatch('pointerdown', { button: 0, pointerId: 11, ...toClient(5, 5) });
+canvas.dispatch('pointermove', { button: 0, pointerId: 11, ...toClient(8, 8) });
+assert.ok(renderer.toolPreview !== null, 'Line preview active before tool switch');
+pressKey('b');
+assert.equal(renderer.toolPreview, null, 'Tool switch mid-drag must clear tool preview');
+
+// 10. Pixel-Perfect + 3x3 Tile-Wrap seam crossing must not streak across canvas
+renderer.setTileWrap(true);
+ppToggle.dispatch('click');
+assert.equal(state.pixelPerfect, true);
+canvas.dispatch('pointerdown', { button: 0, pointerId: 12, ...toClient(63, 50) });
+canvas.dispatch('pointermove', { button: 0, pointerId: 12, ...toClient(64, 50) });
+canvas.dispatch('pointerup', { button: 0, pointerId: 12, ...toClient(64, 50) });
+assert.ok(celPixel(63, 50)[3] > 0 && celPixel(0, 50)[3] > 0, 'Wrapped seam endpoints painted');
+assert.equal(celPixel(32, 50)[3], 0, 'Pixel-perfect across tile-wrap seam must not streak across canvas middle');
+ppToggle.dispatch('click');
+renderer.setTileWrap(false);
 
 console.log('TIER4_AGENT_FUZZ_OK');
 """

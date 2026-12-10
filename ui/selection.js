@@ -9,8 +9,6 @@ const MAX_TOOL_SPAN = MAX_CANVAS_DIM * 4;
 
 export const MIRROR_MODES = Object.freeze(["none", "x", "y", "quad"]);
 export const DITHER_MODES = Object.freeze(["none", "bayer2x2", "bayer4x4", "bayer8x8"]);
-export const SHAPE_MODES = Object.freeze(["outline", "filled"]);
-export const FILL_CONNECTIVITIES = Object.freeze([4, 8]);
 
 export const BAYER_2X2 = Object.freeze([
   Object.freeze([0, 2]),
@@ -263,16 +261,17 @@ export function stampBrush(x, y, size = 1) {
   return out;
 }
 
-/** Pure-integer rectangle rasterizer ("outline" | "filled") bounded by MAX_TOOL_SPAN. */
+/** Pure-integer rectangle rasterizer ("outline" | "filled") bounded by MAX_TOOL_SPAN (filled bounded by MAX_CANVAS_DIM). */
 export function rasterizeRect(x0, y0, x1, y1, mode = "outline") {
   if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
     return [];
   }
   const fillMode = normalizeShapeMode(mode);
+  const maxSpan = fillMode === "filled" ? MAX_CANVAS_DIM : MAX_TOOL_SPAN;
   const minX = Math.min(Math.trunc(x0), Math.trunc(x1));
-  const maxX = Math.min(minX + MAX_TOOL_SPAN, Math.max(Math.trunc(x0), Math.trunc(x1)));
+  const maxX = Math.min(minX + maxSpan, Math.max(Math.trunc(x0), Math.trunc(x1)));
   const minY = Math.min(Math.trunc(y0), Math.trunc(y1));
-  const maxY = Math.min(minY + MAX_TOOL_SPAN, Math.max(Math.trunc(y0), Math.trunc(y1)));
+  const maxY = Math.min(minY + maxSpan, Math.max(Math.trunc(y0), Math.trunc(y1)));
 
   const out = [];
   if (fillMode === "filled") {
@@ -305,15 +304,21 @@ export function rasterizeEllipse(x0, y0, x1, y1, mode = "outline") {
     return [];
   }
   const fillMode = normalizeShapeMode(mode);
-  let xa = Math.min(Math.trunc(x0), Math.trunc(x1));
-  let xb = Math.min(xa + MAX_TOOL_SPAN, Math.max(Math.trunc(x0), Math.trunc(x1)));
-  let ya = Math.min(Math.trunc(y0), Math.trunc(y1));
-  let yb = Math.min(ya + MAX_TOOL_SPAN, Math.max(Math.trunc(y0), Math.trunc(y1)));
+  const maxSpan = fillMode === "filled" ? MAX_CANVAS_DIM : MAX_TOOL_SPAN;
+  const minX = Math.min(Math.trunc(x0), Math.trunc(x1));
+  const maxX = Math.min(minX + maxSpan, Math.max(Math.trunc(x0), Math.trunc(x1)));
+  const minY = Math.min(Math.trunc(y0), Math.trunc(y1));
+  const maxY = Math.min(minY + maxSpan, Math.max(Math.trunc(y0), Math.trunc(y1)));
+  let xa = minX;
+  let xb = maxX;
+  let ya = minY;
+  let yb = maxY;
 
+  const stride = maxX - minX + 3;
   const out = [];
   const seen = new Set();
   const push = (px, py) => {
-    const key = `${px},${py}`;
+    const key = (py - minY + 1) * stride + (px - minX + 1);
     if (!seen.has(key)) {
       seen.add(key);
       out.push([px, py]);
@@ -485,17 +490,47 @@ export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options
 
 /** Iterative 4/8-connected flood fill directly into a cel RGBA buffer (no-op safe). */
 export function floodFillCel(celRgba, width, height, seedX, seedY, fillRgba, options = {}) {
-  if (!Array.isArray(fillRgba) || fillRgba.length < 4) {
+  const isRgbaLike =
+    Array.isArray(fillRgba) || fillRgba instanceof Uint8ClampedArray || fillRgba instanceof Uint8Array;
+  if (!isRgbaLike || fillRgba.length < 4) {
     return { changed: 0, coords: [] };
-  }
-  const coords = floodFillCoords(celRgba, width, height, seedX, seedY, options);
-  if (coords.length === 0) {
-    return { changed: 0, coords };
   }
   const fr = fillRgba[0] & 255;
   const fg = fillRgba[1] & 255;
   const fb = fillRgba[2] & 255;
   const fa = fillRgba[3] & 255;
+  const tol = Number.isFinite(options?.tolerance)
+    ? Math.max(0, Math.min(255, Math.trunc(options.tolerance)))
+    : 0;
+  // Fast no-op short-circuit when tolerance is 0 and seed already matches fillRgba
+  if (
+    tol === 0 &&
+    (celRgba instanceof Uint8ClampedArray || celRgba instanceof Uint8Array) &&
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
+    width > 0 &&
+    height > 0 &&
+    Number.isFinite(seedX) &&
+    Number.isFinite(seedY)
+  ) {
+    const sx = options?.wrap ? wrapCoord(Math.trunc(seedX), width) : Math.trunc(seedX);
+    const sy = options?.wrap ? wrapCoord(Math.trunc(seedY), height) : Math.trunc(seedY);
+    if (sx >= 0 && sy >= 0 && sx < width && sy < height) {
+      const off = (sy * width + sx) * 4;
+      if (
+        celRgba[off] === fr &&
+        celRgba[off + 1] === fg &&
+        celRgba[off + 2] === fb &&
+        celRgba[off + 3] === fa
+      ) {
+        return { changed: 0, coords: [] };
+      }
+    }
+  }
+  const coords = floodFillCoords(celRgba, width, height, seedX, seedY, options);
+  if (coords.length === 0) {
+    return { changed: 0, coords };
+  }
   let changed = 0;
   for (const [cx, cy] of coords) {
     const off = (cy * width + cx) * 4;

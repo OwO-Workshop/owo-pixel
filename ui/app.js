@@ -132,9 +132,11 @@ function initEditorShell() {
     lastPointer: null,
     lastCanvasPt: null,
     dragOrigin: null,
+    lastShapeEnd: null,
     lassoPoints: [],
     strokePoints: [],
-    strokeBaseRgba: null,
+    strokeSavedPixels: null,
+    strokeTarget: null,
     brushSize: 1,
     pixelPerfect: false,
     shapeMode: "outline",
@@ -418,6 +420,9 @@ function initEditorShell() {
       btn.append(icon, name, key);
 
       btn.addEventListener("click", () => {
+        if (state.drawing) {
+          endPointerGesture(null);
+        }
         state.activeTool = tool.id;
         renderTools();
       });
@@ -881,6 +886,9 @@ function initEditorShell() {
   }
 
   function togglePlayback() {
+    if (state.drawing) {
+      endPointerGesture(null);
+    }
     if (timeline.state === "playing") {
       timeline.pause();
     } else {
@@ -1249,6 +1257,9 @@ function initEditorShell() {
     }
     const mode = options && options.mode === "new" ? "new" : "resize";
     const preservePixels = mode !== "new";
+    if (state.drawing) {
+      endPointerGesture(null);
+    }
 
     timeline.resizeCanvas(check.width, check.height, { preservePixels });
     renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
@@ -1897,24 +1908,64 @@ function initEditorShell() {
         if (!cel) {
           return;
         }
-        if (phase === "down" || !state.strokeBaseRgba) {
-          state.strokeBaseRgba = new Uint8ClampedArray(cel.rgba);
-          state.strokePoints = [[pt.x, pt.y]];
-        } else {
-          state.strokePoints.push([pt.x, pt.y]);
+        const sx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
+        const sy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
+        const sameTarget =
+          state.strokeTarget &&
+          state.strokeTarget.layerId === state.activeLayerId &&
+          state.strokeTarget.frameIndex === timeline.activeFrameIndex;
+        if (phase === "down" || !state.strokeSavedPixels || !sameTarget) {
+          state.strokeSavedPixels = new Map();
+          state.strokeTarget = { layerId: state.activeLayerId, frameIndex: timeline.activeFrameIndex };
+          state.strokePoints = [[sx, sy]];
+        } else if (state.strokePoints.length < MAX_LASSO_VERTICES) {
+          state.strokePoints.push([sx, sy]);
         }
-        const prevSnapshot = new Uint8ClampedArray(cel.rgba);
-        cel.rgba.set(state.strokeBaseRgba);
+        // Snapshot only touched pixels before restoring so pixel-perfect stays O(stroke), never O(canvas).
+        const beforeTouched = new Map();
+        for (const [off, orig] of state.strokeSavedPixels) {
+          beforeTouched.set(off, [cel.rgba[off], cel.rgba[off + 1], cel.rgba[off + 2], cel.rgba[off + 3]]);
+          cel.rgba[off] = orig[0];
+          cel.rgba[off + 1] = orig[1];
+          cel.rgba[off + 2] = orig[2];
+          cel.rgba[off + 3] = orig[3];
+        }
         const filtered = pixelPerfectStroke(state.strokePoints);
-        for (const [px, py] of filtered) {
-          plotToolPixel(px, py, { isEraser, useSecondary, brushSize: state.brushSize });
+        const primary = useSecondary ? palette.secondaryColor() : palette.primaryColor();
+        const secondary = useSecondary ? palette.primaryColor() : palette.secondaryColor();
+        for (const [fx, fy] of filtered) {
+          for (const [bx, by] of stampBrush(fx, fy, state.brushSize)) {
+            const expanded = expandMirrorPoints(
+              bx,
+              by,
+              renderer.canvasWidth,
+              renderer.canvasHeight,
+              state.mirrorMode,
+              renderer.tileWrap
+            );
+            for (const [px, py] of expanded) {
+              if (selection.hasSelection() && !selection.contains(px, py)) {
+                continue;
+              }
+              const off = (py * renderer.canvasWidth + px) * 4;
+              if (!state.strokeSavedPixels.has(off)) {
+                const orig = [cel.rgba[off], cel.rgba[off + 1], cel.rgba[off + 2], cel.rgba[off + 3]];
+                state.strokeSavedPixels.set(off, orig);
+                beforeTouched.set(off, orig);
+              }
+              const color = isEraser
+                ? [0, 0, 0, 0]
+                : sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
+              writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color);
+            }
+          }
         }
-        for (let i = 0; i < cel.rgba.length; i += 4) {
+        for (const [off, prevRgba] of beforeTouched) {
           if (
-            cel.rgba[i] !== prevSnapshot[i] ||
-            cel.rgba[i + 1] !== prevSnapshot[i + 1] ||
-            cel.rgba[i + 2] !== prevSnapshot[i + 2] ||
-            cel.rgba[i + 3] !== prevSnapshot[i + 3]
+            cel.rgba[off] !== prevRgba[0] ||
+            cel.rgba[off + 1] !== prevRgba[1] ||
+            cel.rgba[off + 2] !== prevRgba[2] ||
+            cel.rgba[off + 3] !== prevRgba[3]
           ) {
             wrote += 1;
           }
@@ -1975,10 +2026,15 @@ function initEditorShell() {
       const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
         state.dragOrigin = { x: dx, y: dy };
+        state.lastShapeEnd = { x: dx, y: dy };
         const pts = rasterizeShapeTool(state.activeTool, dx, dy, dx, dy);
         renderer.setToolPreview(buildToolPreview(pts, useSecondary));
         renderer.scheduleRender();
       } else if (phase === "move" && state.dragOrigin) {
+        if (state.lastShapeEnd && state.lastShapeEnd.x === dx && state.lastShapeEnd.y === dy) {
+          return;
+        }
+        state.lastShapeEnd = { x: dx, y: dy };
         const pts = rasterizeShapeTool(state.activeTool, state.dragOrigin.x, state.dragOrigin.y, dx, dy);
         renderer.setToolPreview(buildToolPreview(pts, useSecondary));
         renderer.scheduleRender();
@@ -1989,6 +2045,7 @@ function initEditorShell() {
           wrote += plotToolPixel(px, py, { isEraser: false, useSecondary });
         }
         state.dragOrigin = null;
+        state.lastShapeEnd = null;
         renderer.clearToolPreview();
         if (wrote > 0) {
           state.revision += 1;
@@ -2089,23 +2146,32 @@ function initEditorShell() {
         selection.setLasso(state.lassoPoints, { wrap: renderer.tileWrap });
         updateViewportHud();
       } else if (state.dragOrigin) {
-        const clampedX = Math.max(0, Math.min(renderer.canvasWidth - 1, pt.rawX));
-        const clampedY = Math.max(0, Math.min(renderer.canvasHeight - 1, pt.rawY));
+        const minX = renderer.tileWrap ? -renderer.canvasWidth : 0;
+        const maxX = renderer.tileWrap ? renderer.canvasWidth * 2 - 1 : renderer.canvasWidth - 1;
+        const minY = renderer.tileWrap ? -renderer.canvasHeight : 0;
+        const maxY = renderer.tileWrap ? renderer.canvasHeight * 2 - 1 : renderer.canvasHeight - 1;
+        const clampedX = Math.max(minX, Math.min(maxX, pt.rawX));
+        const clampedY = Math.max(minY, Math.min(maxY, pt.rawY));
         applyPointerToolAt({ x: clampedX, y: clampedY, rawX: clampedX, rawY: clampedY, inBounds: true }, state.drawingSecondary, "up");
       }
     }
+    const hadPreview = renderer.selectionPreview !== null || renderer.toolPreview !== null;
     renderer.setSelectionPreview(null);
     renderer.clearToolPreview();
-    renderer.scheduleRender();
+    if (hadPreview) {
+      renderer.scheduleRender();
+    }
     state.drawing = false;
     state.drawingSecondary = false;
     state.panning = false;
     state.lastPointer = null;
     state.lastCanvasPt = null;
     state.dragOrigin = null;
+    state.lastShapeEnd = null;
     state.lassoPoints = [];
     state.strokePoints = [];
-    state.strokeBaseRgba = null;
+    state.strokeSavedPixels = null;
+    state.strokeTarget = null;
   }
 
   // Instant Human Takeover Lock release, atomic Cmd+Z undo button & collapsible live feed
@@ -2243,6 +2309,9 @@ function initEditorShell() {
     const upper = ev.key.toUpperCase();
     const matched = TOOLS.find((t) => t.key === upper);
     if (matched) {
+      if (state.drawing) {
+        endPointerGesture(null);
+      }
       state.activeTool = matched.id;
       renderTools();
       return;
