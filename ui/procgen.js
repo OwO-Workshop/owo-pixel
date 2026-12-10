@@ -288,8 +288,10 @@ export class ProcgenPanelController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
-    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.width || 64)));
-    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.height || 64)));
+    const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
+    const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     this.onPreview = typeof opts.onPreview === "function" ? opts.onPreview : null;
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
 

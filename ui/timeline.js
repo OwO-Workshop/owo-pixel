@@ -2,7 +2,7 @@
 // animation tag loop engine, and onion-skin ghost resolver for owo ui pixel.
 // Mirrors crates/owo-pixel-core/src/timeline.rs semantics with zero external deps.
 
-import { validateCanvasDimensions } from "./viewport.js";
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
 
 export const MAX_ONION_SKIN_FRAMES = 16;
 export const MIN_FRAME_DURATION_MS = 1;
@@ -84,8 +84,10 @@ function celKey(layerId, frameId) {
 export class TimelineController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
-    this.width = Math.max(1, Math.trunc(opts.width || 64));
-    this.height = Math.max(1, Math.trunc(opts.height || 64));
+    const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
+    const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     const initialLayers = Array.isArray(opts.layerIds) && opts.layerIds.length > 0 ? opts.layerIds.slice() : [1];
     this.layerIds = initialLayers.map((id) => Math.trunc(id));
     this.activeLayerId = this.layerIds[0];

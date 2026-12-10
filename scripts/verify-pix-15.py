@@ -88,7 +88,6 @@ import {
   ProcgenPanelController,
 } from './ui/procgen.js';
 import {
-  EXPORT_PRESETS,
   buildExportRequest,
   ExportDialogController,
 } from './ui/export.js';
@@ -415,9 +414,9 @@ assert.equal(timeline.resizeCanvas(160, 18, { preservePixels: true }).ok, true);
 assert.equal(renderer.resizeCanvas(160, 18, { preservePixels: true, fit: true }).ok, true);
 assert.equal(procgen.setDimensions(160, 18).ok, true);
 assert.equal(exporter.setDimensions(160, 18).ok, true);
+// Even before clearUndoHistory(), undo fails closed on dimension mismatch without corrupting pixels
+assert.equal(liveAgent.undoLatestAgentBatchSync().error, 'dimension_mismatch');
 liveAgent.clearUndoHistory();
-
-// Undo after resize must fail safely (no RangeError)
 assert.equal(liveAgent.undoLatestAgentBatchSync().ok, false);
 
 // Render with 3x3 tile wrap and pixel grid at zoom 8x

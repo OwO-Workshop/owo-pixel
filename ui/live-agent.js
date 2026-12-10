@@ -405,10 +405,11 @@ export class LiveAgentController {
     return this._callRpc("pixel.lock_release", { actor: "human" }, { ok: true, snapshot: local.snapshot });
   }
 
-  /** Clear cached pre-burst undo snapshots (e.g. after a canvas dimension resize). */
+  /** Clear cached pre-burst undo snapshots and pulses (e.g. after a canvas dimension resize). */
   clearUndoHistory() {
     this.undoStack = [];
     this.pulses = [];
+    this._notifyChange();
   }
 
   /** Synchronously revert the latest ActorId::Agent BatchId atomically in-memory. */
@@ -417,12 +418,20 @@ export class LiveAgentController {
     if (!target) {
       return { ok: false, error: "no_agent_batch_to_undo" };
     }
+    if (
+      this.renderer &&
+      target.preBurstFramebuffer &&
+      (target.canvasWidth !== this.renderer.canvasWidth ||
+        target.canvasHeight !== this.renderer.canvasHeight ||
+        target.preBurstFramebuffer.length !== this.renderer.canvasWidth * this.renderer.canvasHeight * 4)
+    ) {
+      return { ok: false, error: "dimension_mismatch" };
+    }
     target.undone = true;
     const ts = Math.trunc(this.nowMs());
 
     // shortcut: restores full pre-burst framebuffer on Cmd+Z; per-pixel delta layers can replace this when multi-layer client compositing syncs with daemon undo.
-    const expectedBytes = this.renderer ? this.renderer.canvasWidth * this.renderer.canvasHeight * 4 : 0;
-    if (this.renderer && target.preBurstFramebuffer && target.preBurstFramebuffer.length === expectedBytes) {
+    if (this.renderer && target.preBurstFramebuffer) {
       this.renderer.applyPatch(
         { x: 0, y: 0, w: this.renderer.canvasWidth, h: this.renderer.canvasHeight },
         target.preBurstFramebuffer
@@ -530,6 +539,8 @@ export class LiveAgentController {
       actor,
       label,
       preBurstFramebuffer: preSnapshot,
+      canvasWidth: this.renderer ? this.renderer.canvasWidth : null,
+      canvasHeight: this.renderer ? this.renderer.canvasHeight : null,
       dirtyRect: { x: dirtyRect.x, y: dirtyRect.y, w: dirtyRect.w, h: dirtyRect.h },
       pixelDiffCount,
       undone: false,

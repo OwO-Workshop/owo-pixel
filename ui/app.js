@@ -623,14 +623,8 @@ function initEditorShell() {
     const mode = options && options.mode === "new" ? "new" : "resize";
     const preservePixels = mode !== "new";
 
-    const tlRes = timeline.resizeCanvas(check.width, check.height, { preservePixels });
-    if (!tlRes.ok) {
-      return tlRes;
-    }
-    const renRes = renderer.resizeCanvas(check.width, check.height, { preservePixels, fit: true });
-    if (!renRes.ok) {
-      return renRes;
-    }
+    timeline.resizeCanvas(check.width, check.height, { preservePixels });
+    renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
     procgen.setDimensions(check.width, check.height);
     exporter.setDimensions(check.width, check.height);
     liveAgent.clearUndoHistory();
@@ -922,6 +916,19 @@ function initEditorShell() {
   });
 
   // Export dialog wiring
+  function syncExportSizeSelect() {
+    if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportSizeSelect instanceof HTMLSelectElement)) {
+      return;
+    }
+    if (exportPresetSelect.value === "owo_engine_clut") {
+      if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
+        exportSizeSelect.value = "64";
+      }
+    } else if (exportPresetSelect.value === "sprite_sheet" || exportPresetSelect.value === "aseprite") {
+      exportSizeSelect.value = "canvas";
+    }
+  }
+
   function syncExportPresetDefaults() {
     if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportPathInput instanceof HTMLInputElement)) {
       return;
@@ -930,18 +937,11 @@ function initEditorShell() {
     if (preset) {
       exportPathInput.value = preset.defaultPath;
     }
-    if (exportSizeSelect instanceof HTMLSelectElement) {
-      if (exportPresetSelect.value === "owo_engine_clut") {
-        if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
-          exportSizeSelect.value = "64";
-        }
-      } else if (exportPresetSelect.value === "sprite_sheet" || exportPresetSelect.value === "aseprite") {
-        exportSizeSelect.value = "canvas";
-      }
-    }
+    syncExportSizeSelect();
   }
 
   document.getElementById("export-open-btn")?.addEventListener("click", () => {
+    syncExportSizeSelect();
     if (exportDialog instanceof HTMLDialogElement && typeof exportDialog.showModal === "function") {
       exportDialog.showModal();
     }
@@ -970,8 +970,6 @@ function initEditorShell() {
       clutBits,
       format,
       path,
-      width: renderer.canvasWidth,
-      height: renderer.canvasHeight,
       tag: timeline.activeTag ?? undefined,
     });
     if (exportStatus) {

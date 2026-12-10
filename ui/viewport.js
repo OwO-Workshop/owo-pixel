@@ -18,9 +18,6 @@ export const CANVAS_PRESETS = Object.freeze([
 
 /** Validate arbitrary integer canvas dimensions in 1..=2048 x 1..=2048 (fail closed). */
 export function validateCanvasDimensions(width, height) {
-  if (typeof width !== "number" || typeof height !== "number") {
-    return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM}` };
-  }
   if (!Number.isInteger(width) || !Number.isInteger(height)) {
     return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM}` };
   }
@@ -220,8 +217,10 @@ export class Canvas2DRenderer {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.ctx = opts.ctx || null;
-    this.canvasWidth = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.canvasWidth || 64)));
-    this.canvasHeight = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, Math.trunc(opts.canvasHeight || 64)));
+    const rawW = Number.isFinite(opts.canvasWidth) ? Math.trunc(opts.canvasWidth) : 64;
+    const rawH = Number.isFinite(opts.canvasHeight) ? Math.trunc(opts.canvasHeight) : 64;
+    this.canvasWidth = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
+    this.canvasHeight = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     this.viewportWidth = Math.max(1, Math.trunc(opts.viewportWidth || 512));
     this.viewportHeight = Math.max(1, Math.trunc(opts.viewportHeight || 512));
     this.zoom = clampZoom(opts.zoom ?? 4);
@@ -316,10 +315,10 @@ export class Canvas2DRenderer {
       return check;
     }
     const opts = options && typeof options === "object" ? options : {};
-    const preservePixels = Boolean(opts.preservePixels);
+    const preservePixels = opts.preservePixels !== false;
     const oldW = this.canvasWidth;
     const oldH = this.canvasHeight;
-    const oldFb = preservePixels ? new Uint8ClampedArray(this.framebuffer) : null;
+    const oldFb = preservePixels ? this.framebuffer : null;
 
     this.canvasWidth = check.width;
     this.canvasHeight = check.height;
@@ -328,8 +327,11 @@ export class Canvas2DRenderer {
     this._stagingCanvas = null;
     this._stagingCtx = null;
     this._stagingImage = null;
-    this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
+    this.framebuffer = null;
     this._initStaging();
+    if (!this.framebuffer) {
+      this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
+    }
 
     if (oldFb) {
       const copyW = Math.min(oldW, this.canvasWidth);
