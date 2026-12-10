@@ -93,33 +93,37 @@ import {
 } from './ui/export.js';
 
 // 1. Dimension bounds constants & fail-closed validation
-assert.equal(MIN_CANVAS_DIM, 1);
+assert.equal(MIN_CANVAS_DIM, 8);
 assert.equal(MAX_CANVAS_DIM, 2048);
 
 for (const [w, h] of [
-  [1, 1],
+  [8, 8],
   [16, 16],
   [64, 64],
   [128, 128],
   [160, 18],
   [18, 160],
   [256, 64],
-  [2048, 2048],
-  [1, 2048],
-  [2048, 1],
+  [1024, 1024],
+  [8, 1024],
+  [1024, 8],
 ]) {
   const res = validateCanvasDimensions(w, h);
   assert.equal(res.ok, true, `expected ${w}x${h} valid`);
   assert.equal(res.width, w);
   assert.equal(res.height, h);
 }
+assert.equal(validateCanvasDimensions(2048, 2048, { maxWidth: 2048, maxHeight: 2048 }).ok, true);
 
 for (const [w, h] of [
   [0, 64],
   [64, 0],
   [0, 0],
+  [1, 1],
+  [7, 16],
   [-1, 16],
   [16, -5],
+  [1025, 64],
   [2049, 64],
   [64, 2049],
   [64.5, 64],
@@ -150,7 +154,7 @@ for (const [cw, ch, vw, vh] of [
   [160, 18, 800, 400],
   [18, 160, 400, 800],
   [256, 64, 600, 300],
-  [1, 1, 512, 512],
+  [8, 8, 512, 512],
 ]) {
   const z = computeFitZoom(cw, ch, vw, vh);
   assert.ok(Number.isInteger(z) && z >= 1 && z <= 64);
@@ -224,8 +228,8 @@ assert.equal(resizedCel.rgba.length, 160 * 18 * 4);
 assert.equal(resizedCel.rgba[(2 * 160 + 5) * 4], 200);
 assert.equal(resizedCel.rgba[(2 * 160 + 5) * 4 + 3], 255);
 
-// 7. Procgen supports 1x1 and non-square 160x18 / 18x160 / 256x64
-for (const [w, h] of [[1, 1], [160, 18], [18, 160], [256, 64]]) {
+// 7. Procgen supports 8x8 and non-square 160x18 / 18x160 / 256x64
+for (const [w, h] of [[8, 8], [160, 18], [18, 160], [256, 64]]) {
   const ser = serializeProcgenParams({ preset: 'rock', seed: 7, width: w, height: h });
   assert.equal(ser.ok, true);
   assert.equal(ser.params.width, w);
@@ -419,13 +423,13 @@ assert.equal(liveAgent.undoLatestAgentBatchSync().error, 'dimension_mismatch');
 liveAgent.clearUndoHistory();
 assert.equal(liveAgent.undoLatestAgentBatchSync().ok, false);
 
-// Render with 3x3 tile wrap and pixel grid at zoom 8x
+// Render with 3x3 tile wrap and pixel grid at zoom 8x (culled to 800x400 viewport)
 renderer.setTileWrap(true);
 renderer.setZoom(8);
 renderer.renderNow();
 assert.ok(drawCalls > 0);
-// 161 vertical + 19 horizontal grid lines = 180
-assert.equal(gridLines, (160 + 1) + (18 + 1));
+// Viewport-culled grid: <= (800/8 + 1) vertical + (18 + 1) horizontal = 120
+assert.ok(gridLines > 0 && gridLines <= 120, `expected culled gridLines in (0, 120], got ${gridLines}`);
 
 // Timeline frames resized cleanly
 assert.equal(timeline.frames.length, 2);
@@ -590,16 +594,16 @@ let draws = 0;
 let exportsOk = 0;
 let seq = 1;
 
-const edgeDims = [1, 2, 16, 18, 64, 128, 160, 256, 512, 2048];
-const badDims = [0, -1, -999, 2049, 4096, 16.5, NaN, Infinity, '64', null];
+const edgeDims = [8, 16, 18, 64, 128, 160, 256, 512, 1024];
+const badDims = [0, 1, 7, -1, -999, 1025, 2049, 4096, 16.5, NaN, Infinity, '64', null];
 
 for (let i = 0; i < 600; i += 1) {
   const op = nextU32() % 5;
   if (op === 0) {
     // Valid random or edge dimension resize (capped so 600 iterations stay < 3s)
     const useLarge = (nextU32() % 60) === 0;
-    const w = useLarge ? edgeDims[nextU32() % edgeDims.length] : 1 + (nextU32() % 256);
-    const h = useLarge ? edgeDims[nextU32() % edgeDims.length] : 1 + (nextU32() % 128);
+    const w = useLarge ? edgeDims[nextU32() % edgeDims.length] : 8 + (nextU32() % 256);
+    const h = useLarge ? edgeDims[nextU32() % edgeDims.length] : 8 + (nextU32() % 128);
     const preserve = (nextU32() & 1) === 1;
     assert.equal(validateCanvasDimensions(w, h).ok, true);
     assert.equal(timeline.resizeCanvas(w, h, { preservePixels: preserve }).ok, true);

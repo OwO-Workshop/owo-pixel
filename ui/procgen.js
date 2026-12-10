@@ -1,7 +1,7 @@
 // Seeded pure-integer toroidal noise & 8-biome CLUT generator panel controller.
 // Mirrors crates/owo-pixel-procgen/src/presets.rs (.rock .. .foliage) with live DirtyRect previews.
 
-import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, normalizeCanvasLimits, validateCanvasDimensions } from "./viewport.js";
 
 export const BIOME_PRESETS = Object.freeze([
   {
@@ -302,10 +302,13 @@ export class ProcgenPanelController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
+    const limits = normalizeCanvasLimits(opts);
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
     const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
     const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
-    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
-    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(this.maxWidth, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(this.maxHeight, rawH));
     this.onPreview = typeof opts.onPreview === "function" ? opts.onPreview : null;
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
 
@@ -318,9 +321,19 @@ export class ProcgenPanelController {
     this.inFlight = false;
   }
 
-  /** Update target canvas dimensions in 1..=2048 x 1..=2048 (fail closed). */
-  setDimensions(width, height) {
-    const check = validateCanvasDimensions(width, height);
+  setDimensionLimits(maxWidth, maxHeight) {
+    const limits = normalizeCanvasLimits({ maxWidth, maxHeight });
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
+    return limits;
+  }
+
+  /** Update target canvas dimensions in 8..=activeMax (fail closed). */
+  setDimensions(width, height, limits = null) {
+    const check = validateCanvasDimensions(width, height, {
+      maxWidth: limits?.maxWidth ?? this.maxWidth,
+      maxHeight: limits?.maxHeight ?? this.maxHeight,
+    });
     if (!check.ok) {
       return check;
     }

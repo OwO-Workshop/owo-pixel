@@ -2,7 +2,7 @@
 // animation tag loop engine, and onion-skin ghost resolver for owo ui pixel.
 // Mirrors crates/owo-pixel-core/src/timeline.rs semantics with zero external deps.
 
-import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+import { MIN_CANVAS_DIM, normalizeCanvasLimits, validateCanvasDimensions } from "./viewport.js";
 
 export const MAX_ONION_SKIN_FRAMES = 16;
 export const MIN_FRAME_DURATION_MS = 1;
@@ -218,30 +218,16 @@ function celKey(layerId, frameId) {
 export class TimelineController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
+    const limits = normalizeCanvasLimits(opts);
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
     const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
     const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
-    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
-    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
-    const initialLayers = Array.isArray(opts.layerIds) && opts.layerIds.length > 0 ? opts.layerIds.slice() : [1];
-    this.layerIds = initialLayers.map((id) => Math.trunc(id));
-    this.activeLayerId = this.layerIds[0];
+    const initW = Math.max(MIN_CANVAS_DIM, Math.min(this.maxWidth, rawW));
+    const initH = Math.max(MIN_CANVAS_DIM, Math.min(this.maxHeight, rawH));
 
-    this._nextFrameId = 1;
-    this._nextCelId = 1;
     this._cels = new Map();
     this._celRefs = new Map();
-
-    this.frames = [];
-    this.tags = [];
-    this.activeTag = null;
-    this.direction = "forward";
-    this.looping = true;
-    this.state = "stopped";
-    this.sequencePos = 0;
-    this.activeFrameIndex = 0;
-    this.accumulatedMs = 0;
-    this.completedLoops = 0;
-
     this.onionSkin = {
       enabled: false,
       prevFrames: 1,
@@ -249,7 +235,7 @@ export class TimelineController {
       opacity: 35,
     };
 
-    this.addFrame(DEFAULT_FRAME_DURATION_MS);
+    this.resetDocument(initW, initH, { layerIds: opts.layerIds });
   }
 
   _allocCel(sourceRgba) {
@@ -274,13 +260,59 @@ export class TimelineController {
     }
   }
 
-  /** Resize every cel buffer to width x height (1..=2048), preserving linked cels and optional pixels. */
-  resizeCanvas(width, height, options = {}) {
-    const check = validateCanvasDimensions(width, height);
+  setDimensionLimits(maxWidth, maxHeight) {
+    const limits = normalizeCanvasLimits({ maxWidth, maxHeight });
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
+    return limits;
+  }
+
+  /** Reset the timeline to a clean 1-frame, 1-layer, empty-tags document at width x height (fail closed). */
+  resetDocument(width, height, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const check = validateCanvasDimensions(width, height, {
+      maxWidth: opts.maxWidth ?? this.maxWidth,
+      maxHeight: opts.maxHeight ?? this.maxHeight,
+    });
     if (!check.ok) {
       return check;
     }
+    const nextLayers =
+      Array.isArray(opts.layerIds) && opts.layerIds.length > 0
+        ? opts.layerIds.map((id) => Math.trunc(id))
+        : [1];
+    this.width = check.width;
+    this.height = check.height;
+    this.layerIds = nextLayers;
+    this.activeLayerId = this.layerIds[0];
+    this._nextFrameId = 1;
+    this._nextCelId = 1;
+    this._cels.clear();
+    this._celRefs.clear();
+    this.frames = [];
+    this.tags = [];
+    this.activeTag = null;
+    this.direction = "forward";
+    this.looping = true;
+    this.state = "stopped";
+    this.sequencePos = 0;
+    this.activeFrameIndex = 0;
+    this.accumulatedMs = 0;
+    this.completedLoops = 0;
+    this.addFrame(DEFAULT_FRAME_DURATION_MS);
+    return { ok: true, width: this.width, height: this.height };
+  }
+
+  /** Resize every cel buffer to width x height (8..=activeMax), preserving linked cels and optional pixels. */
+  resizeCanvas(width, height, options = {}) {
     const opts = options && typeof options === "object" ? options : {};
+    const check = validateCanvasDimensions(width, height, {
+      maxWidth: opts.maxWidth ?? this.maxWidth,
+      maxHeight: opts.maxHeight ?? this.maxHeight,
+    });
+    if (!check.ok) {
+      return check;
+    }
     const preservePixels = opts.preservePixels !== false;
     const oldW = this.width;
     const oldH = this.height;

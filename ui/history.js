@@ -1,6 +1,8 @@
 // Unified bounded Human + Agent Undo/Redo history stack and standalone .opix codec
 // for owo ui pixel (Zero-WASM, strict CSP, zero external dependencies).
 
+import { MAX_CANVAS_DIM, MIN_CANVAS_DIM } from "./viewport.js";
+
 export const MAX_HISTORY_ENTRIES = 128;
 export const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 export const LOCAL_OPIX_FORMAT = "opix-local-v1";
@@ -398,8 +400,15 @@ export function decodeStandaloneOpix(rawBytes) {
   }
   const width = parsed.width;
   const height = parsed.height;
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || width > 2048 || height < 1 || height > 2048) {
-    return { ok: false, error: "invalid .opix canvas dimensions" };
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < MIN_CANVAS_DIM ||
+    width > MAX_CANVAS_DIM ||
+    height < MIN_CANVAS_DIM ||
+    height > MAX_CANVAS_DIM
+  ) {
+    return { ok: false, error: `invalid .opix canvas dimensions (must be ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM})` };
   }
   if (!Array.isArray(parsed.layers) || parsed.layers.length === 0 || parsed.layers.length > 128) {
     return { ok: false, error: "invalid .opix layer list" };

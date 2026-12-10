@@ -4,8 +4,11 @@
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 64;
 export const GRID_MIN_ZOOM = 8;
-export const MIN_CANVAS_DIM = 1;
+export const MIN_CANVAS_DIM = 8;
+export const DEFAULT_MAX_CANVAS_DIM = 1024;
 export const MAX_CANVAS_DIM = 2048;
+
+const PAN_FRAC_SCALE = 1000;
 
 export const CANVAS_PRESETS = Object.freeze([
   Object.freeze({ id: "buddy_16", label: "16×16 · OwO Buddy", width: 16, height: 16 }),
@@ -16,13 +19,28 @@ export const CANVAS_PRESETS = Object.freeze([
   Object.freeze({ id: "custom", label: "Custom", width: null, height: null }),
 ]);
 
-/** Validate arbitrary integer canvas dimensions in 1..=2048 x 1..=2048 (fail closed). */
-export function validateCanvasDimensions(width, height) {
+/** Normalize active max canvas limits into [MIN_CANVAS_DIM, MAX_CANVAS_DIM], defaulting to DEFAULT_MAX_CANVAS_DIM. */
+export function normalizeCanvasLimits(limits = null) {
+  const opts = limits && typeof limits === "object" ? limits : {};
+  const rawMaxW = Number.isFinite(opts.maxWidth) ? Math.trunc(opts.maxWidth) : DEFAULT_MAX_CANVAS_DIM;
+  const rawMaxH = Number.isFinite(opts.maxHeight) ? Math.trunc(opts.maxHeight) : DEFAULT_MAX_CANVAS_DIM;
+  return {
+    maxWidth: Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawMaxW)),
+    maxHeight: Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawMaxH)),
+  };
+}
+
+/** Validate arbitrary integer canvas dimensions in 8..=activeMax (default 1024, hard cap 2048; fail closed). */
+export function validateCanvasDimensions(width, height, limits = null) {
+  const { maxWidth, maxHeight } = normalizeCanvasLimits(limits);
   if (!Number.isInteger(width) || !Number.isInteger(height)) {
-    return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM}` };
+    return { ok: false, error: `canvas dimensions must be integers in ${MIN_CANVAS_DIM}..${maxWidth} × ${MIN_CANVAS_DIM}..${maxHeight}` };
   }
-  if (width < MIN_CANVAS_DIM || width > MAX_CANVAS_DIM || height < MIN_CANVAS_DIM || height > MAX_CANVAS_DIM) {
-    return { ok: false, error: `canvas dimensions ${width}×${height} out of bounds (${MIN_CANVAS_DIM}..${MAX_CANVAS_DIM})` };
+  if (width < MIN_CANVAS_DIM || width > maxWidth || height < MIN_CANVAS_DIM || height > maxHeight) {
+    return {
+      ok: false,
+      error: `canvas dimensions ${width}×${height} out of bounds (${MIN_CANVAS_DIM}..${maxWidth} × ${MIN_CANVAS_DIM}..${maxHeight})`,
+    };
   }
   return { ok: true, width, height };
 }
@@ -31,7 +49,8 @@ export function validateCanvasDimensions(width, height) {
 export function computeFitZoom(canvasWidth, canvasHeight, viewportWidth, viewportHeight, padding = 16) {
   const dim = validateCanvasDimensions(
     Number.isFinite(canvasWidth) ? Math.trunc(canvasWidth) : 0,
-    Number.isFinite(canvasHeight) ? Math.trunc(canvasHeight) : 0
+    Number.isFinite(canvasHeight) ? Math.trunc(canvasHeight) : 0,
+    { maxWidth: MAX_CANVAS_DIM, maxHeight: MAX_CANVAS_DIM }
   );
   if (!dim.ok) {
     return MIN_ZOOM;
@@ -120,10 +139,12 @@ export function canvasToScreen(canvasX, canvasY, viewport) {
 /** Compute the 9 integer screen origins for a 3x3 toroidal tile-wrap preview. */
 export function tileGhostOrigins(canvasWidth, canvasHeight, zoom, panX, panY) {
   const z = clampZoom(zoom);
-  const px = Number.isFinite(panX) ? Math.trunc(panX) : 0;
-  const py = Number.isFinite(panY) ? Math.trunc(panY) : 0;
-  const tileW = Math.max(0, Math.trunc(canvasWidth)) * z;
-  const tileH = Math.max(0, Math.trunc(canvasHeight)) * z;
+  const px = Number.isFinite(panX) && Math.abs(panX) <= 1e9 ? Math.trunc(panX) : 0;
+  const py = Number.isFinite(panY) && Math.abs(panY) <= 1e9 ? Math.trunc(panY) : 0;
+  const cw = Number.isFinite(canvasWidth) ? Math.max(0, Math.min(MAX_CANVAS_DIM, Math.trunc(canvasWidth))) : 0;
+  const ch = Number.isFinite(canvasHeight) ? Math.max(0, Math.min(MAX_CANVAS_DIM, Math.trunc(canvasHeight))) : 0;
+  const tileW = cw * z;
+  const tileH = ch * z;
 
   const origins = [];
   for (let ty = -1; ty <= 1; ty += 1) {
@@ -306,16 +327,25 @@ export class Canvas2DRenderer {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.ctx = opts.ctx || null;
+    const limits = normalizeCanvasLimits(opts);
+    this.maxCanvasWidth = limits.maxWidth;
+    this.maxCanvasHeight = limits.maxHeight;
     const rawW = Number.isFinite(opts.canvasWidth) ? Math.trunc(opts.canvasWidth) : 64;
     const rawH = Number.isFinite(opts.canvasHeight) ? Math.trunc(opts.canvasHeight) : 64;
-    this.canvasWidth = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
-    this.canvasHeight = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
-    this.viewportWidth = Math.max(1, Math.trunc(opts.viewportWidth || 512));
-    this.viewportHeight = Math.max(1, Math.trunc(opts.viewportHeight || 512));
+    this.canvasWidth = Math.max(MIN_CANVAS_DIM, Math.min(this.maxCanvasWidth, rawW));
+    this.canvasHeight = Math.max(MIN_CANVAS_DIM, Math.min(this.maxCanvasHeight, rawH));
+    this.viewportWidth = Number.isFinite(opts.viewportWidth) && opts.viewportWidth > 0
+      ? Math.max(1, Math.trunc(opts.viewportWidth))
+      : 512;
+    this.viewportHeight = Number.isFinite(opts.viewportHeight) && opts.viewportHeight > 0
+      ? Math.max(1, Math.trunc(opts.viewportHeight))
+      : 512;
     this.zoom = clampZoom(opts.zoom ?? 4);
     this.tileWrap = Boolean(opts.tileWrap);
     this.panX = Number.isFinite(opts.panX) ? Math.trunc(opts.panX) : this._centerPanX();
     this.panY = Number.isFinite(opts.panY) ? Math.trunc(opts.panY) : this._centerPanY();
+    this._panFracX = 0;
+    this._panFracY = 0;
 
     this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
     this.onionOverlays = [];
@@ -388,20 +418,38 @@ export class Canvas2DRenderer {
     if (Number.isFinite(anchorScreenX) && Number.isFinite(anchorScreenY)) {
       const cx = (anchorScreenX - this.panX) / oldZoom;
       const cy = (anchorScreenY - this.panY) / oldZoom;
+      const nextPanX = Math.floor(anchorScreenX - cx * clamped);
+      const nextPanY = Math.floor(anchorScreenY - cy * clamped);
       this.zoom = clamped;
-      this.panX = Math.floor(anchorScreenX - cx * clamped);
-      this.panY = Math.floor(anchorScreenY - cy * clamped);
+      if (Number.isFinite(nextPanX) && Number.isFinite(nextPanY)) {
+        this.panX = nextPanX;
+        this.panY = nextPanY;
+      } else {
+        this.panX = this._centerPanX();
+        this.panY = this._centerPanY();
+      }
     } else {
       this.zoom = clamped;
       this.panX = this._centerPanX();
       this.panY = this._centerPanY();
     }
+    this._panFracX = 0;
+    this._panFracY = 0;
     return this.zoom;
   }
 
   centerCanvas() {
     this.panX = this._centerPanX();
     this.panY = this._centerPanY();
+    this._panFracX = 0;
+    this._panFracY = 0;
+  }
+
+  setCanvasDimensionLimits(maxWidth, maxHeight) {
+    const limits = normalizeCanvasLimits({ maxWidth, maxHeight });
+    this.maxCanvasWidth = limits.maxWidth;
+    this.maxCanvasHeight = limits.maxHeight;
+    return limits;
   }
 
   fitAndCenter(padding = 16) {
@@ -410,13 +458,17 @@ export class Canvas2DRenderer {
     return this.zoom;
   }
 
-  /** Resize or recreate the canvas buffer to arbitrary 1..=2048 x 1..=2048 dimensions (fail closed). */
+  /** Resize or recreate the canvas buffer to integer dimensions in 8..=activeMax (fail closed). */
   resizeCanvas(width, height, options = {}) {
-    const check = validateCanvasDimensions(width, height);
+    const opts = options && typeof options === "object" ? options : {};
+    const limits = {
+      maxWidth: opts.maxWidth ?? this.maxCanvasWidth,
+      maxHeight: opts.maxHeight ?? this.maxCanvasHeight,
+    };
+    const check = validateCanvasDimensions(width, height, limits);
     if (!check.ok) {
       return check;
     }
-    const opts = options && typeof options === "object" ? options : {};
     const preservePixels = opts.preservePixels !== false;
     const oldW = this.canvasWidth;
     const oldH = this.canvasHeight;
@@ -460,11 +512,28 @@ export class Canvas2DRenderer {
     return { ok: true, width: this.canvasWidth, height: this.canvasHeight };
   }
 
+  resetPanRemainder() {
+    this._panFracX = 0;
+    this._panFracY = 0;
+  }
+
   panBy(dx, dy) {
-    const stepX = Number.isFinite(dx) ? Math.trunc(dx) : 0;
-    const stepY = Number.isFinite(dy) ? Math.trunc(dy) : 0;
-    this.panX = Math.trunc(this.panX + stepX);
-    this.panY = Math.trunc(this.panY + stepY);
+    const scaledX = Number.isFinite(dx) && Math.abs(dx) <= 1e9 ? Math.round(dx * PAN_FRAC_SCALE) : 0;
+    const scaledY = Number.isFinite(dy) && Math.abs(dy) <= 1e9 ? Math.round(dy * PAN_FRAC_SCALE) : 0;
+    const totalX = this._panFracX + scaledX;
+    const intX = Math.trunc(totalX / PAN_FRAC_SCALE);
+    this._panFracX = totalX - intX * PAN_FRAC_SCALE;
+    const totalY = this._panFracY + scaledY;
+    const intY = Math.trunc(totalY / PAN_FRAC_SCALE);
+    this._panFracY = totalY - intY * PAN_FRAC_SCALE;
+    const nextX = Math.trunc(this.panX + intX);
+    const nextY = Math.trunc(this.panY + intY);
+    if (Number.isFinite(nextX)) {
+      this.panX = nextX;
+    }
+    if (Number.isFinite(nextY)) {
+      this.panY = nextY;
+    }
   }
 
   resizeViewport(width, height) {
@@ -878,20 +947,39 @@ export class Canvas2DRenderer {
 
   _drawPixelGrid(ctx, originX, originY, drawW, drawH) {
     const z = this.zoom;
+    if (
+      originX + drawW < 0 ||
+      originX > this.viewportWidth ||
+      originY + drawH < 0 ||
+      originY > this.viewportHeight
+    ) {
+      return;
+    }
+    const xStart = Math.max(0, Math.ceil(-originX / z));
+    const xEnd = Math.min(this.canvasWidth, Math.floor((this.viewportWidth - originX) / z));
+    const yStart = Math.max(0, Math.ceil(-originY / z));
+    const yEnd = Math.min(this.canvasHeight, Math.floor((this.viewportHeight - originY) / z));
+    if (xStart > xEnd && yStart > yEnd) {
+      return;
+    }
+    const clipX0 = Math.max(0, originX);
+    const clipX1 = Math.min(this.viewportWidth, originX + drawW);
+    const clipY0 = Math.max(0, originY);
+    const clipY1 = Math.min(this.viewportHeight, originY + drawH);
     const pal = this.themePalette || resolveStagePalette();
     ctx.save();
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= this.canvasWidth; x += 1) {
+    for (let x = xStart; x <= xEnd; x += 1) {
       const gx = originX + x * z + 0.5;
-      ctx.moveTo(gx, originY);
-      ctx.lineTo(gx, originY + drawH);
+      ctx.moveTo(gx, clipY0);
+      ctx.lineTo(gx, clipY1);
     }
-    for (let y = 0; y <= this.canvasHeight; y += 1) {
+    for (let y = yStart; y <= yEnd; y += 1) {
       const gy = originY + y * z + 0.5;
-      ctx.moveTo(originX, gy);
-      ctx.lineTo(originX + drawW, gy);
+      ctx.moveTo(clipX0, gy);
+      ctx.lineTo(clipX1, gy);
     }
     ctx.stroke();
     ctx.restore();

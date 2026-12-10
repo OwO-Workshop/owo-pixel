@@ -3,6 +3,10 @@
 import {
   CANVAS_PRESETS,
   Canvas2DRenderer,
+  DEFAULT_MAX_CANVAS_DIM,
+  MAX_CANVAS_DIM,
+  MIN_CANVAS_DIM,
+  normalizeCanvasLimits,
   screenToCanvas,
   shouldDrawPixelGrid,
   stepZoom,
@@ -152,6 +156,11 @@ function initEditorShell() {
     drawing: false,
     drawingSecondary: false,
     panning: false,
+    spacePanHeld: false,
+    spacePanDragged: false,
+    spacePanPrevTool: null,
+    maxCanvasWidth: DEFAULT_MAX_CANVAS_DIM,
+    maxCanvasHeight: DEFAULT_MAX_CANVAS_DIM,
     lastPointer: null,
     lastCanvasPt: null,
     dragOrigin: null,
@@ -416,15 +425,23 @@ function initEditorShell() {
     renderer.scheduleRender();
   }
 
+  let hasInitialViewportMount = false;
+
   function syncCanvasSize() {
     const rect = canvas.getBoundingClientRect();
+    const hasLayout = Number.isFinite(rect.width) && rect.width > 0 && Number.isFinite(rect.height) && rect.height > 0;
     const w = Math.max(1, Math.floor(rect.width || 512));
     const h = Math.max(1, Math.floor(rect.height || 512));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
       renderer.resizeViewport(w, h);
-      renderer.centerCanvas();
+      if (!hasInitialViewportMount) {
+        renderer.centerCanvas();
+      }
+    }
+    if (hasLayout) {
+      hasInitialViewportMount = true;
     }
     renderer.scheduleRender();
   }
@@ -1601,13 +1618,30 @@ function initEditorShell() {
     if (!snap || !Number.isInteger(snap.width) || !Number.isInteger(snap.height)) {
       return false;
     }
+    const dimCheck = validateCanvasDimensions(snap.width, snap.height, {
+      maxWidth: MAX_CANVAS_DIM,
+      maxHeight: MAX_CANVAS_DIM,
+    });
+    if (!dimCheck.ok) {
+      return false;
+    }
+    if (snap.width > state.maxCanvasWidth || snap.height > state.maxCanvasHeight) {
+      setCanvasDimensionLimits(
+        Math.max(state.maxCanvasWidth, snap.width),
+        Math.max(state.maxCanvasHeight, snap.height)
+      );
+    }
     if (snap.width !== renderer.canvasWidth || snap.height !== renderer.canvasHeight) {
-      timeline.resizeCanvas(snap.width, snap.height, { preservePixels: false });
-      renderer.resizeCanvas(snap.width, snap.height, { preservePixels: false, fit: true });
+      const limits = { maxWidth: state.maxCanvasWidth, maxHeight: state.maxCanvasHeight };
+      const tlRes = timeline.resizeCanvas(snap.width, snap.height, { ...limits, preservePixels: false });
+      const renRes = renderer.resizeCanvas(snap.width, snap.height, { ...limits, preservePixels: false, fit: true });
+      if (!tlRes.ok || !renRes.ok) {
+        return false;
+      }
       selection.resize(snap.width, snap.height);
       renderer.setSelectionMask(selection);
-      procgen.setDimensions(snap.width, snap.height);
-      exporter.setDimensions(snap.width, snap.height);
+      procgen.setDimensions(snap.width, snap.height, limits);
+      exporter.setDimensions(snap.width, snap.height, limits);
     }
     if (Array.isArray(snap.palette) && snap.palette.length > 0) {
       palette.replacePalette(snap.palette);
@@ -1980,56 +2014,115 @@ function initEditorShell() {
       }),
   });
 
+  function setCanvasDimensionLimits(maxWidth, maxHeight) {
+    const limits = normalizeCanvasLimits({ maxWidth, maxHeight });
+    state.maxCanvasWidth = limits.maxWidth;
+    state.maxCanvasHeight = limits.maxHeight;
+    renderer.setCanvasDimensionLimits(limits.maxWidth, limits.maxHeight);
+    timeline.setDimensionLimits(limits.maxWidth, limits.maxHeight);
+    procgen.setDimensionLimits(limits.maxWidth, limits.maxHeight);
+    exporter.setDimensionLimits(limits.maxWidth, limits.maxHeight);
+    syncCanvasSizeDialogInputs();
+    return limits;
+  }
+
   function resizeDocument(width, height, options = {}) {
-    const check = validateCanvasDimensions(width, height);
+    const opts = options && typeof options === "object" ? options : {};
+    const limits = {
+      maxWidth: opts.maxWidth ?? state.maxCanvasWidth,
+      maxHeight: opts.maxHeight ?? state.maxCanvasHeight,
+    };
+    const check = validateCanvasDimensions(width, height, limits);
     if (!check.ok) {
       return check;
     }
-    const mode = options && options.mode === "new" ? "new" : "resize";
+    const mode = opts.mode === "new" ? "new" : "resize";
     const preservePixels = mode !== "new";
     if (state.drawing) {
       endPointerGesture(null);
     }
 
-    const beforeState = captureDocumentSnapshot();
-    timeline.resizeCanvas(check.width, check.height, { preservePixels });
-    renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
+    let beforeState = null;
+    if (mode === "new") {
+      timeline.stop();
+      cancelPlaybackLoop();
+      state.layers = [
+        { id: 1, name: "Layer 1", visible: true, locked: false, opacity: 255, blendMode: "normal" },
+      ];
+      state.nextLayerId = 2;
+      state.activeLayerId = 1;
+      state.renamingLayerId = null;
+      state.lastSavePath = "project.opix";
+      timeline.resetDocument(check.width, check.height, { ...limits, layerIds: [1] });
+      history.clear();
+    } else {
+      beforeState = captureDocumentSnapshot();
+      timeline.resizeCanvas(check.width, check.height, { ...limits, preservePixels });
+    }
+
+    renderer.resizeCanvas(check.width, check.height, { ...limits, preservePixels: false, fit: true });
     selection.resize(check.width, check.height);
+    if (mode === "new") {
+      selection.clear();
+    }
     renderer.setSelectionMask(selection);
     renderer.setSelectionPreview(null);
     renderer.clearToolPreview();
-    procgen.setDimensions(check.width, check.height);
-    exporter.setDimensions(check.width, check.height);
+    procgen.setDimensions(check.width, check.height, limits);
+    exporter.setDimensions(check.width, check.height, limits);
     liveAgent.clearUndoHistory();
 
     state.revision += 1;
     if (procgenStatus) {
       procgenStatus.textContent = `${check.width}×${check.height} · ${procgen.state.clutBits}-bit`;
     }
+    if (mode === "new") {
+      renderLayers();
+      renderTimeline();
+    }
     compositeActiveFrameToCanvas();
     updateViewportHud();
 
-    const afterState = captureDocumentSnapshot();
-    if (!options.skipHistory) {
-      history.pushDocState({
-        actor: "human",
-        label: mode === "new" ? "new_canvas" : "resize_canvas",
-        beforeState,
-        afterState,
-      });
-    }
-    setDirty(mode !== "new");
-
-    if (state.connectionMode === "connected" && state.docId) {
-      enqueueDaemonRpc(() =>
-        callDaemonRpc("pixel.doc_resize", {
-          doc_id: state.docId,
-          width: check.width,
-          height: check.height,
-          preserve_pixels: preservePixels,
+    if (mode === "new") {
+      setDirty(false);
+    } else {
+      const afterState = captureDocumentSnapshot();
+      if (!opts.skipHistory) {
+        history.pushDocState({
           actor: "human",
-        })
-      );
+          label: "resize_canvas",
+          beforeState,
+          afterState,
+        });
+      }
+      setDirty(true);
+    }
+
+    if (state.connectionMode === "connected") {
+      if (mode === "new") {
+        enqueueDaemonRpc(async () => {
+          const created = await callDaemonRpc("pixel.doc_create", {
+            width: check.width,
+            height: check.height,
+            color_mode: "rgba32",
+            actor: "human",
+          });
+          if (created.ok && created.output?.doc_id) {
+            setActiveDocId(created.output.doc_id);
+          }
+          return created;
+        });
+      } else if (state.docId) {
+        enqueueDaemonRpc(() =>
+          callDaemonRpc("pixel.doc_resize", {
+            doc_id: state.docId,
+            width: check.width,
+            height: check.height,
+            preserve_pixels: preservePixels,
+            actor: "human",
+          })
+        );
+      }
     }
     return { ok: true, width: check.width, height: check.height, mode };
   }
@@ -2076,7 +2169,11 @@ function initEditorShell() {
       reportRpcError("open .opix", decoded.error);
       return decoded;
     }
-    restoreDocumentSnapshot(decoded.doc);
+    if (!restoreDocumentSnapshot(decoded.doc)) {
+      const err = `invalid .opix canvas dimensions (${decoded.doc.width}×${decoded.doc.height})`;
+      reportRpcError("open .opix", err);
+      return { ok: false, error: err };
+    }
     history.clear();
     liveAgent.clearUndoHistory();
     state.revision += 1;
@@ -2138,19 +2235,25 @@ function initEditorShell() {
       }
     }
 
-    restoreDocumentSnapshot({
-      width: w,
-      height: h,
-      palette: Array.isArray(out.palette) ? out.palette : palette.palette,
-      layers,
-      activeLayerId: layers[0].id,
-      nextLayerId: Math.max(...layers.map((l) => l.id)) + 1,
-      frames,
-      activeFrameIndex: 0,
-      tags: Array.isArray(out.tags) ? out.tags : [],
-      activeTag: null,
-      cels,
-    });
+    if (
+      !restoreDocumentSnapshot({
+        width: w,
+        height: h,
+        palette: Array.isArray(out.palette) ? out.palette : palette.palette,
+        layers,
+        activeLayerId: layers[0].id,
+        nextLayerId: Math.max(...layers.map((l) => l.id)) + 1,
+        frames,
+        activeFrameIndex: 0,
+        tags: Array.isArray(out.tags) ? out.tags : [],
+        activeTag: null,
+        cels,
+      })
+    ) {
+      const err = `failed to restore opened document dimensions (${w}×${h})`;
+      reportRpcError("pixel.doc_open", err);
+      return { ok: false, error: err };
+    }
     history.clear();
     liveAgent.clearUndoHistory();
     state.lastSavePath = path;
@@ -2180,6 +2283,9 @@ function initEditorShell() {
     }
     state.connectionMode = "connected";
     setActiveDocId(res.output.doc_id);
+    if (Number.isFinite(res.output.max_width) || Number.isFinite(res.output.max_height)) {
+      setCanvasDimensionLimits(res.output.max_width, res.output.max_height);
+    }
     clearRpcError();
     stream.connect();
     palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err));
@@ -2241,18 +2347,24 @@ function initEditorShell() {
     renderer.scheduleRender();
   });
 
-  document.getElementById("zoom-in-btn")?.addEventListener("click", () => {
-    renderer.setZoom(stepZoom(renderer.zoom, 1));
+  function zoomAtViewportCenter(delta) {
+    renderer.setZoom(
+      stepZoom(renderer.zoom, delta),
+      Math.floor(renderer.viewportWidth / 2),
+      Math.floor(renderer.viewportHeight / 2)
+    );
     updateViewportHud();
     renderer.scheduleRender();
+  }
+
+  document.getElementById("zoom-in-btn")?.addEventListener("click", () => {
+    zoomAtViewportCenter(1);
   });
   document.getElementById("zoom-out-btn")?.addEventListener("click", () => {
-    renderer.setZoom(stepZoom(renderer.zoom, -1));
-    updateViewportHud();
-    renderer.scheduleRender();
+    zoomAtViewportCenter(-1);
   });
   document.getElementById("zoom-fit-btn")?.addEventListener("click", () => {
-    renderer.fitAndCenter();
+    renderer.centerCanvas();
     updateViewportHud();
     renderer.scheduleRender();
   });
@@ -2677,9 +2789,13 @@ function initEditorShell() {
   // New / Resize Canvas dialog wiring
   function syncCanvasSizeDialogInputs() {
     if (canvasWidthInput instanceof HTMLInputElement) {
+      canvasWidthInput.min = String(MIN_CANVAS_DIM);
+      canvasWidthInput.max = String(state.maxCanvasWidth);
       canvasWidthInput.value = String(renderer.canvasWidth);
     }
     if (canvasHeightInput instanceof HTMLInputElement) {
+      canvasHeightInput.min = String(MIN_CANVAS_DIM);
+      canvasHeightInput.max = String(state.maxCanvasHeight);
       canvasHeightInput.value = String(renderer.canvasHeight);
     }
     if (canvasPresetSelect instanceof HTMLSelectElement) {
@@ -2689,7 +2805,7 @@ function initEditorShell() {
       canvasPresetSelect.value = matched ? matched.id : "custom";
     }
     if (canvasSizeStatus) {
-      canvasSizeStatus.textContent = `Current: ${renderer.canvasWidth}×${renderer.canvasHeight} · Valid: 1..2048`;
+      canvasSizeStatus.textContent = `Current: ${renderer.canvasWidth}×${renderer.canvasHeight} · Valid: ${MIN_CANVAS_DIM}..${state.maxCanvasWidth} × ${MIN_CANVAS_DIM}..${state.maxCanvasHeight}`;
       canvasSizeStatus.dataset.tone = "neutral";
     }
     syncCanvasModeButton();
@@ -3437,11 +3553,18 @@ function initEditorShell() {
   });
 
   canvas.addEventListener("pointerdown", (ev) => {
-    if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
+    if (ev.button === 1 || (ev.button === 0 && (state.activeTool === "pan" || state.spacePanHeld))) {
       canvas.setPointerCapture?.(ev.pointerId);
       state.panning = true;
       canvas.dataset.panning = "true";
-      state.lastPointer = { x: ev.clientX, y: ev.clientY };
+      state.lastPointer = {
+        x: Number.isFinite(ev.clientX) ? ev.clientX : 0,
+        y: Number.isFinite(ev.clientY) ? ev.clientY : 0,
+      };
+      renderer.resetPanRemainder();
+      if (state.spacePanHeld) {
+        state.spacePanDragged = true;
+      }
       return;
     }
     if (ev.button !== 0 && ev.button !== 2) {
@@ -3462,9 +3585,11 @@ function initEditorShell() {
 
   canvas.addEventListener("pointermove", (ev) => {
     if (state.panning && state.lastPointer) {
-      renderer.panBy(ev.clientX - state.lastPointer.x, ev.clientY - state.lastPointer.y);
-      state.lastPointer = { x: ev.clientX, y: ev.clientY };
-      renderer.scheduleRender();
+      if (Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+        renderer.panBy(ev.clientX - state.lastPointer.x, ev.clientY - state.lastPointer.y);
+        state.lastPointer = { x: ev.clientX, y: ev.clientY };
+        renderer.scheduleRender();
+      }
       return;
     }
     const pt = canvasPointFromEvent(ev);
@@ -3480,6 +3605,9 @@ function initEditorShell() {
   canvas.addEventListener("lostpointercapture", () => endPointerGesture(null));
 
   canvas.addEventListener("wheel", (ev) => {
+    if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) {
+      return;
+    }
     ev.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const delta = ev.deltaY < 0 ? 1 : -1;
@@ -3488,16 +3616,41 @@ function initEditorShell() {
     renderer.scheduleRender();
   }, { passive: false });
 
-  document.addEventListener("keydown", (ev) => {
-    const anyDialogOpen =
+  function isAnyDialogOpen() {
+    return (
       (exportDialog instanceof HTMLDialogElement && exportDialog.open) ||
       (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open) ||
       (timelineTagDialog instanceof HTMLDialogElement && timelineTagDialog.open) ||
-      (fileDialog instanceof HTMLDialogElement && fileDialog.open);
+      (fileDialog instanceof HTMLDialogElement && fileDialog.open)
+    );
+  }
+
+  function releaseSpacePan() {
+    if (!state.spacePanHeld) {
+      return;
+    }
+    const prevTool = state.spacePanPrevTool;
+    state.spacePanHeld = false;
+    state.spacePanDragged = false;
+    state.spacePanPrevTool = null;
+    if (state.panning) {
+      state.panning = false;
+      delete canvas.dataset.panning;
+      state.lastPointer = null;
+    }
+    if (typeof prevTool === "string" && prevTool) {
+      state.activeTool = prevTool;
+      renderTools();
+    }
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    const anyDialogOpen = isAnyDialogOpen();
 
     // Pillar 4/5 safety guarantee: Escape ALWAYS engages Instant Human Takeover Lock immediately,
     // even when focus is inside <input>, <select>, or <textarea>.
     if (ev.key === "Escape" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      releaseSpacePan();
       endPointerGesture(null);
       liveAgent.engageTakeover("escape_key");
       if (!anyDialogOpen) {
@@ -3573,6 +3726,9 @@ function initEditorShell() {
     const upper = ev.key.toUpperCase();
     const matched = TOOLS.find((t) => t.key === upper);
     if (matched) {
+      if (state.spacePanHeld) {
+        return;
+      }
       if (state.drawing) {
         endPointerGesture(null);
       }
@@ -3583,20 +3739,23 @@ function initEditorShell() {
     if (upper === "X") {
       palette.swapColors();
     } else if (ev.key === "=" || ev.key === "+") {
-      renderer.setZoom(stepZoom(renderer.zoom, 1));
-      updateViewportHud();
-      renderer.scheduleRender();
+      zoomAtViewportCenter(1);
     } else if (ev.key === "-") {
-      renderer.setZoom(stepZoom(renderer.zoom, -1));
-      updateViewportHud();
-      renderer.scheduleRender();
+      zoomAtViewportCenter(-1);
     } else if (upper === "T") {
       renderer.setTileWrap(!renderer.tileWrap);
       updateViewportHud();
       renderer.scheduleRender();
     } else if (ev.key === " " && !(ev.target instanceof HTMLButtonElement)) {
       ev.preventDefault();
-      togglePlayback();
+      if (ev.repeat || state.spacePanHeld || state.drawing || state.panning) {
+        return;
+      }
+      state.spacePanHeld = true;
+      state.spacePanDragged = false;
+      state.spacePanPrevTool = state.activeTool;
+      state.activeTool = "pan";
+      renderTools();
     } else if (ev.key === "ArrowLeft" || ev.key === ",") {
       ev.preventDefault();
       if (state.drawing) {
@@ -3613,6 +3772,18 @@ function initEditorShell() {
       refreshTimelinePlayhead();
     }
   });
+
+  document.addEventListener("keyup", (ev) => {
+    if (ev.key !== " " || !state.spacePanHeld) {
+      return;
+    }
+    const dragged = state.spacePanDragged;
+    releaseSpacePan();
+    if (!dragged && !isAnyDialogOpen()) {
+      togglePlayback();
+    }
+  });
+  window.addEventListener("blur", releaseSpacePan);
 
   if (typeof globalThis.ResizeObserver === "function") {
     const ro = new globalThis.ResizeObserver(() => syncCanvasSize());
@@ -3646,6 +3817,7 @@ function initEditorShell() {
     liveAgent,
     history,
     resizeDocument,
+    setCanvasDimensionLimits,
     undoUnified,
     redoUnified,
     saveProject,

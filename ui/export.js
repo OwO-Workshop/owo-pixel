@@ -3,7 +3,7 @@
 // Supports OwO Engine (64x64/128x128 4/8-bit CLUT), 16x16 OwO Spec Buddy, OwO Mux Ambient (160x18),
 // PNG/GIF/JSON sheets, .aseprite, and native .opix.
 
-import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+import { MIN_CANVAS_DIM, normalizeCanvasLimits, validateCanvasDimensions } from "./viewport.js";
 
 export const AMBIENT_DEFAULT_WIDTH = 160;
 export const AMBIENT_DEFAULT_HEIGHT = 18;
@@ -263,7 +263,10 @@ export function buildExportRequest(options) {
       params.format = preset.format;
     }
     if (opts.width !== undefined || opts.height !== undefined) {
-      const dim = validateCanvasDimensions(opts.width, opts.height);
+      const dim = validateCanvasDimensions(opts.width, opts.height, {
+        maxWidth: opts.maxWidth,
+        maxHeight: opts.maxHeight,
+      });
       if (!dim.ok) {
         return dim;
       }
@@ -489,18 +492,31 @@ export class ExportDialogController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
     this.docId = typeof opts.docId === "string" ? opts.docId : "doc-active";
+    const limits = normalizeCanvasLimits(opts);
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
     const rawW = Number.isFinite(opts.width) ? Math.trunc(opts.width) : 64;
     const rawH = Number.isFinite(opts.height) ? Math.trunc(opts.height) : 64;
-    this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
-    this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
+    this.width = Math.max(MIN_CANVAS_DIM, Math.min(this.maxWidth, rawW));
+    this.height = Math.max(MIN_CANVAS_DIM, Math.min(this.maxHeight, rawH));
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
     this.localExporter = typeof opts.localExporter === "function" ? opts.localExporter : null;
     this.inFlight = false;
   }
 
+  setDimensionLimits(maxWidth, maxHeight) {
+    const limits = normalizeCanvasLimits({ maxWidth, maxHeight });
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
+    return limits;
+  }
+
   /** Update active document dimensions targeted by non-square exports (fail closed). */
-  setDimensions(width, height) {
-    const check = validateCanvasDimensions(width, height);
+  setDimensions(width, height, limits = null) {
+    const check = validateCanvasDimensions(width, height, {
+      maxWidth: limits?.maxWidth ?? this.maxWidth,
+      maxHeight: limits?.maxHeight ?? this.maxHeight,
+    });
     if (!check.ok) {
       return check;
     }
@@ -513,7 +529,14 @@ export class ExportDialogController {
     if (this.inFlight) {
       return { ok: false, busy: true, error: "export already in progress" };
     }
-    const req = buildExportRequest({ docId: this.docId, width: this.width, height: this.height, ...options });
+    const req = buildExportRequest({
+      docId: this.docId,
+      width: this.width,
+      height: this.height,
+      maxWidth: this.maxWidth,
+      maxHeight: this.maxHeight,
+      ...options,
+    });
     if (!req.ok) {
       return req;
     }
