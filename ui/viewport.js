@@ -187,6 +187,7 @@ export class Canvas2DRenderer {
 
     this.framebuffer = new Uint8ClampedArray(this.canvasWidth * this.canvasHeight * 4);
     this.onionOverlays = [];
+    this.agentOverlay = null;
     this.pendingDirtyCount = 0;
     this._rafScheduled = false;
     this._stagingCanvas = null;
@@ -288,6 +289,18 @@ export class Canvas2DRenderer {
         alpha: typeof o.alpha === "number" && Number.isFinite(o.alpha) ? Math.max(0.05, Math.min(1, o.alpha)) : 0.35,
         role: o.role === "next" ? "next" : "prev",
       }));
+  }
+
+  /** Set optional live-watchable agent overlay ({ cursor, pulses }) drawn above the canvas. */
+  setAgentOverlay(overlay) {
+    if (!overlay || typeof overlay !== "object") {
+      this.agentOverlay = null;
+      return;
+    }
+    this.agentOverlay = {
+      cursor: overlay.cursor && typeof overlay.cursor === "object" ? overlay.cursor : null,
+      pulses: Array.isArray(overlay.pulses) ? overlay.pulses : [],
+    };
   }
 
   setPixel(x, y, rgba) {
@@ -397,7 +410,90 @@ export class Canvas2DRenderer {
     }
     ctx.restore();
 
+    if (this.agentOverlay) {
+      this._drawAgentOverlay(ctx);
+    }
+
     this.pendingDirtyCount = 0;
+  }
+
+  _drawAgentOverlay(ctx) {
+    const { pulses, cursor } = this.agentOverlay;
+    const z = this.zoom;
+
+    // 1. Subtle OwO Brass dirty-rect pulses
+    if (Array.isArray(pulses) && pulses.length > 0) {
+      ctx.save();
+      for (const pulse of pulses) {
+        const clamped = clampDirtyRect(pulse?.rect, this.canvasWidth, this.canvasHeight);
+        const alpha = typeof pulse?.alpha === "number" && Number.isFinite(pulse.alpha) ? pulse.alpha : 0;
+        if (!clamped || alpha <= 0) {
+          continue;
+        }
+        const sx = this.panX + clamped.x * z;
+        const sy = this.panY + clamped.y * z;
+        const sw = clamped.w * z;
+        const sh = clamped.h * z;
+        ctx.fillStyle = `rgba(200, 168, 107, ${(alpha * 0.35).toFixed(3)})`;
+        ctx.fillRect(sx, sy, sw, sh);
+        if (typeof ctx.strokeRect === "function") {
+          ctx.strokeStyle = `rgba(222, 192, 132, ${Math.min(1, alpha).toFixed(3)})`;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(1, sw - 1), Math.max(1, sh - 1));
+        }
+      }
+      ctx.restore();
+    }
+
+    // 2. Animated agent cursor badge (tool icon, active color swatch, session ID)
+    if (cursor && Number.isFinite(cursor.x) && Number.isFinite(cursor.y)) {
+      const cx = this.panX + Math.trunc(cursor.x) * z;
+      const cy = this.panY + Math.trunc(cursor.y) * z;
+      const glyph = typeof cursor.toolGlyph === "string" ? cursor.toolGlyph : "✎";
+      const sessionId = typeof cursor.sessionId === "string" ? cursor.sessionId.slice(0, 18) : "agent";
+      const colorHex = typeof cursor.colorHex === "string" ? cursor.colorHex : "#C8A86B";
+      const label = `${glyph} ${sessionId}`;
+
+      ctx.save();
+      // Target pixel reticle
+      if (typeof ctx.strokeRect === "function") {
+        ctx.strokeStyle = "#DEC084";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx + 0.5, cy + 0.5, Math.max(4, z - 1), Math.max(4, z - 1));
+      }
+
+      // Floating badge pill anchored to cursor
+      const badgeH = 20;
+      const textW = typeof ctx.measureText === "function" ? Math.ceil(ctx.measureText(label).width) : label.length * 7;
+      const badgeW = 24 + textW + 10;
+      const bx = Math.max(4, Math.min(this.viewportWidth - badgeW - 4, cx + z + 4));
+      const by = Math.max(4, Math.min(this.viewportHeight - badgeH - 4, cy - badgeH - 2));
+
+      ctx.fillStyle = "rgba(22, 24, 30, 0.92)";
+      ctx.fillRect(bx, by, badgeW, badgeH);
+      if (typeof ctx.strokeRect === "function") {
+        ctx.strokeStyle = "#C8A86B";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 0.5, by + 0.5, badgeW - 1, badgeH - 1);
+      }
+
+      // Active color swatch chip inside badge
+      ctx.fillStyle = colorHex;
+      ctx.fillRect(bx + 5, by + 5, 10, 10);
+      if (typeof ctx.strokeRect === "function") {
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 5.5, by + 5.5, 9, 9);
+      }
+
+      if (typeof ctx.fillText === "function") {
+        ctx.fillStyle = "#ECEAE4";
+        ctx.font = "11px monospace";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, bx + 20, by + 10);
+      }
+      ctx.restore();
+    }
   }
 
   _drawCheckerboard(ctx, originX, originY, drawW, drawH) {

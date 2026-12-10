@@ -57,6 +57,13 @@
     </aside>
 
     <main class="pixel-stage-shell">
+      <div id="takeover-banner" class="pixel-takeover-banner" role="alert" hidden>
+        <span id="takeover-banner-text" class="owo-mono">Human Takeover Active · Agent writes blocked</span>
+        <div class="pixel-inline-row">
+          <button id="agent-undo-btn" type="button" class="owo-btn pixel-btn-sm">Undo Agent (⌘Z)</button>
+          <button id="takeover-release-btn" type="button" class="owo-btn pixel-btn-sm pixel-btn-active">Release Lock</button>
+        </div>
+      </div>
       <section class="pixel-stage" aria-label="Canvas2D Viewport">
         <canvas id="pixel-canvas" width="512" height="512" aria-label="OwO Pixel Canvas2D viewport"></canvas>
       </section>
@@ -128,6 +135,16 @@
           <button id="procgen-preview-btn" type="button" class="owo-btn pixel-btn-sm">Preview</button>
           <button id="procgen-apply-btn" type="button" class="owo-btn pixel-btn-sm">Apply to Cel</button>
         </div>
+      </section>
+
+      <section id="agent-feed-dock" class="pixel-panel" aria-label="Live agent action feed">
+        <div class="pixel-dock-header">
+          <button id="agent-feed-toggle" type="button" class="pixel-feed-toggle" aria-expanded="true" aria-controls="agent-feed-list">
+            <h2>Live Feed</h2>
+          </button>
+          <span id="agent-feed-count" class="owo-mono owo-muted">0 ops</span>
+        </div>
+        <ul id="agent-feed-list" class="pixel-feed-list owo-mono" aria-live="polite"></ul>
       </section>
     </aside>
 
