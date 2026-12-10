@@ -171,10 +171,29 @@ fn parse_subcommand_flags(
                 map.insert(key, Value::from(n));
                 i += 2;
             }
-            "--width" | "--height" | "--w" | "--h" | "--layer-id" | "--frame-id"
-            | "--frame-index" | "--index" | "--duration-ms" | "--opacity" | "--seed" | "--fps"
-            | "--from-frame" | "--to-frame" | "--clut-bits" | "--tolerance" | "--connectivity"
-            | "--dither-density" | "--secondary-index" | "--parent-id" => {
+            "--width"
+            | "--height"
+            | "--w"
+            | "--h"
+            | "--layer-id"
+            | "--frame-id"
+            | "--frame-index"
+            | "--index"
+            | "--duration-ms"
+            | "--opacity"
+            | "--seed"
+            | "--fps"
+            | "--from-frame"
+            | "--to-frame"
+            | "--clut-bits"
+            | "--tolerance"
+            | "--connectivity"
+            | "--dither-density"
+            | "--secondary-index"
+            | "--parent-id"
+            | "--max-opaque-colors"
+            | "--poses"
+            | "--frames-per-pose" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))
@@ -184,7 +203,7 @@ fn parse_subcommand_flags(
                 i += 2;
             }
             "--visible" | "--locked" | "--loop" | "--gif-preview" | "--wrap" | "--tile-wrap"
-            | "--contiguous" => {
+            | "--contiguous" | "--emit-clut-json" => {
                 let raw = next_val(i, flag)?;
                 let b: bool = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be 'true' or 'false'"))

@@ -11,8 +11,13 @@ use owo_pixel_core::{
     Rgba8, Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
 };
 use owo_pixel_io::{
-    OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
-    encode_frame_png, export_owo_mux_ambient_atomic, export_png_atomic, save_opix_atomic,
+    AsepriteJsonOptions, ClutExportOptions, GifExportOptions, GifLoopCount,
+    OWO_BUDDY_FRAMES_PER_POSE, OWO_BUDDY_LOGICAL_SIZE, OWO_BUDDY_MAX_COLORS_PER_FRAME,
+    OWO_BUDDY_POSE_COUNT, OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoBuddyOptions,
+    OwoMuxAmbientOptions, SpriteSheetLayout, encode_document, encode_frame_png,
+    encode_owo_engine_clut, export_aseprite_spritesheet_atomic, export_gif_atomic,
+    export_owo_buddy_atomic, export_owo_engine_clut_atomic, export_owo_mux_ambient_atomic,
+    export_png_atomic, export_spritesheet_png_atomic, save_aseprite_atomic, save_opix_atomic,
     write_atomic,
 };
 use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset};
@@ -1328,7 +1333,133 @@ impl PixelEngine {
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let raw_path = req_str(args, "path")?;
-        let format = args.get("format").and_then(Value::as_str).unwrap_or("opix");
+
+        let preset = match args.get("preset") {
+            None => None,
+            Some(Value::String(s)) => match s.as_str() {
+                "opix" | "owo_engine_clut" | "owo_buddy" | "sprite_sheet" | "aseprite"
+                | "owo_mux_ambient" => Some(s.as_str()),
+                other => {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "unknown export preset '{other}' (expected 'opix', 'owo_engine_clut', 'owo_buddy', 'sprite_sheet', 'aseprite', or 'owo_mux_ambient')"
+                    )));
+                }
+            },
+            Some(_) => {
+                return Err(DaemonError::InvalidParams("preset must be a string".into()));
+            }
+        };
+
+        let default_format = match preset {
+            Some("opix") | None => "opix",
+            Some("owo_engine_clut" | "owo_buddy" | "sprite_sheet") => "png",
+            Some("aseprite") => "aseprite",
+            Some("owo_mux_ambient") => "owo_mux_ambient",
+            _ => unreachable!(),
+        };
+        let format = match args.get("format") {
+            None => default_format,
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(DaemonError::InvalidParams("format must be a string".into()));
+            }
+        };
+
+        // Fail closed on conflicting preset + format combinations.
+        if let Some(p) = preset {
+            let valid = if p == "sprite_sheet" {
+                matches!(format, "png" | "gif" | "json")
+            } else {
+                format == default_format
+            };
+            if !valid {
+                let expected = if p == "sprite_sheet" {
+                    "'png', 'gif', or 'json'"
+                } else {
+                    default_format
+                };
+                return Err(DaemonError::InvalidParams(format!(
+                    "preset '{p}' requires format {expected}, got '{format}'"
+                )));
+            }
+        }
+
+        let req_width = optional_export_dim(args, "width")?;
+        let req_height = optional_export_dim(args, "height")?;
+        let clut_bits = match args.get("clut_bits") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(4) => Some(4u8),
+                Some(8) => Some(8u8),
+                _ => {
+                    return Err(DaemonError::InvalidParams(
+                        "clut_bits must be 4 or 8".into(),
+                    ));
+                }
+            },
+        };
+        if clut_bits.is_some() && preset != Some("owo_engine_clut") {
+            return Err(DaemonError::InvalidParams(
+                "clut_bits is only valid for preset 'owo_engine_clut'".into(),
+            ));
+        }
+        let emit_clut_json = match args.get("emit_clut_json") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(DaemonError::InvalidParams(
+                    "emit_clut_json must be a boolean".into(),
+                ));
+            }
+        };
+        if args.contains_key("emit_clut_json") && preset != Some("owo_engine_clut") {
+            return Err(DaemonError::InvalidParams(
+                "emit_clut_json is only valid for preset 'owo_engine_clut'".into(),
+            ));
+        }
+        for (key, expected) in [
+            ("max_opaque_colors", OWO_BUDDY_MAX_COLORS_PER_FRAME as u64),
+            ("poses", OWO_BUDDY_POSE_COUNT as u64),
+            ("frames_per_pose", OWO_BUDDY_FRAMES_PER_POSE as u64),
+        ] {
+            if let Some(val) = args.get(key) {
+                if preset != Some("owo_buddy") {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "{key} is only valid for preset 'owo_buddy'"
+                    )));
+                }
+                let n = val.as_u64().ok_or_else(|| {
+                    DaemonError::InvalidParams(format!("{key} must be a positive integer"))
+                })?;
+                if n != expected {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "owo_buddy requires {key} = {expected}, got {n}"
+                    )));
+                }
+            }
+        }
+        let frame_index = req_u32_default(args, "frame_index", 0)? as usize;
+        let tag_name = match args.get("tag") {
+            None => None,
+            Some(Value::String(s)) => {
+                if s.is_empty() || s.len() > 64 {
+                    return Err(DaemonError::InvalidParams(
+                        "tag must be 1..=64 characters".into(),
+                    ));
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(DaemonError::InvalidParams("tag must be a string".into()));
+            }
+        };
+        let loop_animation = match args.get("loop") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(DaemonError::InvalidParams("loop must be a boolean".into()));
+            }
+        };
 
         let (confined_root, resolved) =
             resolve_workspace_path(&self.allowed_roots, Path::new(raw_path))?;
@@ -1346,23 +1477,301 @@ impl PixelEngine {
                 )?;
                 json!({
                     "doc_id": doc_id,
+                    "preset": preset.unwrap_or("opix"),
                     "format": format,
                     "path": resolved.to_string_lossy(),
                     "revision": revision,
                 })
             }
-            "png" => {
-                if doc.frames().is_empty() {
-                    return Err(DaemonError::InvalidParams("document has no frames".into()));
-                }
-                export_png_atomic(&resolved, doc, 0, Some(&confined_root))?;
+            "aseprite" => {
+                save_aseprite_atomic(&resolved, doc, Some(&confined_root))?;
                 json!({
                     "doc_id": doc_id,
+                    "preset": preset.unwrap_or("aseprite"),
                     "format": format,
                     "path": resolved.to_string_lossy(),
+                    "frame_count": doc.frames().len(),
                     "revision": revision,
                 })
             }
+            "gif" => {
+                let options = GifExportOptions {
+                    tag_name: tag_name.clone(),
+                    loop_count: if loop_animation {
+                        GifLoopCount::Infinite
+                    } else {
+                        GifLoopCount::Once
+                    },
+                };
+                export_gif_atomic(&resolved, doc, &options, Some(&confined_root))?;
+                json!({
+                    "doc_id": doc_id,
+                    "preset": preset.unwrap_or("sprite_sheet"),
+                    "format": format,
+                    "path": resolved.to_string_lossy(),
+                    "tag": tag_name,
+                    "loop": loop_animation,
+                    "revision": revision,
+                })
+            }
+            "json" => {
+                let ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if ext.as_deref() != Some("json") {
+                    return Err(DaemonError::InvalidParams(
+                        "json spritesheet export path must end with '.json'".into(),
+                    ));
+                }
+                let png_path = resolved.with_extension("png");
+                let image_name = png_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(DaemonError::PathRejected {
+                        reason: "missing_sheet_png_file_name",
+                    })?
+                    .to_owned();
+                let sheet_name = resolved
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sprite")
+                    .to_owned();
+                let options = AsepriteJsonOptions {
+                    image_name,
+                    sheet_name,
+                    layout: SpriteSheetLayout::HorizontalStrip,
+                    slices: Vec::new(),
+                };
+                let subset = match &tag_name {
+                    Some(t) => Some(subset_doc_for_tag(doc, t)?),
+                    None => None,
+                };
+                let export_doc = subset.as_ref().unwrap_or(doc);
+                let geom = export_aseprite_spritesheet_atomic(
+                    &png_path,
+                    &resolved,
+                    export_doc,
+                    &options,
+                    Some(&confined_root),
+                )?;
+                json!({
+                    "doc_id": doc_id,
+                    "preset": preset.unwrap_or("sprite_sheet"),
+                    "format": format,
+                    "path": resolved.to_string_lossy(),
+                    "sheet_png_path": png_path.to_string_lossy(),
+                    "sheet_width": geom.sheet_width,
+                    "sheet_height": geom.sheet_height,
+                    "frame_count": geom.frames.len(),
+                    "tag": tag_name,
+                    "revision": revision,
+                })
+            }
+            "png" => match preset {
+                Some("owo_engine_clut") => {
+                    if let Some(w) = req_width
+                        && (w != 64 && w != 128 || w != doc.size().width())
+                    {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "owo_engine_clut width {w} must be 64 or 128 and match document width {}",
+                            doc.size().width()
+                        )));
+                    }
+                    if let Some(h) = req_height
+                        && (h != 64 && h != 128 || h != doc.size().height())
+                    {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "owo_engine_clut height {h} must be 64 or 128 and match document height {}",
+                            doc.size().height()
+                        )));
+                    }
+                    if let Some(bits) = clut_bits {
+                        let expected_mode = if bits == 4 {
+                            ColorMode::Indexed4
+                        } else {
+                            ColorMode::Indexed8
+                        };
+                        if doc.color_mode() != expected_mode {
+                            return Err(DaemonError::InvalidParams(format!(
+                                "clut_bits {bits} requires color_mode '{}', document is '{}'",
+                                format_color_mode(expected_mode),
+                                format_color_mode(doc.color_mode())
+                            )));
+                        }
+                    }
+                    let texture_filename = resolved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or(DaemonError::PathRejected {
+                            reason: "missing_texture_file_name",
+                        })?
+                        .to_owned();
+                    let options = ClutExportOptions {
+                        frame_index,
+                        texture_filename,
+                        // pixel.doc_create does not expose wrap_x/wrap_y flags; enforce all
+                        // 64/128 POT, Indexed4/8, and palette-exact CLUT invariants directly.
+                        require_toroidal_wrap: false,
+                    };
+                    if emit_clut_json {
+                        let ext = resolved
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase);
+                        if ext.as_deref() != Some("png") {
+                            return Err(DaemonError::InvalidParams(
+                                "owo_engine_clut export path must end with '.png'".into(),
+                            ));
+                        }
+                        let json_path = resolved.with_extension("json");
+                        let lut_path = resolved.with_extension("lut.bin");
+                        let out = export_owo_engine_clut_atomic(
+                            &resolved,
+                            &json_path,
+                            &lut_path,
+                            doc,
+                            &options,
+                            Some(&confined_root),
+                        )?;
+                        json!({
+                            "doc_id": doc_id,
+                            "preset": "owo_engine_clut",
+                            "format": "png",
+                            "path": resolved.to_string_lossy(),
+                            "clut_json_path": json_path.to_string_lossy(),
+                            "palette_lut_path": lut_path.to_string_lossy(),
+                            "width": out.width,
+                            "height": out.height,
+                            "clut_bits": out.bit_depth,
+                            "emit_clut_json": true,
+                            "revision": revision,
+                        })
+                    } else {
+                        let out = encode_owo_engine_clut(doc, &options)?;
+                        write_atomic(&resolved, &out.texture_png, Some(&confined_root))?;
+                        json!({
+                            "doc_id": doc_id,
+                            "preset": "owo_engine_clut",
+                            "format": "png",
+                            "path": resolved.to_string_lossy(),
+                            "width": out.width,
+                            "height": out.height,
+                            "clut_bits": out.bit_depth,
+                            "emit_clut_json": false,
+                            "revision": revision,
+                        })
+                    }
+                }
+                Some("owo_buddy") => {
+                    if let Some(w) = req_width
+                        && w != OWO_BUDDY_LOGICAL_SIZE
+                    {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "owo_buddy requires width = {OWO_BUDDY_LOGICAL_SIZE}, got {w}"
+                        )));
+                    }
+                    if let Some(h) = req_height
+                        && h != OWO_BUDDY_LOGICAL_SIZE
+                    {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "owo_buddy requires height = {OWO_BUDDY_LOGICAL_SIZE}, got {h}"
+                        )));
+                    }
+                    let ext = resolved
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase);
+                    if ext.as_deref() != Some("png") {
+                        return Err(DaemonError::InvalidParams(
+                            "owo_buddy export path must end with '.png'".into(),
+                        ));
+                    }
+                    let json_path = resolved.with_extension("json");
+                    let strip_path = resolved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or(DaemonError::PathRejected {
+                            reason: "missing_buddy_strip_file_name",
+                        })?
+                        .to_owned();
+                    let default_slug = resolved
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom_buddy")
+                        .to_ascii_lowercase();
+                    let slug = match args.get("id") {
+                        None => default_slug,
+                        Some(Value::String(s)) => s.clone(),
+                        Some(_) => {
+                            return Err(DaemonError::InvalidParams("id must be a string".into()));
+                        }
+                    };
+                    let label = optional_bounded_str(args, "label", &slug)?;
+                    let options = OwoBuddyOptions {
+                        slug,
+                        label,
+                        strip_path,
+                        ..OwoBuddyOptions::default()
+                    };
+                    let validation = export_owo_buddy_atomic(
+                        &resolved,
+                        &json_path,
+                        doc,
+                        &options,
+                        Some(&confined_root),
+                    )?;
+                    json!({
+                        "doc_id": doc_id,
+                        "preset": "owo_buddy",
+                        "format": "png",
+                        "path": resolved.to_string_lossy(),
+                        "manifest_path": json_path.to_string_lossy(),
+                        "frame_count": validation.frame_count,
+                        "signature_hex": validation.signature_hex,
+                        "accent_hex": validation.accent_hex,
+                        "revision": revision,
+                    })
+                }
+                Some("sprite_sheet") => {
+                    let subset = match &tag_name {
+                        Some(t) => Some(subset_doc_for_tag(doc, t)?),
+                        None => None,
+                    };
+                    let export_doc = subset.as_ref().unwrap_or(doc);
+                    let geom = export_spritesheet_png_atomic(
+                        &resolved,
+                        export_doc,
+                        SpriteSheetLayout::HorizontalStrip,
+                        Some(&confined_root),
+                    )?;
+                    json!({
+                        "doc_id": doc_id,
+                        "preset": "sprite_sheet",
+                        "format": "png",
+                        "path": resolved.to_string_lossy(),
+                        "sheet_width": geom.sheet_width,
+                        "sheet_height": geom.sheet_height,
+                        "frame_count": geom.frames.len(),
+                        "tag": tag_name,
+                        "revision": revision,
+                    })
+                }
+                None => {
+                    if doc.frames().is_empty() {
+                        return Err(DaemonError::InvalidParams("document has no frames".into()));
+                    }
+                    export_png_atomic(&resolved, doc, frame_index, Some(&confined_root))?;
+                    json!({
+                        "doc_id": doc_id,
+                        "format": format,
+                        "path": resolved.to_string_lossy(),
+                        "frame_index": frame_index,
+                        "revision": revision,
+                    })
+                }
+                _ => unreachable!(),
+            },
             "owo_mux_ambient" => {
                 let ext = resolved
                     .extension()
@@ -1406,20 +1815,6 @@ impl PixelEngine {
                 };
                 let label = optional_bounded_str(args, "label", &id)?;
                 let fps = req_u32_default(args, "fps", OWO_MUX_AMBIENT_DEFAULT_FPS)?;
-                let tag_name = match args.get("tag") {
-                    None => None,
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(_) => {
-                        return Err(DaemonError::InvalidParams("tag must be a string".into()));
-                    }
-                };
-                let loop_animation = match args.get("loop") {
-                    None => true,
-                    Some(Value::Bool(b)) => *b,
-                    Some(_) => {
-                        return Err(DaemonError::InvalidParams("loop must be a boolean".into()));
-                    }
-                };
                 let include_gif_preview = match args.get("gif_preview") {
                     None => false,
                     Some(Value::Bool(b)) => *b,
@@ -1480,7 +1875,7 @@ impl PixelEngine {
             }
             other => {
                 return Err(DaemonError::InvalidParams(format!(
-                    "unsupported export format '{other}' (expected 'opix', 'png', or 'owo_mux_ambient')"
+                    "unsupported export format '{other}' (expected 'opix', 'png', 'gif', 'json', 'aseprite', or 'owo_mux_ambient')"
                 )));
             }
         };
@@ -2579,4 +2974,111 @@ fn clip_buffer_to_selection(
         }
     }
     Ok(generated)
+}
+
+fn optional_export_dim(args: &Map<String, Value>, key: &str) -> Result<Option<u16>, DaemonError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| (1..=MAX_CANVAS_DIM).contains(&n))
+                .ok_or_else(|| {
+                    DaemonError::InvalidParams(format!(
+                        "{key} must be an integer in 1..={MAX_CANVAS_DIM}"
+                    ))
+                })?;
+            Ok(Some(n))
+        }
+    }
+}
+
+/// Build a deterministic subset `Document` containing the frames selected by animation `tag_name`
+/// (preserving color mode, palette, layer tree properties, cels, and frame durations).
+fn subset_doc_for_tag(doc: &Document, tag_name: &str) -> Result<Document, DaemonError> {
+    let tag = doc.tag(tag_name).ok_or_else(|| {
+        DaemonError::InvalidParams(format!("animation tag '{tag_name}' not found"))
+    })?;
+    let seq = tag.frame_sequence();
+    if seq.is_empty() {
+        return Err(DaemonError::InvalidParams(format!(
+            "animation tag '{tag_name}' resolves to zero frames"
+        )));
+    }
+
+    let mut sub = Document::new(doc.size(), doc.color_mode())?;
+    sub.set_palette(doc.palette().clone())?;
+    sub.set_wrap(doc.wrap_x(), doc.wrap_y());
+
+    // Mirror the full layer tree (preserving Group visibility, opacity, blend_mode, and hierarchy).
+    let mut image_layer_map: Vec<(LayerId, LayerId)> = Vec::new();
+    let placeholder_lid = sub.root_layers()[0];
+    mirror_layer_tree(doc, doc.root_layers(), None, &mut sub, &mut image_layer_map)?;
+    if !image_layer_map.is_empty() {
+        sub.remove_layer(placeholder_lid)?;
+    }
+
+    // Create frames matching the expanded tag playback sequence and copy cels.
+    for (out_idx, &src_frame_idx) in seq.iter().enumerate() {
+        let src_frame = doc.frames().get(src_frame_idx).ok_or_else(|| {
+            DaemonError::InvalidParams(format!(
+                "animation tag '{tag_name}' frame index {src_frame_idx} out of bounds"
+            ))
+        })?;
+        let dst_fid = if out_idx == 0 {
+            sub.set_frame_duration(0, src_frame.duration_ms)?;
+            sub.frame_id(0)?
+        } else {
+            sub.add_frame(src_frame.duration_ms)?
+        };
+        let src_fid = src_frame.id;
+        for &(src_lid, dst_lid) in &image_layer_map {
+            if let Some(cel) = doc.cel(src_lid, src_fid)
+                && let Some(buf) = doc.cel_buffer(cel.data_id)
+            {
+                sub.put_cel(dst_lid, dst_fid, cel.x, cel.y, buf.clone())?;
+                sub.set_cel_opacity(dst_lid, dst_fid, cel.opacity)?;
+            }
+        }
+    }
+    // `seq` already expanded Reverse/PingPong order, so record Forward to avoid double-applying it.
+    sub.add_tag(
+        tag.name.clone(),
+        0,
+        seq.len().saturating_sub(1),
+        TagDirection::Forward,
+    )?;
+    Ok(sub)
+}
+
+fn mirror_layer_tree(
+    src_doc: &Document,
+    roots: &[LayerId],
+    dst_parent: Option<LayerId>,
+    dst_doc: &mut Document,
+    image_layer_map: &mut Vec<(LayerId, LayerId)>,
+) -> Result<(), DaemonError> {
+    for &src_lid in roots {
+        let Some(src_layer) = src_doc.layer(src_lid) else {
+            continue;
+        };
+        let dst_lid = dst_doc.add_layer(src_layer.name(), src_layer.kind(), dst_parent)?;
+        dst_doc.set_layer_visible(dst_lid, src_layer.visible())?;
+        dst_doc.set_layer_opacity(dst_lid, src_layer.opacity())?;
+        dst_doc.set_layer_blend_mode(dst_lid, src_layer.blend_mode())?;
+        if src_layer.kind() == LayerKind::Image {
+            image_layer_map.push((src_lid, dst_lid));
+        }
+        if !src_layer.children().is_empty() {
+            mirror_layer_tree(
+                src_doc,
+                src_layer.children(),
+                Some(dst_lid),
+                dst_doc,
+                image_layer_map,
+            )?;
+        }
+    }
+    Ok(())
 }
