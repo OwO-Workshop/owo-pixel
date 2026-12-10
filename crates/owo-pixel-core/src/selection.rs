@@ -391,10 +391,60 @@ impl SelectionMask {
         contiguous: bool,
         tolerance: u8,
     ) -> Result<Self, CoreError> {
-        let target = doc.get_pixel(layer_id, frame_id, seed_x, seed_y)?;
+        Self::from_magic_wand_with_wrap(
+            doc,
+            layer_id,
+            frame_id,
+            seed_x,
+            seed_y,
+            connectivity,
+            contiguous,
+            tolerance,
+            doc.wrap_x(),
+            doc.wrap_y(),
+        )
+    }
+
+    /// Build a 1-bit selection mask via iterative magic-wand matching with explicit wrap overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_magic_wand_with_wrap(
+        doc: &Document,
+        layer_id: LayerId,
+        frame_id: FrameId,
+        seed_x: i32,
+        seed_y: i32,
+        connectivity: Connectivity,
+        contiguous: bool,
+        tolerance: u8,
+        wrap_x: bool,
+        wrap_y: bool,
+    ) -> Result<Self, CoreError> {
         let size = doc.size();
         let w = size.width();
         let h = size.height();
+        let wi = i32::from(w);
+        let hi = i32::from(h);
+        let start_x = if wrap_x {
+            seed_x.rem_euclid(wi) as u16
+        } else if seed_x >= 0 && seed_x < wi {
+            seed_x as u16
+        } else {
+            return Err(CoreError::OutOfBounds {
+                x: seed_x,
+                y: seed_y,
+            });
+        };
+        let start_y = if wrap_y {
+            seed_y.rem_euclid(hi) as u16
+        } else if seed_y >= 0 && seed_y < hi {
+            seed_y as u16
+        } else {
+            return Err(CoreError::OutOfBounds {
+                x: seed_x,
+                y: seed_y,
+            });
+        };
+        let target = doc.get_pixel(layer_id, frame_id, i32::from(start_x), i32::from(start_y))?;
         let mut mask = Self::new_empty(size);
 
         if !contiguous {
@@ -408,8 +458,6 @@ impl SelectionMask {
             }
             return Ok(mask);
         }
-
-        let (start_x, start_y) = doc.resolve_canvas_point(i64::from(seed_x), i64::from(seed_y))?;
 
         let mut visited = Self::new_empty(size);
         let mut stack: Vec<(u16, u16)> = Vec::new();
@@ -429,11 +477,6 @@ impl SelectionMask {
                 (-1, -1),
             ],
         };
-
-        let wrap_x = doc.wrap_x();
-        let wrap_y = doc.wrap_y();
-        let wi = i32::from(w);
-        let hi = i32::from(h);
 
         while let Some((cx, cy)) = stack.pop() {
             let px = doc.get_pixel(layer_id, frame_id, i32::from(cx), i32::from(cy))?;
