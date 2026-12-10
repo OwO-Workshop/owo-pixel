@@ -36,10 +36,29 @@ fn temp_test_dir(tag: &str) -> PathBuf {
 fn parity_table_bijection_and_cli_mcp_schema_verification() {
     verify_parity_invariants().expect("parity table invariants must hold");
 
-    let expected_read_only = ["inspect", "read_region", "list_presets", "render_preview"];
+    let expected_read_only = [
+        "inspect",
+        "doc_list",
+        "read_region",
+        "list_presets",
+        "render_preview",
+        "layer_list",
+        "palette_get",
+        "history_list",
+        "lock_status",
+        "approval_list",
+    ];
     let expected_write = [
         "new",
+        "open",
+        "save",
+        "resize",
+        "close",
+        "set_wrap",
         "draw",
+        "draw_tool",
+        "cel_op",
+        "transform_cel",
         "selection_op",
         "layer_op",
         "timeline_op",

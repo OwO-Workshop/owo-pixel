@@ -281,11 +281,21 @@ impl McpServer {
         match dispatch_res {
             Ok(output) => {
                 let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_owned());
+                let mut content = vec![json!({ "type": "text", "text": text })];
+                if spec.id == "render_preview"
+                    && let Some(b64) = output.get("png_base64").and_then(Value::as_str)
+                {
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png",
+                    }));
+                }
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": text }],
+                        "content": content,
                         "structuredContent": output,
                         "isError": false,
                     }

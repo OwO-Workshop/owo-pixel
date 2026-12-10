@@ -137,7 +137,14 @@ fn all_read_only_and_workspace_write_tools_work_end_to_end_via_cli_and_mcp() {
     let ro_list = mcp_ro
         .handle_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
         .expect("ro tools/list");
-    assert_eq!(ro_list["result"]["tools"].as_array().map(Vec::len), Some(4));
+    let expected_ro = owo_pixeld::parity::PARITY_TOOLS
+        .iter()
+        .filter(|t| t.tier == owo_pixeld::parity::ToolTier::ReadOnly)
+        .count();
+    assert_eq!(
+        ro_list["result"]["tools"].as_array().map(Vec::len),
+        Some(expected_ro)
+    );
 
     let allow_list = mcp_allow
         .handle_value(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
@@ -628,7 +635,7 @@ fn default_open_executes_all_tools_and_out_of_box_export_without_approvals_while
     let daemon = LiveDaemon::start("open");
     let mcp_open = McpServer::new(daemon.socket.clone(), McpPolicy::default_open(), None);
 
-    // 1. All 16 parity tools are visible in tools/list under default-open allow.
+    // 1. All parity tools are visible in tools/list under default-open allow.
     let list = mcp_open
         .handle_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
         .expect("tools/list");

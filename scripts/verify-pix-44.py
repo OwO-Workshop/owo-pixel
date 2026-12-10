@@ -162,8 +162,8 @@ def scenario_default_open(bin_path: Path) -> dict[str, Any]:
                 env,
             )
             tools = replies[0]["result"]["tools"]
-            if len(tools) != 16:
-                raise RuntimeError(f"expected 16 tools, got {len(tools)}")
+            if len(tools) != 30:
+                raise RuntimeError(f"expected 30 tools, got {len(tools)}")
             if replies[1]["result"]["isError"] is not False:
                 raise RuntimeError(f"owo_pixel_new failed: {replies[1]}")
             if replies[2]["result"]["isError"] is not False:
