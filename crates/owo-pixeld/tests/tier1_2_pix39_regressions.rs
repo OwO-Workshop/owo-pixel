@@ -409,18 +409,25 @@ fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
         .expect_err("ReadOnly scope must be rejected");
     assert_eq!(ro_err.code(), "POLICY_DENIED");
 
+    let cfg_dir = temp_dir("approved-invoke-pu");
+    let pu_cfg_path = cfg_dir.join("pixel.toml");
     let pu_err = engine
         .dispatch_command(
             "pixel.approved_invoke",
             &map_from(json!({
                 "command": "pixel.config_write",
                 "action": "config_write",
-                "arguments": { "actor": "agent:mcp", "config_toml": "schema_version = 1\n" }
+                "arguments": {
+                    "actor": "agent:mcp",
+                    "path": pu_cfg_path.to_string_lossy(),
+                    "config_toml": "schema_version = 1\n"
+                }
             })),
             1_150,
         )
         .expect_err("PromptUser via approved_invoke must enforce Pillar 5 approval");
     assert_eq!(pu_err.code(), "APPROVAL_REQUIRED");
+    let _ = fs::remove_dir_all(&cfg_dir);
 
     // 2. Schema-invalid arguments must fail closed BEFORE staging any ApprovalCard.
     let bad_schema = engine
