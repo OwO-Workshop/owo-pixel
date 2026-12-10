@@ -107,7 +107,7 @@ export function validateWorkspaceExportPath(rawPath) {
   return { ok: true, path: trimmed };
 }
 
-/** Validate and construct a pixel.export_workspace RPC request for any of the 4 export presets. */
+/** Validate and construct a pixel.export_workspace RPC request for any of the 5 export presets. */
 export function buildExportRequest(options) {
   const opts = options && typeof options === "object" ? options : {};
   const presetId = typeof opts.presetId === "string" ? opts.presetId : "";
@@ -164,17 +164,24 @@ export function buildExportRequest(options) {
         error: `ambient fps must be an integer in ${AMBIENT_MIN_FPS}..=${AMBIENT_MAX_FPS}`,
       };
     }
-    const ambientId = typeof opts.id === "string" && opts.id.trim() ? opts.id.trim() : "custom_ambient";
-    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(ambientId)) {
-      return { ok: false, error: "ambient id must be 1..=64 ASCII [a-z0-9_-] starting with [a-z0-9]" };
+    if (opts.id !== undefined) {
+      if (typeof opts.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(opts.id.trim())) {
+        return { ok: false, error: "ambient id must be 1..=64 ASCII [a-z0-9_-] starting with [a-z0-9]" };
+      }
+      params.id = opts.id.trim();
     }
-    const label = typeof opts.label === "string" && opts.label.trim() ? opts.label.trim() : "Custom Ambient";
-    if (label.length > 128 || /[\x00-\x1f\x7f]/.test(label)) {
-      return { ok: false, error: "ambient label must be 1..=128 printable characters" };
+    if (opts.label !== undefined) {
+      if (
+        typeof opts.label !== "string" ||
+        !opts.label.trim() ||
+        opts.label.trim().length > 128 ||
+        /[\x00-\x1f\x7f]/.test(opts.label)
+      ) {
+        return { ok: false, error: "ambient label must be 1..=128 printable characters" };
+      }
+      params.label = opts.label.trim();
     }
     params.format = "owo_mux_ambient";
-    params.id = ambientId;
-    params.label = label;
     params.fps = fps;
     params.loop = opts.loop !== false;
     params.gif_preview = Boolean(opts.gifPreview);

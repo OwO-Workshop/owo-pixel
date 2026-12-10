@@ -197,6 +197,27 @@ fn ambient_encode_supports_pingpong_tag_and_rejects_invalid_inputs_fail_closed()
         ),
         Err(IoError::ExportValidation { .. })
     ));
+    // Uppercase .PNG accepted; bare ".png" and traversal rejected
+    assert!(
+        encode_owo_mux_ambient(
+            &doc,
+            &OwoMuxAmbientOptions {
+                sheet_png_name: "aurora.PNG".into(),
+                ..OwoMuxAmbientOptions::default()
+            }
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        encode_owo_mux_ambient(
+            &doc,
+            &OwoMuxAmbientOptions {
+                sheet_png_name: ".png".into(),
+                ..OwoMuxAmbientOptions::default()
+            }
+        ),
+        Err(IoError::ExportValidation { .. })
+    ));
     assert!(matches!(
         encode_owo_mux_ambient(
             &doc,
@@ -236,6 +257,22 @@ fn ambient_atomic_export_enforces_confinement_with_zero_partial_writes() {
     assert!(png.is_file());
     assert!(gif.is_file());
 
+    // Mismatched png_path filename vs options.sheet_png_name fails closed
+    let mismatch_err = export_owo_mux_ambient_atomic(
+        &root.join("mismatch.json"),
+        &root.join("actual.png"),
+        None,
+        &doc,
+        &OwoMuxAmbientOptions {
+            sheet_png_name: "other.png".into(),
+            ..OwoMuxAmbientOptions::default()
+        },
+        Some(&root),
+    )
+    .expect_err("mismatched sheet_png_name must fail");
+    assert!(matches!(mismatch_err, IoError::ExportValidation { .. }));
+    assert!(!root.join("mismatch.json").exists());
+
     // Path traversal on png_path leaves zero partial writes (neither manifest nor png written).
     let bad_manifest = root.join("bad.json");
     let bad_png = root.join("../escape.png");
@@ -244,7 +281,10 @@ fn ambient_atomic_export_enforces_confinement_with_zero_partial_writes() {
         &bad_png,
         None,
         &doc,
-        &OwoMuxAmbientOptions::default(),
+        &OwoMuxAmbientOptions {
+            sheet_png_name: "escape.png".into(),
+            ..OwoMuxAmbientOptions::default()
+        },
         Some(&root),
     )
     .expect_err("traversal must fail");

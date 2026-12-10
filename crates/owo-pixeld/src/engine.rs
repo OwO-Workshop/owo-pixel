@@ -763,10 +763,15 @@ impl PixelEngine {
                 let name = req_str(args, "name")?.to_owned();
                 let from_frame = req_u32(args, "from_frame")? as usize;
                 let to_frame = req_u32(args, "to_frame")? as usize;
-                let dir_str = args
-                    .get("direction")
-                    .and_then(Value::as_str)
-                    .unwrap_or("forward");
+                let dir_str = match args.get("direction") {
+                    None => "forward",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams(
+                            "direction must be a string".into(),
+                        ));
+                    }
+                };
                 let direction = match dir_str {
                     "forward" => TagDirection::Forward,
                     "reverse" => TagDirection::Reverse,
@@ -967,7 +972,7 @@ impl PixelEngine {
         let doc = bus.doc();
         let revision = bus.revision();
 
-        match format {
+        let payload = match format {
             "opix" => {
                 save_opix_atomic(
                     &resolved,
@@ -975,12 +980,24 @@ impl PixelEngine {
                     &OpixMetadata::default(),
                     Some(&confined_root),
                 )?;
+                json!({
+                    "doc_id": doc_id,
+                    "format": format,
+                    "path": resolved.to_string_lossy(),
+                    "revision": revision,
+                })
             }
             "png" => {
                 if doc.frames().is_empty() {
                     return Err(DaemonError::InvalidParams("document has no frames".into()));
                 }
                 export_png_atomic(&resolved, doc, 0, Some(&confined_root))?;
+                json!({
+                    "doc_id": doc_id,
+                    "format": format,
+                    "path": resolved.to_string_lossy(),
+                    "revision": revision,
+                })
             }
             "owo_mux_ambient" => {
                 let ext = resolved
@@ -1070,61 +1087,44 @@ impl PixelEngine {
                     &options,
                     Some(&confined_root),
                 )?;
-                let notif = PixelEventNotification {
-                    topic: TOPIC_DOC_CHANGED.to_owned(),
-                    seq: self.alloc_event_seq(),
-                    doc_id: Some(doc_id.clone()),
-                    revision,
-                    actor: format_actor(&actor),
-                    batch_id: None,
-                    dirty_rect: None,
-                    layer_id: None,
-                    frame_id: None,
-                    kind: "doc_exported".to_owned(),
-                    label: Some("owo_mux_ambient".to_owned()),
-                    takeover_active: None,
-                };
-                return Ok((
-                    json!({
-                        "doc_id": doc_id,
-                        "format": "owo_mux_ambient",
-                        "id": id,
-                        "label": label,
-                        "path": manifest_path.to_string_lossy(),
-                        "manifest_path": manifest_path.to_string_lossy(),
-                        "sheet_png_path": png_path.to_string_lossy(),
-                        "gif_preview_path": if exported.gif_preview_written {
-                            Value::String(gif_path.to_string_lossy().into_owned())
-                        } else {
-                            Value::Null
-                        },
-                        "width": exported.width,
-                        "height": exported.height,
-                        "sheet_width": exported.sheet_width,
-                        "sheet_height": exported.sheet_height,
-                        "fps": exported.fps,
-                        "frame_count": exported.frame_count,
-                        "frame_durations_ms": exported.frame_durations_ms,
-                        "loop": loop_animation,
-                        "sheet_blake3": exported.sheet_blake3,
-                        "manifest_blake3": exported.manifest_blake3,
-                        "bundle_blake3": exported.bundle_blake3,
-                        "revision": revision,
-                    }),
-                    vec![notif],
-                ));
+                json!({
+                    "doc_id": doc_id,
+                    "format": "owo_mux_ambient",
+                    "id": id,
+                    "label": label,
+                    "path": manifest_path.to_string_lossy(),
+                    "manifest_path": manifest_path.to_string_lossy(),
+                    "sheet_png_path": png_path.to_string_lossy(),
+                    "gif_preview_path": if exported.gif_preview_written {
+                        Value::String(gif_path.to_string_lossy().into_owned())
+                    } else {
+                        Value::Null
+                    },
+                    "width": exported.width,
+                    "height": exported.height,
+                    "sheet_width": exported.sheet_width,
+                    "sheet_height": exported.sheet_height,
+                    "fps": exported.fps,
+                    "frame_count": exported.frame_count,
+                    "frame_durations_ms": exported.frame_durations_ms,
+                    "loop": loop_animation,
+                    "sheet_blake3": exported.sheet_blake3,
+                    "manifest_blake3": exported.manifest_blake3,
+                    "bundle_blake3": exported.bundle_blake3,
+                    "revision": revision,
+                })
             }
             other => {
                 return Err(DaemonError::InvalidParams(format!(
                     "unsupported export format '{other}' (expected 'opix', 'png', or 'owo_mux_ambient')"
                 )));
             }
-        }
+        };
 
         let notif = PixelEventNotification {
             topic: TOPIC_DOC_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
-            doc_id: Some(doc_id.clone()),
+            doc_id: Some(doc_id),
             revision,
             actor: format_actor(&actor),
             batch_id: None,
@@ -1136,15 +1136,7 @@ impl PixelEngine {
             takeover_active: None,
         };
 
-        Ok((
-            json!({
-                "doc_id": doc_id,
-                "format": format,
-                "path": resolved.to_string_lossy(),
-                "revision": revision,
-            }),
-            vec![notif],
-        ))
+        Ok((payload, vec![notif]))
     }
 
     fn cmd_read_region(

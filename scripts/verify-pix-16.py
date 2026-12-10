@@ -185,7 +185,7 @@ def run_tier2_integration(repo_root: Path) -> dict[str, Any]:
             "owo-pixeld",
             "--test",
             "tier2_3_4_ambient_workflow",
-            "tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle",
+            "tier2_live_cli_and_mcp_author_valid_mux_ambient_bundle",
         ],
         cwd=str(repo_root),
         capture_output=True,
@@ -206,7 +206,7 @@ def run_tier2_integration(repo_root: Path) -> dict[str, Any]:
 
 def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
     t0 = time.monotonic()
-    # Live CLI == MCP bit-identical blake3 determinism check
+    # Independent CLI == MCP bit-identical blake3 determinism check
     cargo = subprocess.run(
         [
             "cargo",
@@ -215,9 +215,7 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
             "owo-pixeld",
             "--test",
             "tier2_3_4_ambient_workflow",
-            "tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle",
-            "--",
-            "--nocapture",
+            "tier3_sim_cli_and_mcp_produce_bit_identical_blake3_hashes",
         ],
         cwd=str(repo_root),
         capture_output=True,
@@ -265,44 +263,20 @@ def run_tier4_fuzz(repo_root: Path) -> dict[str, Any]:
 
 def run_negative_probe(repo_root: Path, probe: str) -> int:
     """Negative security probes designed to exit non-zero for proof.py --expect-fail."""
-    if probe == "oversized-width":
-        js = r"""
-import { buildExportRequest } from './ui/export.js';
-const res = buildExportRequest({ presetId: 'owo_mux_ambient', width: 257, height: 18, path: 'exports/bad.json' });
-if (!res.ok) {
+    export_probes = {
+        "oversized-width": {"presetId": "owo_mux_ambient", "width": 257, "height": 18, "path": "exports/bad.json"},
+        "oversized-height": {"presetId": "owo_mux_ambient", "width": 160, "height": 65, "path": "exports/bad.json"},
+        "path-traversal": {"presetId": "owo_mux_ambient", "width": 160, "height": 18, "path": "../../etc/passwd.json"},
+    }
+    if probe in export_probes:
+        payload = json.dumps(export_probes[probe])
+        js = f"""
+import {{ buildExportRequest }} from './ui/export.js';
+const res = buildExportRequest({payload});
+if (!res.ok) {{
   console.error('REJECTED:', res.error);
   process.exit(2);
-}
-console.log('UNEXPECTED_ALLOW');
-process.exit(0);
-"""
-        proc = _run_node(js, repo_root)
-        sys.stderr.write(proc.stderr)
-        sys.stdout.write(proc.stdout)
-        return proc.returncode
-    if probe == "oversized-height":
-        js = r"""
-import { buildExportRequest } from './ui/export.js';
-const res = buildExportRequest({ presetId: 'owo_mux_ambient', width: 160, height: 65, path: 'exports/bad.json' });
-if (!res.ok) {
-  console.error('REJECTED:', res.error);
-  process.exit(2);
-}
-console.log('UNEXPECTED_ALLOW');
-process.exit(0);
-"""
-        proc = _run_node(js, repo_root)
-        sys.stderr.write(proc.stderr)
-        sys.stdout.write(proc.stdout)
-        return proc.returncode
-    if probe == "path-traversal":
-        js = r"""
-import { buildExportRequest } from './ui/export.js';
-const res = buildExportRequest({ presetId: 'owo_mux_ambient', width: 160, height: 18, path: '../../etc/passwd.json' });
-if (!res.ok) {
-  console.error('REJECTED:', res.error);
-  process.exit(2);
-}
+}}
 console.log('UNEXPECTED_ALLOW');
 process.exit(0);
 """

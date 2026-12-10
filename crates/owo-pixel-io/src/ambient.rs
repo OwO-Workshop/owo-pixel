@@ -160,15 +160,13 @@ fn validate_label(label: &str) -> Result<(), IoError> {
 }
 
 fn validate_sheet_png_name(name: &str) -> Result<(), IoError> {
-    if name.is_empty()
+    if name.len() <= 4
         || name.len() > 128
-        || name == "."
-        || name == ".."
         || name.contains('/')
         || name.contains('\\')
         || name.contains("..")
         || name.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || !name.ends_with(".png")
+        || !name[name.len() - 4..].eq_ignore_ascii_case(".png")
     {
         return Err(IoError::ExportValidation {
             reason: "owo_mux_ambient_invalid_sheet_png_name",
@@ -377,6 +375,11 @@ pub fn export_owo_mux_ambient_atomic(
     if options.include_gif_preview && gif_path.is_none() {
         return Err(IoError::ExportValidation {
             reason: "owo_mux_ambient_missing_gif_path",
+        });
+    }
+    if png_path.file_name().and_then(|n| n.to_str()) != Some(options.sheet_png_name.as_str()) {
+        return Err(IoError::ExportValidation {
+            reason: "owo_mux_ambient_sheet_png_name_mismatch",
         });
     }
     let bundle = encode_owo_mux_ambient(doc, options)?;

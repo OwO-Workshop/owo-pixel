@@ -106,23 +106,13 @@ fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     (w, h)
 }
 
-#[test]
-fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
-    // Run 1: Live CLI agent workflow on Daemon A
-    let daemon_cli = LiveDaemon::start("cli");
-    let cli_presets = run_cli(&daemon_cli.socket, &["list-presets"]).expect("list-presets");
-    assert_eq!(
-        cli_presets["ambient_presets"],
-        json!(["owo_mux_ambient"]),
-        "list-presets must advertise owo_mux_ambient"
-    );
-
+fn author_via_cli(daemon: &LiveDaemon, doc_id: &str) -> (Value, Vec<u8>, String, Vec<u8>) {
     run_cli(
-        &daemon_cli.socket,
+        &daemon.socket,
         &[
             "new",
             "--doc-id",
-            "ambient_cli",
+            doc_id,
             "--width",
             "160",
             "--height",
@@ -133,24 +123,18 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     )
     .expect("cli new 160x18");
     run_cli(
-        &daemon_cli.socket,
+        &daemon.socket,
         &[
-            "layer-op",
-            "--doc-id",
-            "ambient_cli",
-            "--op",
-            "add",
-            "--name",
-            "shimmer",
+            "layer-op", "--doc-id", doc_id, "--op", "add", "--name", "shimmer",
         ],
     )
     .expect("cli add layer");
     run_cli(
-        &daemon_cli.socket,
+        &daemon.socket,
         &[
             "timeline-op",
             "--doc-id",
-            "ambient_cli",
+            doc_id,
             "--op",
             "set_duration",
             "--index",
@@ -162,11 +146,11 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     .expect("cli set frame 0 duration");
     for _ in 1..4 {
         run_cli(
-            &daemon_cli.socket,
+            &daemon.socket,
             &[
                 "timeline-op",
                 "--doc-id",
-                "ambient_cli",
+                doc_id,
                 "--op",
                 "add",
                 "--duration-ms",
@@ -178,11 +162,11 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     for (idx, frame_id) in [(0u32, "1"), (1, "2"), (2, "3"), (3, "4")] {
         let seed = (1000 + idx).to_string();
         run_cli(
-            &daemon_cli.socket,
+            &daemon.socket,
             &[
                 "procgen",
                 "--doc-id",
-                "ambient_cli",
+                doc_id,
                 "--preset",
                 "ice",
                 "--seed",
@@ -195,11 +179,11 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
         )
         .expect("cli procgen base");
         run_cli(
-            &daemon_cli.socket,
+            &daemon.socket,
             &[
                 "palette-op",
                 "--doc-id",
-                "ambient_cli",
+                doc_id,
                 "--index",
                 "255",
                 "--rgba",
@@ -213,11 +197,11 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
         ])
         .to_string();
         run_cli(
-            &daemon_cli.socket,
+            &daemon.socket,
             &[
                 "draw",
                 "--doc-id",
-                "ambient_cli",
+                doc_id,
                 "--layer-id",
                 "2",
                 "--frame-id",
@@ -229,11 +213,11 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
         .expect("cli draw shimmer");
     }
     run_cli(
-        &daemon_cli.socket,
+        &daemon.socket,
         &[
             "timeline-op",
             "--doc-id",
-            "ambient_cli",
+            doc_id,
             "--op",
             "add_tag",
             "--name",
@@ -248,17 +232,17 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     )
     .expect("cli add_tag");
 
-    let cli_manifest_path = daemon_cli.workspace.join("aurora_sliver.json");
-    let cli_export = run_cli(
-        &daemon_cli.socket,
+    let manifest_path = daemon.workspace.join("aurora_sliver.json");
+    let export_val = run_cli(
+        &daemon.socket,
         &[
             "export",
             "--doc-id",
-            "ambient_cli",
+            doc_id,
             "--format",
             "owo_mux_ambient",
             "--path",
-            &cli_manifest_path.to_string_lossy(),
+            &manifest_path.to_string_lossy(),
             "--id",
             "aurora_sliver",
             "--label",
@@ -275,33 +259,37 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     )
     .expect("cli export owo_mux_ambient");
 
-    // Run 2: Live MCP agent workflow on Daemon B with identical authoring steps
-    let daemon_mcp = LiveDaemon::start("mcp");
+    let png = fs::read(daemon.workspace.join("aurora_sliver.png")).expect("read cli png");
+    let json = fs::read_to_string(&manifest_path).expect("read cli json");
+    let gif = fs::read(daemon.workspace.join("aurora_sliver.gif")).expect("read cli gif");
+    (export_val, png, json, gif)
+}
+
+fn author_via_mcp(daemon: &LiveDaemon, doc_id: &str) -> (Value, Vec<u8>, String, Vec<u8>) {
     let mcp = McpServer::new(
-        daemon_mcp.socket.clone(),
+        daemon.socket.clone(),
         McpPolicy::for_pixel_mode(PolicyTier::Allow),
         None,
     );
-
     let r = mcp_call(
         &mcp,
         1,
         "owo_pixel_new",
-        json!({ "doc_id": "ambient_mcp", "width": 160, "height": 18, "color_mode": "indexed8" }),
+        json!({ "doc_id": doc_id, "width": 160, "height": 18, "color_mode": "indexed8" }),
     );
     assert_eq!(r["result"]["isError"], json!(false), "mcp new: {r}");
     let r = mcp_call(
         &mcp,
         2,
         "owo_pixel_layer_op",
-        json!({ "doc_id": "ambient_mcp", "op": "add", "name": "shimmer" }),
+        json!({ "doc_id": doc_id, "op": "add", "name": "shimmer" }),
     );
     assert_eq!(r["result"]["isError"], json!(false), "mcp layer_op: {r}");
     let r = mcp_call(
         &mcp,
         3,
         "owo_pixel_timeline_op",
-        json!({ "doc_id": "ambient_mcp", "op": "set_duration", "index": 0, "duration_ms": 41 }),
+        json!({ "doc_id": doc_id, "op": "set_duration", "index": 0, "duration_ms": 41 }),
     );
     assert_eq!(r["result"]["isError"], json!(false), "mcp set_dur: {r}");
     for i in 1..4u64 {
@@ -309,7 +297,7 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
             &mcp,
             10 + i,
             "owo_pixel_timeline_op",
-            json!({ "doc_id": "ambient_mcp", "op": "add", "duration_ms": 41 }),
+            json!({ "doc_id": doc_id, "op": "add", "duration_ms": 41 }),
         );
         assert_eq!(r["result"]["isError"], json!(false), "mcp add frame: {r}");
     }
@@ -319,7 +307,7 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
             20 + idx,
             "owo_pixel_procgen",
             json!({
-                "doc_id": "ambient_mcp",
+                "doc_id": doc_id,
                 "preset": "ice",
                 "seed": 1000 + idx,
                 "layer_id": 1,
@@ -332,7 +320,7 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
             25 + idx,
             "owo_pixel_palette_op",
             json!({
-                "doc_id": "ambient_mcp",
+                "doc_id": doc_id,
                 "index": 255,
                 "rgba": [0, 0, 0, 0]
             }),
@@ -343,7 +331,7 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
             30 + idx,
             "owo_pixel_draw",
             json!({
-                "doc_id": "ambient_mcp",
+                "doc_id": doc_id,
                 "layer_id": 2,
                 "frame_id": frame_id,
                 "edits": [
@@ -359,7 +347,7 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
         40,
         "owo_pixel_timeline_op",
         json!({
-            "doc_id": "ambient_mcp",
+            "doc_id": doc_id,
             "op": "add_tag",
             "name": "ambient_loop",
             "from_frame": 0,
@@ -369,15 +357,15 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     );
     assert_eq!(r["result"]["isError"], json!(false), "mcp add_tag: {r}");
 
-    let mcp_manifest_path = daemon_mcp.workspace.join("aurora_sliver.json");
-    let mcp_export_resp = mcp_call(
+    let manifest_path = daemon.workspace.join("aurora_sliver.json");
+    let export_resp = mcp_call(
         &mcp,
         41,
         "owo_pixel_export",
         json!({
-            "doc_id": "ambient_mcp",
+            "doc_id": doc_id,
             "format": "owo_mux_ambient",
-            "path": mcp_manifest_path.to_string_lossy(),
+            "path": manifest_path.to_string_lossy(),
             "id": "aurora_sliver",
             "label": "Aurora Sliver",
             "fps": 24,
@@ -387,25 +375,28 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
         }),
     );
     assert_eq!(
-        mcp_export_resp["result"]["isError"],
+        export_resp["result"]["isError"],
         json!(false),
-        "mcp export: {mcp_export_resp}"
+        "mcp export: {export_resp}"
     );
-    let mcp_export = &mcp_export_resp["result"]["structuredContent"];
+    let export_val = export_resp["result"]["structuredContent"].clone();
+    let png = fs::read(daemon.workspace.join("aurora_sliver.png")).expect("read mcp png");
+    let json = fs::read_to_string(&manifest_path).expect("read mcp json");
+    let gif = fs::read(daemon.workspace.join("aurora_sliver.gif")).expect("read mcp gif");
+    (export_val, png, json, gif)
+}
 
-    // Tier 2: Verify exported files on disk
-    let cli_png_path = daemon_cli.workspace.join("aurora_sliver.png");
-    let cli_gif_path = daemon_cli.workspace.join("aurora_sliver.gif");
-    let mcp_png_path = daemon_mcp.workspace.join("aurora_sliver.png");
-    let mcp_gif_path = daemon_mcp.workspace.join("aurora_sliver.gif");
+#[test]
+fn tier2_live_cli_and_mcp_author_valid_mux_ambient_bundle() {
+    let daemon = LiveDaemon::start("t2");
+    let presets = run_cli(&daemon.socket, &["list-presets"]).expect("list-presets");
+    assert_eq!(
+        presets["ambient_presets"],
+        json!(["owo_mux_ambient"]),
+        "list-presets must advertise owo_mux_ambient"
+    );
 
-    let cli_png = fs::read(&cli_png_path).expect("read cli png");
-    let mcp_png = fs::read(&mcp_png_path).expect("read mcp png");
-    let cli_json = fs::read_to_string(&cli_manifest_path).expect("read cli json");
-    let mcp_json = fs::read_to_string(&mcp_manifest_path).expect("read mcp json");
-    let cli_gif = fs::read(&cli_gif_path).expect("read cli gif");
-    let mcp_gif = fs::read(&mcp_gif_path).expect("read mcp gif");
-
+    let (cli_export, cli_png, cli_json, cli_gif) = author_via_cli(&daemon, "ambient_t2");
     assert_eq!(png_dimensions(&cli_png), (160 * 4, 18));
     assert!(cli_gif.starts_with(GIF89A_HEADER));
 
@@ -421,8 +412,16 @@ fn tier2_and_tier3_cli_and_mcp_author_bit_identical_mux_ambient_bundle() {
     assert_eq!(manifest_val["loop"], json!(true));
     assert_eq!(manifest_val["sheet_png"], json!("aurora_sliver.png"));
     assert_eq!(manifest_val["blake3"], cli_export["sheet_blake3"]);
+}
 
-    // Tier 3 (Sim): Bit-identical CLI == MCP hashes and artifact bytes
+#[test]
+fn tier3_sim_cli_and_mcp_produce_bit_identical_blake3_hashes() {
+    let daemon_cli = LiveDaemon::start("t3c");
+    let daemon_mcp = LiveDaemon::start("t3m");
+
+    let (cli_export, cli_png, cli_json, cli_gif) = author_via_cli(&daemon_cli, "ambient_cli");
+    let (mcp_export, mcp_png, mcp_json, mcp_gif) = author_via_mcp(&daemon_mcp, "ambient_mcp");
+
     assert_eq!(cli_export["sheet_blake3"], mcp_export["sheet_blake3"]);
     assert_eq!(cli_export["manifest_blake3"], mcp_export["manifest_blake3"]);
     assert_eq!(cli_export["bundle_blake3"], mcp_export["bundle_blake3"]);
@@ -516,6 +515,7 @@ fn tier4_fuzz_invalid_dimensions_traversal_and_malformed_tags_fail_closed_zero_p
         json!({ "doc_id": "valid_ambient", "op": "add_tag", "name": "bad_range", "from_frame": 2, "to_frame": 0, "direction": "forward" }),
         json!({ "doc_id": "valid_ambient", "op": "add_tag", "name": "oob", "from_frame": 0, "to_frame": 9, "direction": "forward" }),
         json!({ "doc_id": "valid_ambient", "op": "add_tag", "name": "bad_dir", "from_frame": 0, "to_frame": 0, "direction": "sideways" }),
+        json!({ "doc_id": "valid_ambient", "op": "add_tag", "name": "non_str_dir", "from_frame": 0, "to_frame": 0, "direction": 123 }),
     ];
     for (idx, args) in bad_tag_cases.iter().enumerate() {
         let res = mcp_call(
