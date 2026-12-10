@@ -53,10 +53,27 @@ pub struct DaemonOptions {
     pub approval_requirements: ApprovalRequirements,
 }
 
+/// Outcome counts returned by [`EventHub::publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishReport {
+    pub delivered: usize,
+    pub dropped_lagged: usize,
+    pub dropped_disconnected: usize,
+}
+
+impl PublishReport {
+    /// Total subscribers dropped during this publish call.
+    #[must_use]
+    pub const fn dropped(&self) -> usize {
+        self.dropped_lagged + self.dropped_disconnected
+    }
+}
+
 #[derive(Debug)]
 struct SubscriberEntry {
     topics: BTreeSet<String>,
     tx: SyncSender<Envelope>,
+    lag_notice: Arc<Mutex<Option<Envelope>>>,
 }
 
 /// Bounded live fan-out hub delivering `PixelEvent` notifications to subscribed clients.
@@ -64,6 +81,9 @@ struct SubscriberEntry {
 pub struct EventHub {
     subscribers: Mutex<BTreeMap<u64, SubscriberEntry>>,
     dropped_total: AtomicU64,
+    lagged_evictions_total: AtomicU64,
+    disconnected_evictions_total: AtomicU64,
+    publish_errors_total: AtomicU64,
 }
 
 impl EventHub {
@@ -73,6 +93,17 @@ impl EventHub {
         sub_id: u64,
         topics: &[String],
         tx: SyncSender<Envelope>,
+    ) -> Result<Vec<String>, DaemonError> {
+        self.subscribe_with_lag_notice(sub_id, topics, tx, Arc::new(Mutex::new(None)))
+    }
+
+    /// Register or update a subscriber with a shared slot for out-of-band `event.lagged` notices.
+    pub fn subscribe_with_lag_notice(
+        &self,
+        sub_id: u64,
+        topics: &[String],
+        tx: SyncSender<Envelope>,
+        lag_notice: Arc<Mutex<Option<Envelope>>>,
     ) -> Result<Vec<String>, DaemonError> {
         for pat in topics {
             if !is_valid_topic_pattern(pat) {
@@ -88,6 +119,7 @@ impl EventHub {
         let entry = guard.entry(sub_id).or_insert_with(|| SubscriberEntry {
             topics: BTreeSet::new(),
             tx,
+            lag_notice,
         });
         for pat in topics {
             entry.topics.insert(pat.clone());
@@ -139,9 +171,33 @@ impl EventHub {
         self.dropped_total.load(Ordering::Relaxed)
     }
 
+    /// Total subscribers evicted because their bounded notification queue was full.
+    #[must_use]
+    pub fn lagged_evictions_total(&self) -> u64 {
+        self.lagged_evictions_total.load(Ordering::Relaxed)
+    }
+
+    /// Total subscribers evicted because their channel disconnected.
+    #[must_use]
+    pub fn disconnected_evictions_total(&self) -> u64 {
+        self.disconnected_evictions_total.load(Ordering::Relaxed)
+    }
+
+    /// Total event publish errors (e.g. serialization or payload-cap rejection).
+    #[must_use]
+    pub fn publish_errors_total(&self) -> u64 {
+        self.publish_errors_total.load(Ordering::Relaxed)
+    }
+
+    /// Record a publish failure for observability in `health.get`.
+    pub fn record_publish_error(&self) {
+        self.publish_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Non-blocking fan-out of a [`PixelEventNotification`] to all matching subscribers.
-    pub fn publish(&self, notif: &PixelEventNotification) -> Result<usize, DaemonError> {
+    pub fn publish(&self, notif: &PixelEventNotification) -> Result<PublishReport, DaemonError> {
         let payload = notif.to_payload_map()?;
+        let ts_ms = now_epoch_ms();
         let mut params_map = Map::new();
         params_map.insert("topic".into(), Value::String(notif.topic.clone()));
         params_map.insert(
@@ -154,7 +210,7 @@ impl EventHub {
             method: "event.emit".to_owned(),
             params: params_map,
             seq: Some(notif.seq),
-            ts_ms: Some(now_epoch_ms()),
+            ts_ms: Some(ts_ms),
         };
 
         let mut guard = self
@@ -162,7 +218,7 @@ impl EventHub {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut evict = Vec::new();
-        let mut delivered = 0usize;
+        let mut report = PublishReport::default();
 
         for (&sub_id, entry) in guard.iter() {
             if !entry
@@ -173,9 +229,61 @@ impl EventHub {
                 continue;
             }
             match entry.tx.try_send(env.clone()) {
-                Ok(()) => delivered += 1,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                Ok(()) => report.delivered += 1,
+                Err(TrySendError::Full(_)) => {
                     self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    self.lagged_evictions_total.fetch_add(1, Ordering::Relaxed);
+                    report.dropped_lagged += 1;
+                    let mut lag_params = Map::new();
+                    lag_params.insert(
+                        "reason".into(),
+                        Value::String("subscriber_queue_full".into()),
+                    );
+                    lag_params.insert("topic".into(), Value::String(notif.topic.clone()));
+                    lag_params.insert("dropped_seq".into(), Value::from(notif.seq));
+                    lag_params.insert("resync_required".into(), Value::Bool(true));
+                    let lag_env = Envelope::Notify {
+                        method: "event.lagged".to_owned(),
+                        params: lag_params,
+                        seq: Some(notif.seq),
+                        ts_ms: Some(ts_ms),
+                    };
+                    *entry
+                        .lag_notice
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lag_env);
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "component": "owo-pixeld",
+                            "subsystem": "event_hub",
+                            "event": "subscriber_evicted",
+                            "reason": "lagged",
+                            "sub_id": sub_id,
+                            "topic": notif.topic,
+                            "seq": notif.seq,
+                            "queue_cap": SUBSCRIBER_QUEUE_CAP,
+                        })
+                    );
+                    evict.push(sub_id);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    self.disconnected_evictions_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    report.dropped_disconnected += 1;
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "component": "owo-pixeld",
+                            "subsystem": "event_hub",
+                            "event": "subscriber_evicted",
+                            "reason": "disconnected",
+                            "sub_id": sub_id,
+                            "topic": notif.topic,
+                            "seq": notif.seq,
+                        })
+                    );
                     evict.push(sub_id);
                 }
             }
@@ -183,7 +291,7 @@ impl EventHub {
         for id in evict {
             guard.remove(&id);
         }
-        Ok(delivered)
+        Ok(report)
     }
 }
 
@@ -432,19 +540,19 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                             }
                             Ok(Envelope::Req { id, method, params }) => {
                                 let (dummy_tx, _dummy_rx) = mpsc::sync_channel(1);
-                                let reply =
-                                    match handle_request(&method, params, 0, &dummy_tx, &state) {
-                                        Ok((result, events)) => {
-                                            for ev in &events {
-                                                let _ = state.hub.publish(ev);
-                                            }
-                                            Envelope::ResOk { id, result }
-                                        }
-                                        Err(err) => Envelope::ResErr {
-                                            id,
-                                            error: err.to_error_object(),
-                                        },
-                                    };
+                                let dummy_lag = Arc::new(Mutex::new(None));
+                                let reply = match handle_request(
+                                    &method, params, 0, &dummy_tx, &dummy_lag, &state,
+                                ) {
+                                    Ok((result, events)) => {
+                                        publish_events(&state.hub, &events, "owod_bridge");
+                                        Envelope::ResOk { id, result }
+                                    }
+                                    Err(err) => Envelope::ResErr {
+                                        id,
+                                        error: err.to_error_object(),
+                                    },
+                                };
                                 if client.send_envelope(&reply).is_err() {
                                     break;
                                 }
@@ -574,7 +682,9 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     let write_lock = Arc::new(Mutex::new(write_stream_clone));
 
     let (tx, rx) = mpsc::sync_channel::<Envelope>(SUBSCRIBER_QUEUE_CAP);
+    let lag_notice: Arc<Mutex<Option<Envelope>>> = Arc::new(Mutex::new(None));
     let writer_stream = Arc::clone(&write_lock);
+    let writer_lag_notice = Arc::clone(&lag_notice);
     let Ok(writer_handle) = thread::Builder::new()
         .name("owo-pixeld-ev".into())
         .spawn(move || {
@@ -583,6 +693,14 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if write_frame(&mut *guard, &env, max_frame_bytes).is_err() {
+                    break;
+                }
+                if let Some(lag_env) = writer_lag_notice
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    && write_frame(&mut *guard, &lag_env, max_frame_bytes).is_err()
+                {
                     break;
                 }
             }
@@ -599,7 +717,15 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     while !state.shutdown.load(Ordering::SeqCst) {
         match read_frame(&mut stream, max_frame_bytes) {
             Ok(env) => {
-                if !dispatch_envelope(env, seq, &tx, &write_lock, max_frame_bytes, &state) {
+                if !dispatch_envelope(
+                    env,
+                    seq,
+                    &tx,
+                    &lag_notice,
+                    &write_lock,
+                    max_frame_bytes,
+                    &state,
+                ) {
                     break;
                 }
             }
@@ -621,6 +747,7 @@ fn dispatch_envelope(
     env: Envelope,
     sub_id: u64,
     tx: &SyncSender<Envelope>,
+    lag_notice: &Arc<Mutex<Option<Envelope>>>,
     write_lock: &Arc<Mutex<UnixStream>>,
     max_frame_bytes: usize,
     state: &Arc<DaemonState>,
@@ -630,7 +757,7 @@ fn dispatch_envelope(
             write_env(write_lock, &Envelope::Pong { ts_ms }, max_frame_bytes).is_ok()
         }
         Envelope::Req { id, method, params } => {
-            match handle_request(&method, params, sub_id, tx, state) {
+            match handle_request(&method, params, sub_id, tx, lag_notice, state) {
                 Ok((result_map, events)) => {
                     let ok = write_env(
                         write_lock,
@@ -641,9 +768,7 @@ fn dispatch_envelope(
                         max_frame_bytes,
                     )
                     .is_ok();
-                    for ev in &events {
-                        let _ = state.hub.publish(ev);
-                    }
+                    publish_events(&state.hub, &events, "control_sock");
                     ok
                 }
                 Err(err) => write_env(
@@ -661,11 +786,51 @@ fn dispatch_envelope(
     }
 }
 
+fn publish_events(hub: &EventHub, events: &[PixelEventNotification], source: &str) {
+    for ev in events {
+        match hub.publish(ev) {
+            Ok(report) if report.dropped() > 0 => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "component": "owo-pixeld",
+                        "subsystem": "event_hub",
+                        "event": "publish_dropped",
+                        "source": source,
+                        "topic": ev.topic,
+                        "seq": ev.seq,
+                        "delivered": report.delivered,
+                        "dropped_lagged": report.dropped_lagged,
+                        "dropped_disconnected": report.dropped_disconnected,
+                    })
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                hub.record_publish_error();
+                eprintln!(
+                    "{}",
+                    json!({
+                        "component": "owo-pixeld",
+                        "subsystem": "event_hub",
+                        "event": "publish_error",
+                        "source": source,
+                        "topic": ev.topic,
+                        "seq": ev.seq,
+                        "error": err.to_string(),
+                    })
+                );
+            }
+        }
+    }
+}
+
 fn handle_request(
     method: &str,
     params: Map<String, Value>,
     sub_id: u64,
     tx: &SyncSender<Envelope>,
+    lag_notice: &Arc<Mutex<Option<Envelope>>>,
     state: &Arc<DaemonState>,
 ) -> Result<(Map<String, Value>, Vec<PixelEventNotification>), DaemonError> {
     match method {
@@ -723,7 +888,12 @@ fn handle_request(
         }
         "event.subscribe" => {
             let topics = extract_topics(&params)?;
-            let subscribed = state.hub.subscribe(sub_id, &topics, tx.clone())?;
+            let subscribed = state.hub.subscribe_with_lag_notice(
+                sub_id,
+                &topics,
+                tx.clone(),
+                Arc::clone(lag_notice),
+            )?;
             Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
         }
         "event.unsubscribe" => {
@@ -815,7 +985,14 @@ fn build_subsystems(state: &DaemonState) -> Value {
         {
             "name": "event_hub",
             "status": "healthy",
-            "detail": format!("subscribers={} dropped={}", state.hub.subscriber_count(), state.hub.dropped_total()),
+            "detail": format!(
+                "subscribers={} dropped={} lagged={} disconnected={} publish_errors={}",
+                state.hub.subscriber_count(),
+                state.hub.dropped_total(),
+                state.hub.lagged_evictions_total(),
+                state.hub.disconnected_evictions_total(),
+                state.hub.publish_errors_total()
+            ),
         },
         {
             "name": "owod_bridge",

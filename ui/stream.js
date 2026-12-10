@@ -107,11 +107,16 @@ export class DirtyRectStreamClient {
     this._onDocChanged = typeof h.onDocChanged === "function" ? h.onDocChanged : null;
     this._onLockChanged = typeof h.onLockChanged === "function" ? h.onLockChanged : null;
     this._onStatus = typeof h.onStatus === "function" ? h.onStatus : null;
+    this._onError = typeof h.onError === "function" ? h.onError : null;
+    this._onResync = typeof h.onResync === "function" ? h.onResync : null;
 
     this.lastSeq = -1;
     this.epoch = null;
     this.eventsApplied = 0;
     this.eventsDropped = 0;
+    this.parseErrors = 0;
+    this.transportErrors = 0;
+    this.lastError = null;
     this._eventSource = null;
     this._abortController = null;
     this._reconnectTimer = null;
@@ -207,12 +212,7 @@ export class DirtyRectStreamClient {
     }
     const source = new globalThis.EventSource(endpoint);
     const onMessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data);
-        this.ingestEvent(parsed);
-      } catch (_err) {
-        this.eventsDropped += 1;
-      }
+      this._ingestRawJson(msg.data, "eventsource");
     };
     source.addEventListener("message", onMessage);
     source.addEventListener(TOPIC_DIRTY_RECT, onMessage);
@@ -222,9 +222,43 @@ export class DirtyRectStreamClient {
       this.resetSequence();
       this._emitStatus("live");
     });
-    source.addEventListener("error", () => this._emitStatus("reconnecting"));
+    source.addEventListener("error", (err) => {
+      this._emitError("transport_error", err instanceof Error ? err : new Error("EventSource stream error"), {
+        endpoint,
+        source: "eventsource",
+        resyncRequired: true,
+      });
+      this._emitStatus("reconnecting");
+    });
     this._eventSource = source;
     return true;
+  }
+
+  _ingestRawJson(rawText, source) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      this.eventsDropped += 1;
+      this.parseErrors += 1;
+      this._emitError("parse_error", err, {
+        source,
+        rawLength: typeof rawText === "string" ? rawText.length : 0,
+        resyncRequired: true,
+      });
+      return false;
+    }
+    if (parsed && typeof parsed === "object" && (parsed.method === "event.lagged" || parsed.topic === "pixel.stream.lagged")) {
+      const reason = typeof parsed.reason === "string" ? parsed.reason : "subscriber_queue_full";
+      this._emitError("lag_evicted", new Error(`event stream lagged: ${reason}`), {
+        source,
+        reason,
+        droppedSeq: Number.isInteger(parsed.dropped_seq) ? parsed.dropped_seq : null,
+        resyncRequired: true,
+      });
+      return false;
+    }
+    return this.ingestEvent(parsed);
   }
 
   _scheduleReconnect(endpoint, token) {
@@ -262,6 +296,13 @@ export class DirtyRectStreamClient {
     Promise.resolve(globalThis.fetch(endpoint, fetchInit))
       .then(async (response) => {
         if (!response || !response.ok) {
+          const status = response ? response.status : 0;
+          this.transportErrors += 1;
+          this._emitError("http_error", new Error(`SSE HTTP error ${status}`), {
+            endpoint,
+            status,
+            resyncRequired: true,
+          });
           this._emitStatus("error");
           return;
         }
@@ -282,20 +323,22 @@ export class DirtyRectStreamClient {
           const { events, remainder } = parseSseBuffer(buffer);
           buffer = remainder;
           for (const dataStr of events) {
-            try {
-              const parsed = JSON.parse(dataStr);
-              this.ingestEvent(parsed);
-            } catch (_err) {
-              this.eventsDropped += 1;
-            }
+            this._ingestRawJson(dataStr, "fetch_sse");
           }
         }
         if (!controller || !controller.signal.aborted) {
           this._scheduleReconnect(endpoint, token);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!controller || !controller.signal.aborted) {
+          this.transportErrors += 1;
+          this._emitError("transport_error", err, {
+            endpoint,
+            source: "fetch_sse",
+            attempt: this._reconnectAttempt,
+            resyncRequired: true,
+          });
           this._scheduleReconnect(endpoint, token);
         }
       });
@@ -320,6 +363,18 @@ export class DirtyRectStreamClient {
   _emitStatus(state) {
     if (this._onStatus) {
       this._onStatus(state);
+    }
+  }
+
+  _emitError(kind, err, details = {}) {
+    const message = err instanceof Error ? err.message : String(err || kind);
+    const errorEvent = { kind, message, ...details, ts_ms: Date.now() };
+    this.lastError = errorEvent;
+    if (this._onError) {
+      this._onError(errorEvent);
+    }
+    if (details.resyncRequired && this._onResync) {
+      this._onResync(errorEvent);
     }
   }
 }

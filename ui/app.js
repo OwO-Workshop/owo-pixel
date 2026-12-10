@@ -1730,7 +1730,7 @@ function initEditorShell() {
 
   function enqueueDaemonRpc(task) {
     const next = daemonRpcQueue.then(task, task);
-    daemonRpcQueue = next.catch(() => {});
+    daemonRpcQueue = next.catch((err) => { reportRpcError("daemon_rpc_queue", err instanceof Error ? err.message : String(err)); updateConnectionBadge("error"); });
     return next;
   }
 
@@ -1967,13 +1967,12 @@ function initEditorShell() {
       liveAgent.syncLockFromDaemon(ev);
     },
     onStatus: (status) => {
-      if (status === "standalone") {
-        state.connectionMode = "standalone";
-      } else if (status === "error" || status === "unauthorized" || status === "rejected") {
-        state.connectionMode = "error";
-      }
+      if (status === "standalone") { state.connectionMode = "standalone"; }
+      else if (status === "error" || status === "unauthorized" || status === "rejected") { state.connectionMode = "error"; }
       updateConnectionBadge(status);
     },
+    onError: (err) => reportRpcError(`stream.${err.kind || "error"}`, err.message),
+    onResync: () => { if (state.connectionMode === "connected") palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err)); },
   });
 
   const procgen = new ProcgenPanelController({
