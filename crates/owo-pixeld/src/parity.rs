@@ -105,9 +105,13 @@ impl ParityToolSpec {
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
-                    "op": { "type": "string", "enum": ["add", "remove", "set_duration"] },
+                    "op": { "type": "string", "enum": ["add", "remove", "set_duration", "add_tag", "remove_tag"] },
                     "index": { "type": "integer", "minimum": 0 },
-                    "duration_ms": { "type": "integer", "minimum": 1 }
+                    "duration_ms": { "type": "integer", "minimum": 1 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "from_frame": { "type": "integer", "minimum": 0 },
+                    "to_frame": { "type": "integer", "minimum": 0 },
+                    "direction": { "type": "string", "enum": ["forward", "reverse", "pingpong"] }
                 }),
                 &["doc_id", "op"],
             ),
@@ -144,7 +148,13 @@ impl ParityToolSpec {
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
                     "path": { "type": "string", "minLength": 1, "maxLength": 512 },
-                    "format": { "type": "string", "enum": ["opix", "png"] }
+                    "format": { "type": "string", "enum": ["opix", "png", "owo_mux_ambient"] },
+                    "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "tag": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "loop": { "type": "boolean" },
+                    "gif_preview": { "type": "boolean" }
                 }),
                 &["doc_id", "path"],
             ),
@@ -210,7 +220,7 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         ctl_command: "pixel.preset_list",
         tier: ToolTier::ReadOnly,
         requires_approval: false,
-        description: "List built-in toroidal biome, OwO Engine CLUT, and OwO Buddy presets.",
+        description: "List built-in toroidal biome, OwO Engine CLUT, OwO Buddy, and OwO Mux Ambient presets.",
     },
     ParityToolSpec {
         id: "render_preview",
@@ -256,7 +266,7 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         ctl_command: "pixel.frame_mutate",
         tier: ToolTier::WorkspaceWrite,
         requires_approval: false,
-        description: "Add, remove, or update animation timeline frame durations.",
+        description: "Add, remove, or update animation timeline frames, durations, and loop tags.",
     },
     ParityToolSpec {
         id: "palette_op",
@@ -292,7 +302,7 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         ctl_command: "pixel.export_workspace",
         tier: ToolTier::WorkspaceWrite,
         requires_approval: false,
-        description: "Atomically export a document (.opix or .png) strictly inside allowed workspace roots.",
+        description: "Atomically export a document (.opix, .png, or owo_mux_ambient bundle) strictly inside allowed workspace roots.",
     },
     // --- Pillar 5 prompt-user Micro-Approval Cards (3) ---
     ParityToolSpec {

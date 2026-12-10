@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
     ActorId, CanvasSize, ColorMode, CommandBus, DirtyRect, Document, FrameId, LayerId, LayerKind,
-    PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8,
+    PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8, TagDirection,
 };
 use owo_pixel_io::{
-    OpixMetadata, encode_document, encode_frame_png, export_png_atomic, save_opix_atomic,
+    OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
+    encode_frame_png, export_owo_mux_ambient_atomic, export_png_atomic, save_opix_atomic,
     write_atomic,
 };
 use owo_pixel_procgen::{BayerMatrix, BiomePreset, generate_preset};
@@ -489,6 +490,7 @@ impl PixelEngine {
             "biomes": biomes,
             "clut_presets": ["engine_clut4_64", "engine_clut8_64", "engine_clut4_128", "engine_clut8_128"],
             "buddy_presets": ["owo_buddy_16x16"],
+            "ambient_presets": ["owo_mux_ambient"],
         })
     }
 
@@ -757,6 +759,34 @@ impl PixelEngine {
                 index: req_u32(args, "index")? as usize,
                 duration_ms: req_u32(args, "duration_ms")?,
             },
+            "add_tag" => {
+                let name = req_str(args, "name")?.to_owned();
+                let from_frame = req_u32(args, "from_frame")? as usize;
+                let to_frame = req_u32(args, "to_frame")? as usize;
+                let dir_str = args
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("forward");
+                let direction = match dir_str {
+                    "forward" => TagDirection::Forward,
+                    "reverse" => TagDirection::Reverse,
+                    "pingpong" => TagDirection::PingPong,
+                    other => {
+                        return Err(DaemonError::InvalidParams(format!(
+                            "invalid tag direction '{other}' (expected 'forward', 'reverse', or 'pingpong')"
+                        )));
+                    }
+                };
+                PixelCommand::AddTag {
+                    name,
+                    from_frame,
+                    to_frame,
+                    direction,
+                }
+            }
+            "remove_tag" => PixelCommand::RemoveTag {
+                name: req_str(args, "name")?.to_owned(),
+            },
             other => {
                 return Err(DaemonError::InvalidParams(format!(
                     "unknown frame_mutate op '{other}'"
@@ -952,9 +982,141 @@ impl PixelEngine {
                 }
                 export_png_atomic(&resolved, doc, 0, Some(&confined_root))?;
             }
+            "owo_mux_ambient" => {
+                let ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                let (manifest_path, png_path, gif_path) = match ext.as_deref() {
+                    Some("json") => (
+                        resolved.clone(),
+                        resolved.with_extension("png"),
+                        resolved.with_extension("gif"),
+                    ),
+                    Some("png") => (
+                        resolved.with_extension("json"),
+                        resolved.clone(),
+                        resolved.with_extension("gif"),
+                    ),
+                    _ => {
+                        return Err(DaemonError::InvalidParams(
+                            "owo_mux_ambient export path must end with '.json' or '.png'".into(),
+                        ));
+                    }
+                };
+                let sheet_png_name = png_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(DaemonError::PathRejected {
+                        reason: "missing_sheet_png_file_name",
+                    })?
+                    .to_owned();
+                let default_id = manifest_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom_ambient")
+                    .to_ascii_lowercase();
+                let id = match args.get("id") {
+                    None => default_id,
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams("id must be a string".into()));
+                    }
+                };
+                let label = optional_bounded_str(args, "label", &id)?;
+                let fps = req_u32_default(args, "fps", OWO_MUX_AMBIENT_DEFAULT_FPS)?;
+                let tag_name = match args.get("tag") {
+                    None => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams("tag must be a string".into()));
+                    }
+                };
+                let loop_animation = match args.get("loop") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams("loop must be a boolean".into()));
+                    }
+                };
+                let include_gif_preview = match args.get("gif_preview") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams(
+                            "gif_preview must be a boolean".into(),
+                        ));
+                    }
+                };
+                let options = OwoMuxAmbientOptions {
+                    id: id.clone(),
+                    label: label.clone(),
+                    fps,
+                    tag_name,
+                    loop_animation,
+                    sheet_png_name,
+                    include_gif_preview,
+                };
+                let gif_opt = if include_gif_preview {
+                    Some(gif_path.as_path())
+                } else {
+                    None
+                };
+                let exported = export_owo_mux_ambient_atomic(
+                    &manifest_path,
+                    &png_path,
+                    gif_opt,
+                    doc,
+                    &options,
+                    Some(&confined_root),
+                )?;
+                let notif = PixelEventNotification {
+                    topic: TOPIC_DOC_CHANGED.to_owned(),
+                    seq: self.alloc_event_seq(),
+                    doc_id: Some(doc_id.clone()),
+                    revision,
+                    actor: format_actor(&actor),
+                    batch_id: None,
+                    dirty_rect: None,
+                    layer_id: None,
+                    frame_id: None,
+                    kind: "doc_exported".to_owned(),
+                    label: Some("owo_mux_ambient".to_owned()),
+                    takeover_active: None,
+                };
+                return Ok((
+                    json!({
+                        "doc_id": doc_id,
+                        "format": "owo_mux_ambient",
+                        "id": id,
+                        "label": label,
+                        "path": manifest_path.to_string_lossy(),
+                        "manifest_path": manifest_path.to_string_lossy(),
+                        "sheet_png_path": png_path.to_string_lossy(),
+                        "gif_preview_path": if exported.gif_preview_written {
+                            Value::String(gif_path.to_string_lossy().into_owned())
+                        } else {
+                            Value::Null
+                        },
+                        "width": exported.width,
+                        "height": exported.height,
+                        "sheet_width": exported.sheet_width,
+                        "sheet_height": exported.sheet_height,
+                        "fps": exported.fps,
+                        "frame_count": exported.frame_count,
+                        "frame_durations_ms": exported.frame_durations_ms,
+                        "loop": loop_animation,
+                        "sheet_blake3": exported.sheet_blake3,
+                        "manifest_blake3": exported.manifest_blake3,
+                        "bundle_blake3": exported.bundle_blake3,
+                        "revision": revision,
+                    }),
+                    vec![notif],
+                ));
+            }
             other => {
                 return Err(DaemonError::InvalidParams(format!(
-                    "unsupported export format '{other}' (expected 'opix' or 'png')"
+                    "unsupported export format '{other}' (expected 'opix', 'png', or 'owo_mux_ambient')"
                 )));
             }
         }

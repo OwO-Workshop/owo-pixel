@@ -153,7 +153,7 @@ fn parse_subcommand_flags(
             }
             "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
             | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
-            | "--reason" => {
+            | "--reason" | "--id" | "--tag" | "--direction" => {
                 let val = next_val(i, flag)?;
                 let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::String(val.to_owned()));
@@ -161,7 +161,7 @@ fn parse_subcommand_flags(
             }
             "--width" | "--height" | "--x" | "--y" | "--w" | "--h" | "--layer-id"
             | "--frame-id" | "--frame-index" | "--index" | "--duration-ms" | "--opacity"
-            | "--seed" => {
+            | "--seed" | "--fps" | "--from-frame" | "--to-frame" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))
@@ -170,12 +170,12 @@ fn parse_subcommand_flags(
                 map.insert(key, Value::from(n));
                 i += 2;
             }
-            "--visible" | "--locked" => {
+            "--visible" | "--locked" | "--loop" | "--gif-preview" => {
                 let raw = next_val(i, flag)?;
                 let b: bool = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be 'true' or 'false'"))
                 })?;
-                let key = flag.trim_start_matches("--").to_owned();
+                let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::Bool(b));
                 i += 2;
             }

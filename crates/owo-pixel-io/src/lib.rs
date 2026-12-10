@@ -1,5 +1,6 @@
 //! File format codecs for OwO Pixel (`.opix`, PNG, GIF, JSON, CLUT, `.aseprite`).
 
+mod ambient;
 mod aseprite;
 mod clut;
 mod error;
@@ -10,6 +11,16 @@ mod opix;
 mod png;
 mod spritesheet;
 
+pub use ambient::{
+    OWO_MUX_AMBIENT_DEFAULT_FPS, OWO_MUX_AMBIENT_DEFAULT_FRAME_DURATION_MS,
+    OWO_MUX_AMBIENT_DEFAULT_HEIGHT, OWO_MUX_AMBIENT_DEFAULT_WIDTH, OWO_MUX_AMBIENT_MAX_FPS,
+    OWO_MUX_AMBIENT_MAX_HEIGHT, OWO_MUX_AMBIENT_MAX_ID_BYTES, OWO_MUX_AMBIENT_MAX_LABEL_BYTES,
+    OWO_MUX_AMBIENT_MAX_WIDTH, OWO_MUX_AMBIENT_MIN_FPS, OWO_MUX_AMBIENT_MIN_HEIGHT,
+    OWO_MUX_AMBIENT_MIN_WIDTH, OWO_MUX_AMBIENT_SCHEMA_VERSION, OwoMuxAmbientBundle,
+    OwoMuxAmbientExportResult, OwoMuxAmbientOptions, encode_owo_mux_ambient,
+    export_owo_mux_ambient_atomic, validate_owo_mux_ambient_dimensions,
+    validate_owo_mux_ambient_id,
+};
 pub use aseprite::{
     ASEPRITE_FRAME_MAGIC, ASEPRITE_HEADER_MAGIC, AsepriteDecodeLimits, AsepriteDecodeOutput,
     AsepriteWarning, CHUNK_CEL, CHUNK_LAYER, CHUNK_PALETTE, CHUNK_SLICE, CHUNK_TAGS, CHUNK_TILESET,
