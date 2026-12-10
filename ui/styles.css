@@ -695,7 +695,10 @@
   padding: 0;
   background: transparent;
   border: none;
-  color: var(--owo-text-secondary, #b8b6b0);
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  color: inherit;
   cursor: pointer;
 }
 
@@ -869,12 +872,13 @@
 }
 
 .pixel-ruler-cell {
-  min-width: 48px;
+  flex: 0 0 56px;
+  width: 56px;
   height: 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 6px;
+  padding: 0 4px;
   background: transparent;
   color: var(--owo-text-muted, #8c8f96);
   border: 1px solid transparent;
@@ -891,13 +895,14 @@
 }
 
 .pixel-cel-cell {
-  min-width: 48px;
+  flex: 0 0 56px;
+  width: 56px;
   height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 0 6px;
+  padding: 0 4px;
   background: var(--owo-bg-surface, #121417);
   color: var(--owo-text-secondary, #b8b6b0);
   border: 1px solid var(--owo-border-subtle, #262930);
@@ -954,18 +959,6 @@
 .pixel-dialog::backdrop {
   background: rgba(0, 0, 0, 0.58);
   backdrop-filter: blur(2px);
-}
-
-.pixel-dialog-header,
-.pixel-dialog-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.pixel-dialog-footer {
-  justify-content: flex-end;
-  gap: var(--owo-space-2, 8px);
 }
 
 .pixel-wh-row {

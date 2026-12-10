@@ -236,7 +236,6 @@ export function resolveStagePalette(themeVars = {}) {
 
   if (isLight) {
     return Object.freeze({
-      isLight: true,
       checkerA: "#e5eaf0",
       checkerB: "#f8fafc",
       gridLine: "rgba(15, 23, 42, 0.14)",
@@ -251,7 +250,6 @@ export function resolveStagePalette(themeVars = {}) {
     });
   }
   return Object.freeze({
-    isLight: false,
     checkerA: "#1b1d24",
     checkerB: "#232630",
     gridLine: "rgba(255, 255, 255, 0.14)",
@@ -278,9 +276,6 @@ export function readDocumentStagePalette() {
     colorScheme,
     borderAccent: get("--owo-border-accent"),
     borderAccentRgb: get("--owo-border-accent-rgb"),
-    borderSubtle: get("--owo-border-subtle"),
-    bgSurface: get("--owo-bg-surface"),
-    bgPanel: get("--owo-bg-panel"),
     textPrimary: get("--owo-text-primary"),
   });
 }
@@ -307,7 +302,7 @@ export class Canvas2DRenderer {
     this.selectionPreview = null;
     this.mirrorMode = "none";
     this.pendingDirtyCount = 0;
-    this.themePalette = options.themePalette || readDocumentStagePalette();
+    this.themePalette = opts.themePalette || readDocumentStagePalette();
     this._rafScheduled = false;
     this._stagingCanvas = null;
     this._stagingCtx = null;
@@ -337,12 +332,6 @@ export class Canvas2DRenderer {
         // Share staging backing buffer so applyPatch stays O(dirty_rect) with zero full-frame copies.
         this.framebuffer = this._stagingImage.data;
       }
-    }
-  }
-
-  setThemePalette(palette) {
-    if (palette && typeof palette === "object") {
-      this.themePalette = palette;
     }
   }
 
@@ -652,9 +641,12 @@ export class Canvas2DRenderer {
         ctx.fillStyle = `rgba(${pal.pulseFillRgb}, ${(alpha * 0.32).toFixed(3)})`;
         ctx.fillRect(sx, sy, sw, sh);
         if (typeof ctx.strokeRect === "function") {
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, alpha);
           ctx.strokeStyle = pal.pulseStroke;
           ctx.lineWidth = 1.5;
           ctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(1, sw - 1), Math.max(1, sh - 1));
+          ctx.restore();
         }
       }
       ctx.restore();

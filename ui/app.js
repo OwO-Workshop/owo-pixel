@@ -718,7 +718,7 @@ function initEditorShell() {
       lockBtn.title = layer.locked ? "Unlock layer" : "Lock layer";
       lockBtn.setAttribute("aria-label", layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`);
       lockBtn.setAttribute("aria-pressed", String(layer.locked));
-      lockBtn.appendChild(createSvgIcon(layer.locked ? "lock" : "unlock", 13, "pixel-layer-icon"));
+      lockBtn.appendChild(createSvgIcon(layer.locked ? "lock" : "unlock", 13));
       lockBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         setLayerLocked(layer.id, !layer.locked);
@@ -731,7 +731,7 @@ function initEditorShell() {
       visBtn.title = layer.visible ? "Hide layer" : "Show layer";
       visBtn.setAttribute("aria-label", layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`);
       visBtn.setAttribute("aria-pressed", String(layer.visible));
-      visBtn.appendChild(createSvgIcon(layer.visible ? "eye" : "eyeOff", 14, "pixel-layer-icon"));
+      visBtn.appendChild(createSvgIcon(layer.visible ? "eye" : "eyeOff", 14));
       visBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         setLayerVisible(layer.id, !layer.visible);
@@ -875,7 +875,6 @@ function initEditorShell() {
     if (timelinePlayBtn) {
       const playing = timeline.state === "playing";
       const label = document.createElement("span");
-      label.className = "pixel-play-label";
       label.textContent = playing ? "Pause" : "Play";
       timelinePlayBtn.replaceChildren(
         createSvgIcon(playing ? "pause" : "play", 13, "pixel-transport-icon"),
@@ -891,7 +890,7 @@ function initEditorShell() {
       timelineNextBtn.disabled = frameCount <= 1;
     }
     if (timelineStopBtn instanceof HTMLButtonElement) {
-      timelineStopBtn.disabled = timeline.state !== "playing" && timeline.activeFrameIndex === 0;
+      timelineStopBtn.disabled = timeline.state === "stopped" && timeline.activeFrameIndex === 0;
     }
     if (timelineDelFrameBtn instanceof HTMLButtonElement) {
       timelineDelFrameBtn.disabled = frameCount <= 1;
@@ -988,7 +987,6 @@ function initEditorShell() {
         const row = document.createElement("div");
         row.className = "pixel-timeline-row";
         row.setAttribute("role", "row");
-        row.dataset.activeLayer = String(layer.id === state.activeLayerId);
 
         const label = document.createElement("span");
         label.className = "pixel-timeline-row-label";
@@ -1255,7 +1253,7 @@ function initEditorShell() {
     return res;
   }
 
-  // Theme switcher across all 9 OwO themes
+  // Theme switcher across all 9 OwO themes (including external OwOUI.applyTheme events)
   if (themeSelect instanceof HTMLSelectElement) {
     themeSelect.addEventListener("change", () => {
       const owo = globalThis.OwOUI;
@@ -1268,6 +1266,14 @@ function initEditorShell() {
       renderer.scheduleRender();
     });
   }
+  document.documentElement?.addEventListener?.("owo:theme-change", (ev) => {
+    const nextTheme = ev?.detail?.theme || document.documentElement?.dataset?.owoTheme;
+    if (themeSelect instanceof HTMLSelectElement && typeof nextTheme === "string" && nextTheme) {
+      themeSelect.value = nextTheme;
+    }
+    renderer.refreshThemePalette();
+    renderer.scheduleRender();
+  });
 
   document.getElementById("zoom-in-btn")?.addEventListener("click", () => {
     renderer.setZoom(stepZoom(renderer.zoom, 1));

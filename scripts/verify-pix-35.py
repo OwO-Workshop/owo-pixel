@@ -14,115 +14,30 @@
 from __future__ import annotations
 
 import argparse
-import functools
 import http.server
+import importlib.util
 import json
 import os
 import re
 import shutil
 import socketserver
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-REQUIRED_ROOT_TOKENS = (
-    "--owo-space-1",
-    "--owo-space-2",
-    "--owo-space-3",
-    "--owo-space-4",
-    "--owo-space-5",
-    "--owo-space-6",
-    "--owo-space-8",
-    "--owo-radius-sm",
-    "--owo-radius-md",
-    "--owo-radius-lg",
-    "--owo-radius-pill",
-    "--owo-font-display",
-    "--owo-font-mono",
-    "--owo-font-sans",
-)
-
-ALL_THEMES = (
-    "owo_brass",
-    "midnight",
-    "nord",
-    "gruvbox",
-    "catppuccin",
-    "tokyo_night",
-    "monochrome_dark",
-    "slate_light",
-    "monochrome_light",
-)
-
-LIGHT_THEMES = {"slate_light", "monochrome_light"}
-
 CSS_URL_RE = re.compile(r"""url\(\s*['"]?([^)'"]+)['"]?\s*\)""", re.IGNORECASE)
 HTML_ASSET_RE = re.compile(r"""(?:href|src)\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
 
 
-def check_css_comments_and_root_tokens(css_text: str) -> list[dict[str, str]]:
-    """Verify CSS block comments are balanced and :root exposes all required tokens."""
-    errors: list[dict[str, str]] = []
-    # Walk comments strictly so unclosed /* is caught even if followed by another /* ... */.
-    idx = 0
-    n = len(css_text)
-    stripped_parts: list[str] = []
-    while idx < n:
-        start = css_text.find("/*", idx)
-        if start == -1:
-            stripped_parts.append(css_text[idx:])
-            break
-        stripped_parts.append(css_text[idx:start])
-        end = css_text.find("*/", start + 2)
-        if end == -1:
-            errors.append(
-                {
-                    "code": "unclosed_css_comment",
-                    "field": "ui/tokens/tokens.css",
-                    "message": f"unclosed CSS block comment starting at offset {start}",
-                }
-            )
-            break
-        # Detect swallowed nested /* inside a comment (classic unclosed header comment bug).
-        inner = css_text[start + 2 : end]
-        if "/*" in inner:
-            errors.append(
-                {
-                    "code": "swallowed_css_comment",
-                    "field": "ui/tokens/tokens.css",
-                    "message": f"unclosed block comment swallowed a subsequent '/*' before offset {end}",
-                }
-            )
-        idx = end + 2
-
-    stripped = "".join(stripped_parts)
-    root_match = re.search(r":root\s*\{([^}]*)\}", stripped, flags=re.DOTALL)
-    if not root_match:
-        errors.append(
-            {
-                "code": "missing_root_block",
-                "field": "ui/tokens/tokens.css",
-                "message": "no top-level :root { ... } block found after stripping comments",
-            }
-        )
-        return errors
-
-    root_body = root_match.group(1)
-    found_tokens = set(re.findall(r"(--owo-[a-z0-9-]+)\s*:", root_body))
-    for tok in REQUIRED_ROOT_TOKENS:
-        if tok not in found_tokens:
-            errors.append(
-                {
-                    "code": "missing_root_token",
-                    "field": f"ui/tokens/tokens.css:{tok}",
-                    "message": f"missing required :root token {tok}",
-                }
-            )
-    return errors
+def _load_verify_pix_01(repo_root: Path) -> Any:
+    spec = importlib.util.spec_from_file_location("verify_pix_01", repo_root / "scripts/verify-pix-01.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def check_local_css_urls(css_path: Path, ui_root: Path) -> list[dict[str, str]]:
@@ -162,12 +77,15 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     ui_root = repo_root / "ui"
 
-    # 1. tokens.css balanced comments & :root tokens
+    v01 = _load_verify_pix_01(repo_root)
+
+    # 1. tokens.css balanced comments & :root tokens (shared validator from verify-pix-01.py)
     tokens_path = ui_root / "tokens/tokens.css"
     if not tokens_path.is_file():
         errors.append({"code": "missing_file", "field": "ui/tokens/tokens.css", "message": "tokens.css missing"})
     else:
-        errors.extend(check_css_comments_and_root_tokens(tokens_path.read_text(encoding="utf-8")))
+        for v in v01.check_css_tokens("ui/tokens/tokens.css", tokens_path.read_text(encoding="utf-8")):
+            errors.append({"code": v["code"], "field": v["file"], "message": v["message"]})
 
     # 2. Vendored owo-pixel.svg matches canonical .owo-spec icon
     spec_svg = repo_root / ".owo-spec/assets/product-icons/svg/owo-pixel.svg"
@@ -233,13 +151,6 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
         )
 
     # 6. verify-pix-01.py CSP tree check
-    sys.path.insert(0, str(repo_root / "scripts"))
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("verify_pix_01", repo_root / "scripts/verify-pix-01.py")
-    assert spec and spec.loader
-    v01 = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(v01)
     csp_viols = v01.check_ui_tree(ui_root)
     for v in csp_viols:
         errors.append({"code": f"csp:{v['code']}", "field": v["file"], "message": v["message"]})
@@ -253,8 +164,6 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
 
 
 def _start_static_server(ui_root: Path) -> tuple[socketserver.TCPServer, int]:
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ui_root))
-
     class QuietHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, directory=str(ui_root), **kwargs)
@@ -368,9 +277,7 @@ for (const name of themes) {
   const palette = resolveStagePalette({
     colorScheme: vars['color-scheme'],
     borderAccent: vars['--owo-border-accent'],
-    borderSubtle: vars['--owo-border-subtle'],
-    bgSurface: vars['--owo-bg-surface'],
-    bgPanel: vars['--owo-bg-panel'],
+    borderAccentRgb: vars['--owo-border-accent-rgb'],
     textPrimary: vars['--owo-text-primary'],
   });
 

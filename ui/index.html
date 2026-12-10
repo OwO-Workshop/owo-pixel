@@ -61,7 +61,7 @@
     </header>
 
     <aside id="tool-dock" class="pixel-dock pixel-left-dock" aria-label="Tool dock">
-      <section class="pixel-panel pixel-tool-panel" aria-label="Drawing tools">
+      <section class="pixel-panel" aria-label="Drawing tools">
         <div class="pixel-dock-header">
           <h2>Tools</h2>
         </div>
@@ -240,10 +240,12 @@
 
       <section id="agent-feed-dock" class="pixel-panel" aria-label="Live agent action feed">
         <div class="pixel-dock-header">
-          <button id="agent-feed-toggle" type="button" class="pixel-feed-toggle" aria-expanded="true" aria-controls="agent-feed-list">
-            <svg class="pixel-feed-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <h2>Live Feed</h2>
-          </button>
+          <h2>
+            <button id="agent-feed-toggle" type="button" class="pixel-feed-toggle" aria-expanded="true" aria-controls="agent-feed-list">
+              <svg class="pixel-feed-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Live Feed</span>
+            </button>
+          </h2>
           <span id="agent-feed-count" class="owo-mono owo-muted">0 ops</span>
         </div>
         <ul id="agent-feed-list" class="pixel-feed-list owo-mono" aria-live="polite"></ul>
@@ -258,7 +260,7 @@
           </button>
           <button id="timeline-play-btn" type="button" class="owo-btn pixel-btn-sm pixel-transport-play" aria-pressed="false" title="Play / Pause (Space)">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5 3.2L12.5 8 5 12.8V3.2z" fill="currentColor"/></svg>
-            <span class="pixel-play-label">Play</span>
+            <span>Play</span>
           </button>
           <button id="timeline-stop-btn" type="button" class="owo-btn pixel-btn-sm pixel-icon-btn" aria-label="Stop playback" title="Stop playback">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/></svg>
@@ -306,11 +308,11 @@
   </div>
 
   <dialog id="export-dialog" class="pixel-dialog owo-card" aria-labelledby="export-dialog-title">
-    <div class="pixel-dialog-header owo-card-header">
+    <div class="owo-card-header">
       <h2 id="export-dialog-title">Export Asset</h2>
       <button id="export-close-btn" type="button" class="owo-btn owo-btn-ghost pixel-btn-sm pixel-icon-btn" aria-label="Close export dialog">✕</button>
     </div>
-    <div class="pixel-dialog-body owo-card-body">
+    <div class="owo-card-body">
       <div class="pixel-form-grid">
         <label class="pixel-field-label" for="export-preset-select">Preset</label>
         <select id="export-preset-select" class="pixel-select" aria-label="Export preset">
@@ -346,18 +348,18 @@
       </div>
       <p id="export-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Ready · confined to workspace root</p>
     </div>
-    <div class="pixel-dialog-footer owo-card-footer">
+    <div class="owo-card-footer">
       <button id="export-cancel-btn" type="button" class="owo-btn">Cancel</button>
       <button id="export-run-btn" type="button" class="owo-btn owo-btn-primary">Export Now</button>
     </div>
   </dialog>
 
   <dialog id="canvas-size-dialog" class="pixel-dialog owo-card" aria-labelledby="canvas-size-dialog-title">
-    <div class="pixel-dialog-header owo-card-header">
+    <div class="owo-card-header">
       <h2 id="canvas-size-dialog-title">Canvas Dimensions</h2>
       <button id="canvas-size-close-btn" type="button" class="owo-btn owo-btn-ghost pixel-btn-sm pixel-icon-btn" aria-label="Close canvas dimensions dialog">✕</button>
     </div>
-    <div class="pixel-dialog-body owo-card-body">
+    <div class="owo-card-body">
       <div class="pixel-form-grid">
         <label class="pixel-field-label" for="canvas-mode-select">Action</label>
         <select id="canvas-mode-select" class="pixel-select" aria-label="Canvas action mode">
@@ -390,7 +392,7 @@
       </div>
       <p id="canvas-size-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Valid range: 1..2048 × 1..2048</p>
     </div>
-    <div class="pixel-dialog-footer owo-card-footer">
+    <div class="owo-card-footer">
       <button id="canvas-size-cancel-btn" type="button" class="owo-btn">Cancel</button>
       <button id="canvas-size-apply-btn" type="button" class="owo-btn owo-btn-primary">Apply</button>
     </div>
