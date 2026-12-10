@@ -181,6 +181,7 @@ fn fuzz_10k_concurrent_ops_storms_and_traversal_probes() {
     // Part B: Live AF_UNIX concurrent client storm + disconnect/reconnect + malformed frames.
     let server = DaemonServer::bind(DaemonOptions {
         config: PixelConfig::default(),
+        config_path: None,
         state_dir: state_dir.clone(),
         control_socket_path: sock.clone(),
         owod_socket_path: None,

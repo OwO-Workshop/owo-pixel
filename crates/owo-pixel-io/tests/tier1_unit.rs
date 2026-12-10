@@ -301,16 +301,12 @@ fn erased_empty_cel_and_oversized_rgba_palette_are_handled_cleanly() {
         decoded.document.composite_frame_hash(0).expect("decoded")
     );
 
-    // 2. Rgba32 palette exceeding 256 entries fails closed on encode (matching decode cap).
-    let oversized = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None)
-        .expect("core allows >256 rgba palette");
-    doc.set_palette(oversized).expect("set palette");
-    assert!(matches!(
-        encode_document(&doc),
-        Err(IoError::LimitExceeded {
-            kind: "palette_entries",
-            limit: 256,
-            requested: 257,
+    // 2. Rgba32 palette exceeding 256 entries now fails closed at construction in core (matching decode cap).
+    assert_eq!(
+        Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None),
+        Err(owo_pixel_core::CoreError::PaletteSizeExceeded {
+            max_entries: 256,
+            len: 257,
         })
-    ));
+    );
 }

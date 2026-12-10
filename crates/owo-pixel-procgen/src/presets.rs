@@ -224,22 +224,32 @@ impl BiomePreset {
     }
 
     /// Build the canonical CLUT `Palette` for this preset and `ColorMode`.
+    ///
+    /// Reserves index `0` as `Rgba8::TRANSPARENT` (`transparent_index: Some(0)`) for indexed modes
+    /// so subsequent sparse cel painting and `palette_quantize` always have a valid empty index.
     pub fn palette(self, mode: ColorMode) -> Palette {
         let stops = self.clut16_stops();
         match mode {
             ColorMode::Indexed4 => {
-                let entries = stops.to_vec();
+                let mut entries = Vec::with_capacity(MAX_PALETTE_INDEXED4);
+                entries.push(Rgba8::TRANSPARENT);
+                for idx in 0..(MAX_PALETTE_INDEXED4 - 1) {
+                    let t = I16F16::from_bits(((idx as i32) << 16) / 14);
+                    entries.push(sample_ramp(&stops, t));
+                }
                 debug_assert_eq!(entries.len(), MAX_PALETTE_INDEXED4);
-                Palette::new(ColorMode::Indexed4, entries, None)
+                Palette::new(ColorMode::Indexed4, entries, Some(0))
                     .unwrap_or_else(|_| Palette::default_for_mode(ColorMode::Indexed4))
             }
             ColorMode::Indexed8 => {
                 let mut entries = Vec::with_capacity(MAX_PALETTE_INDEXED8);
-                for idx in 0..MAX_PALETTE_INDEXED8 {
-                    let t = I16F16::from_bits(((idx as i32) << 16) / 255);
+                entries.push(Rgba8::TRANSPARENT);
+                for idx in 0..(MAX_PALETTE_INDEXED8 - 1) {
+                    let t = I16F16::from_bits(((idx as i32) << 16) / 254);
                     entries.push(sample_ramp(&stops, t));
                 }
-                Palette::new(ColorMode::Indexed8, entries, None)
+                debug_assert_eq!(entries.len(), MAX_PALETTE_INDEXED8);
+                Palette::new(ColorMode::Indexed8, entries, Some(0))
                     .unwrap_or_else(|_| Palette::default_for_mode(ColorMode::Indexed8))
             }
             ColorMode::Rgba32 => Palette::default_for_mode(ColorMode::Rgba32),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::error::DaemonError;
-use crate::parity::{ParityToolSpec, find_by_cli_subcommand};
+use crate::parity::{ParityToolSpec, ToolTier, find_by_cli_subcommand};
 use crate::paths::{default_control_socket_path, reject_traversal_or_control};
 
 /// Parsed CLI invocation ready to dispatch over `owo-ctl/v1`.
@@ -92,7 +92,9 @@ pub fn parse_cli_invocation(args: &[String]) -> Result<CliInvocation, DaemonErro
     };
 
     let mut arguments = parse_subcommand_flags(&rest, &mut socket_path, &mut actor_override)?;
-    if let Some(actor) = actor_override {
+    if let Some(actor) = actor_override
+        && parity_spec.is_none_or(|spec| spec.tier != ToolTier::ReadOnly)
+    {
         arguments.insert("actor".into(), Value::String(actor));
     }
 
@@ -153,7 +155,7 @@ fn parse_subcommand_flags(
             }
             "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
             | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
-            | "--reason" | "--id" | "--tag" | "--direction" => {
+            | "--reason" | "--id" | "--tag" | "--direction" | "--dither" => {
                 let val = next_val(i, flag)?;
                 let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::String(val.to_owned()));
@@ -161,7 +163,7 @@ fn parse_subcommand_flags(
             }
             "--width" | "--height" | "--x" | "--y" | "--w" | "--h" | "--layer-id"
             | "--frame-id" | "--frame-index" | "--index" | "--duration-ms" | "--opacity"
-            | "--seed" | "--fps" | "--from-frame" | "--to-frame" => {
+            | "--seed" | "--fps" | "--from-frame" | "--to-frame" | "--clut-bits" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))

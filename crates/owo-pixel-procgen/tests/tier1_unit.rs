@@ -5,7 +5,10 @@
 //! and fractal combinators, Bayer 2x2/4x4/8x8 threshold invariants,
 //! and integer RGB CLUT quantization.
 
-use owo_pixel_core::{ColorMode, Palette, Rgba8, Rgba32Buffer};
+use owo_pixel_core::{
+    CanvasSize, ColorMode, Document, LayerKind, Palette, PixelValue, Rgba8, Rgba32Buffer,
+    palette_quantize,
+};
 use owo_pixel_procgen::{
     BayerMatrix, BiomePreset, ChaCha8Rng, FractalConfig, FractalMode, I16F16, MAX_TOROIDAL_PERIOD,
     NoiseKind, ProcgenError, SplitMix64, ToroidalPeriod, generate_preset_with_palette,
@@ -260,7 +263,9 @@ fn review_regressions_ramp_peak_toroidal_wrap_and_palette_precheck() {
         let stops = preset.clut16_stops();
         let pal8 = preset.palette(ColorMode::Indexed8);
         assert_eq!(pal8.entries().len(), 256);
-        assert_eq!(pal8.entries()[0], stops[0], "{preset:?} entry 0");
+        assert_eq!(pal8.transparent_index(), Some(0));
+        assert_eq!(pal8.entries()[0], Rgba8::TRANSPARENT, "{preset:?} entry 0");
+        assert_eq!(pal8.entries()[1], stops[0], "{preset:?} entry 1");
         assert_eq!(pal8.entries()[255], stops[15], "{preset:?} entry 255");
     }
 
@@ -284,4 +289,73 @@ fn review_regressions_ramp_peak_toroidal_wrap_and_palette_precheck() {
         ),
         Err(ProcgenError::EmptyOpaquePalette)
     );
+}
+
+#[test]
+fn biome_preset_palettes_keep_indexed4_and_indexed8_paintable_and_quantizable() {
+    let size = CanvasSize::new(16, 16).expect("16x16");
+    for mode in [ColorMode::Indexed4, ColorMode::Indexed8] {
+        for preset in BiomePreset::ALL {
+            let generated =
+                owo_pixel_procgen::generate_preset(preset, 42, 16, 16, mode, BayerMatrix::Bayer4x4)
+                    .expect("generate preset");
+            assert_eq!(
+                generated.palette.transparent_index(),
+                Some(0),
+                "{preset:?} {mode:?} must reserve transparent_index = Some(0)"
+            );
+            assert_eq!(generated.palette.entries()[0], Rgba8::TRANSPARENT);
+
+            let mut doc = Document::new(size, mode).expect("doc");
+            let f0 = doc.frame_id(0).expect("f0");
+            doc.set_palette(generated.palette.clone()).expect("set pal");
+            let l0 = doc.root_layers()[0];
+            doc.put_cel(l0, f0, 0, 0, generated.buffer)
+                .expect("put generated cel");
+
+            // Adding a new layer and painting on a sparse cel must NOT fail with NoTransparentPaletteIndex.
+            let l1 = doc
+                .add_layer("overlay", LayerKind::Image, None)
+                .expect("add layer");
+            doc.set_pixel(l1, f0, 3, 4, PixelValue::Index(1))
+                .expect("painting on new cel after biome preset must succeed");
+
+            // palette_quantize must also succeed with the biome palette.
+            let quant_pal = preset.palette(mode);
+            palette_quantize(&mut doc, quant_pal, None)
+                .expect("palette_quantize after biome preset must succeed");
+        }
+    }
+}
+
+#[test]
+fn brick_160x18_toroidal_determinism_and_all_8_clut16_stops() {
+    for preset in BiomePreset::ALL {
+        let stops = preset.clut16_stops();
+        assert_eq!(stops.len(), 16);
+        for (i, c) in stops.iter().enumerate() {
+            assert_eq!(c.a, 255, "{preset:?} stop {i} must be opaque");
+        }
+    }
+    let a = owo_pixel_procgen::generate_preset(
+        BiomePreset::Brick,
+        777,
+        160,
+        18,
+        ColorMode::Indexed4,
+        BayerMatrix::Bayer4x4,
+    )
+    .expect("brick 160x18 a");
+    let b = owo_pixel_procgen::generate_preset(
+        BiomePreset::Brick,
+        777,
+        160,
+        18,
+        ColorMode::Indexed4,
+        BayerMatrix::Bayer4x4,
+    )
+    .expect("brick 160x18 b");
+    assert_eq!(a.blake3_hash(), b.blake3_hash());
+    assert_eq!(a.buffer.width(), 160);
+    assert_eq!(a.buffer.height(), 18);
 }

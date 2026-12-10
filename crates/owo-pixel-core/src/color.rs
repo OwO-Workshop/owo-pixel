@@ -85,21 +85,20 @@ impl Palette {
 
     /// Validate that palette length and transparent index satisfy `mode`'s CLUT bounds.
     pub(crate) fn validate_for_mode(&self, mode: ColorMode) -> Result<(), CoreError> {
-        if let Some(max_entries) = mode.max_palette_entries() {
-            if self.entries.len() > max_entries {
-                return Err(CoreError::PaletteSizeExceeded {
-                    max_entries,
-                    len: self.entries.len(),
-                });
-            }
-            if let Some(idx) = self.transparent_index
-                && usize::from(idx) >= max_entries
-            {
-                return Err(CoreError::InvalidPaletteIndex {
-                    index: idx,
-                    max_entries,
-                });
-            }
+        let max_entries = mode.max_palette_entries().unwrap_or(MAX_PALETTE_INDEXED8);
+        if self.entries.len() > max_entries {
+            return Err(CoreError::PaletteSizeExceeded {
+                max_entries,
+                len: self.entries.len(),
+            });
+        }
+        if let Some(idx) = self.transparent_index
+            && usize::from(idx) >= max_entries
+        {
+            return Err(CoreError::InvalidPaletteIndex {
+                index: idx,
+                max_entries,
+            });
         }
         Ok(())
     }

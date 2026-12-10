@@ -43,6 +43,7 @@ impl LiveDaemon {
 
         let server = DaemonServer::bind(DaemonOptions {
             config: PixelConfig::default(),
+            config_path: None,
             state_dir,
             control_socket_path: socket.clone(),
             owod_socket_path: None,

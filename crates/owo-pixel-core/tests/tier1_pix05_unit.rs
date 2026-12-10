@@ -759,16 +759,15 @@ fn review_regressions_lasso_ellipse_mirror_flood_clip_and_palette_bounds() {
     assert_eq!(pdoc.palette().resolve(0), Rgba8::new(0, 0, 255, 255));
     assert_eq!(pdoc.palette().resolve(1), Rgba8::TRANSPARENT);
 
-    // 6. palette_quantize fails closed on >256 Rgba32 palette and all-transparent palette.
+    // 6. Palette::new fails closed on >256 Rgba32 palette, and palette_quantize rejects all-transparent palette.
     let mut qdoc = Document::new(size, ColorMode::Rgba32).expect("qdoc");
-    let huge_pal = Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None).expect("huge");
-    assert!(matches!(
-        palette_quantize(&mut qdoc, huge_pal, None),
+    assert_eq!(
+        Palette::new(ColorMode::Rgba32, vec![Rgba8::WHITE; 257], None),
         Err(CoreError::PaletteSizeExceeded {
             max_entries: 256,
             len: 257
         })
-    ));
+    );
     let all_trans =
         Palette::new(ColorMode::Rgba32, vec![Rgba8::TRANSPARENT], Some(0)).expect("trans");
     assert_eq!(
