@@ -1,6 +1,6 @@
 //! Canonical `owo-ctl/v1` Ability Manifest for `libexec/owo-pixeld` (`service_id = "pixel"`).
 //!
-//! All 15 canonical CLI/MCP parity commands are derived directly from [`crate::parity::PARITY_TOOLS`]
+//! All canonical CLI/MCP parity commands are derived directly from [`crate::parity::PARITY_TOOLS`]
 //! so `abilities.get`, `owo_pixel_*` MCP `tools/list`, and `bin/owo pixel` CLI share one schema.
 
 use serde::{Deserialize, Serialize};

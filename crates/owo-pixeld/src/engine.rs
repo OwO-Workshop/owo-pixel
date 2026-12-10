@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use owo_pixel_core::{
-    ActorId, CanvasSize, ColorMode, CommandBus, DirtyRect, Document, FrameId, Indexed8Buffer,
-    LayerId, LayerKind, PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind,
-    PixelValue, Rgba8, Rgba32Buffer, TagDirection,
+    ActorId, BayerMatrix as CoreBayerMatrix, CanvasSize, ColorMode, CommandBus, Connectivity,
+    DirtyRect, Document, FrameId, Indexed8Buffer, LayerId, LayerKind, MAX_CANVAS_DIM, MirrorMode,
+    PixelBuffer, PixelCommand, PixelEdit, PixelEvent, PixelEventKind, PixelValue, Rgba8,
+    Rgba32Buffer, SelectionMask, SelectionOp, TagDirection,
 };
 use owo_pixel_io::{
     OWO_MUX_AMBIENT_DEFAULT_FPS, OpixMetadata, OwoMuxAmbientOptions, encode_document,
@@ -36,6 +37,8 @@ const MAX_BEFORE_HASH_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_OPEN_DOCUMENTS: usize = 64;
 /// Maximum edits permitted inside a single `pixel.paint_batch` RPC call.
 pub const MAX_BATCH_EDITS: usize = 4_096;
+/// Maximum vertices permitted in a single `pixel.selection_op` lasso polygon.
+pub const MAX_LASSO_VERTICES: usize = 4_096;
 /// Maximum event payload bytes (`SPEC.md` §6.7: `4 KiB`).
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
 /// Maximum UTF-8 byte length for user-supplied batch labels and takeover reasons.
@@ -127,6 +130,7 @@ pub struct PixelEngine {
     config_path: Option<PathBuf>,
     allowed_roots: Vec<PathBuf>,
     docs: BTreeMap<String, CommandBus>,
+    selections: BTreeMap<String, SelectionMask>,
     takeover: HumanTakeoverLock,
     approvals: ApprovalStore,
     next_doc_seq: u64,
@@ -143,6 +147,7 @@ impl PixelEngine {
             config_path: None,
             allowed_roots,
             docs: BTreeMap::new(),
+            selections: BTreeMap::new(),
             takeover,
             approvals: ApprovalStore::in_memory(),
             next_doc_seq: 1,
@@ -165,6 +170,7 @@ impl PixelEngine {
             config_path,
             allowed_roots,
             docs: BTreeMap::new(),
+            selections: BTreeMap::new(),
             takeover,
             approvals,
             next_doc_seq: 1,
@@ -209,6 +215,7 @@ impl PixelEngine {
             "pixel.lock_engage" => self.cmd_lock_engage(args, now_ms),
             "pixel.lock_release" => self.cmd_lock_release(args, now_ms),
             "pixel.paint_batch" => self.cmd_paint_batch(args, now_ms),
+            "pixel.selection_op" => self.cmd_selection_op(args, now_ms),
             "pixel.layer_mutate" => self.cmd_layer_mutate(args, now_ms),
             "pixel.frame_mutate" => self.cmd_frame_mutate(args, now_ms),
             "pixel.palette_set" => self.cmd_palette_set(args, now_ms),
@@ -291,6 +298,19 @@ impl PixelEngine {
             let encoded = encode_document(bus.doc())?;
             hasher.update(&(encoded.len() as u64).to_le_bytes());
             hasher.update(&encoded);
+            if let Some(mask) = self.selections.get(doc_id)
+                && !mask.is_empty()
+            {
+                hasher.update(b":SEL:");
+                hasher.update(&mask.selected_count().to_le_bytes());
+                let w = mask.size().width();
+                let h = mask.size().height();
+                for y in 0..h {
+                    for x in 0..w {
+                        hasher.update(&[u8::from(mask.contains(x, y))]);
+                    }
+                }
+            }
         }
         Ok(hasher.finalize().to_hex().to_string())
     }
@@ -637,7 +657,40 @@ impl PixelEngine {
             });
         }
 
-        let color_mode = self.get_doc(&doc_id)?.doc().color_mode();
+        let (canvas_size, color_mode) = {
+            let doc = self.get_doc(&doc_id)?.doc();
+            (doc.size(), doc.color_mode())
+        };
+        let mirror_mode = parse_mirror_mode(args)?;
+        let dither_mode = parse_paint_dither_mode(args)?;
+        let dither_density = match args.get("dither_density") {
+            None => 128u8,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| {
+                    DaemonError::InvalidParams("dither_density must be an integer 0..=255".into())
+                })?,
+        };
+        let secondary_value = parse_optional_secondary_value(args, color_mode)?;
+        let tile_wrap = match args.get("tile_wrap") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(DaemonError::InvalidParams(
+                    "tile_wrap must be a boolean".into(),
+                ));
+            }
+        };
+
+        let active_selection = self
+            .selections
+            .get(&doc_id)
+            .filter(|m| !m.is_empty())
+            .cloned();
+
+        let cw = i32::from(canvas_size.width());
+        let ch = i32::from(canvas_size.height());
         let mut pixels = Vec::with_capacity(edits_val.len());
         for entry in edits_val {
             let obj = entry
@@ -645,8 +698,58 @@ impl PixelEngine {
                 .ok_or_else(|| DaemonError::InvalidParams("each edit must be an object".into()))?;
             let x = req_i32(obj, "x")?;
             let y = req_i32(obj, "y")?;
-            let value = parse_pixel_value(obj, color_mode)?;
-            pixels.push(PixelEdit { x, y, value });
+            let primary = parse_pixel_value(obj, color_mode)?;
+
+            for (px, py) in expand_mirror_coords(x, y, cw, ch, mirror_mode, tile_wrap) {
+                if !tile_wrap && (px < 0 || py < 0 || px >= cw || py >= ch) {
+                    // Preserve fail-closed OutOfBounds when unclipped & no symmetry/wrap,
+                    // otherwise skip OOB mirrored coordinates cleanly.
+                    if matches!(mirror_mode, MirrorMode::None) && active_selection.is_none() {
+                        pixels.push(PixelEdit {
+                            x: px,
+                            y: py,
+                            value: primary,
+                        });
+                    }
+                    continue;
+                }
+                let ux = px as u16;
+                let uy = py as u16;
+                if let Some(ref mask) = active_selection
+                    && !mask.contains(ux, uy)
+                {
+                    continue;
+                }
+                let value = apply_bayer_dither(
+                    dither_mode,
+                    ux,
+                    uy,
+                    primary,
+                    secondary_value,
+                    dither_density,
+                    color_mode,
+                );
+                pixels.push(PixelEdit {
+                    x: px,
+                    y: py,
+                    value,
+                });
+            }
+        }
+
+        let clipped_edits = pixels.len();
+        if pixels.is_empty() {
+            let revision = self.get_doc(&doc_id)?.revision();
+            return Ok((
+                json!({
+                    "doc_id": doc_id,
+                    "batch_id": Value::Null,
+                    "revision": revision,
+                    "dirty_rect": Value::Null,
+                    "clipped_edits": 0,
+                }),
+                Vec::new(),
+            ));
         }
 
         let bus = self.get_doc_mut(&doc_id)?;
@@ -683,6 +786,177 @@ impl PixelEngine {
                 "batch_id": batch_id.0,
                 "revision": revision,
                 "dirty_rect": dirty,
+                "clipped_edits": clipped_edits,
+            }),
+            vec![notif],
+        ))
+    }
+
+    fn cmd_selection_op(
+        &mut self,
+        args: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<(Value, Vec<PixelEventNotification>), DaemonError> {
+        let actor = parse_actor(args)?;
+        self.takeover.check_write_allowed(&actor, now_ms)?;
+        let doc_id = req_str(args, "doc_id")?.to_owned();
+        let op = req_str(args, "op")?;
+        let mode = parse_selection_combine_mode(args)?;
+        let wrap = match args.get("wrap") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(DaemonError::InvalidParams("wrap must be a boolean".into()));
+            }
+        };
+
+        let (size, revision) = {
+            let bus = self.get_doc(&doc_id)?;
+            (bus.doc().size(), bus.revision())
+        };
+
+        let next_mask = match op {
+            "clear" => SelectionMask::new_empty(size),
+            "select_all" => SelectionMask::new_full(size),
+            "invert" => {
+                let mut cur = self
+                    .selections
+                    .get(&doc_id)
+                    .cloned()
+                    .unwrap_or_else(|| SelectionMask::new_empty(size));
+                cur.invert();
+                cur
+            }
+            "marquee" => {
+                let x = req_i32(args, "x")?;
+                let y = req_i32(args, "y")?;
+                let w = req_i32(args, "w")?;
+                let h = req_i32(args, "h")?;
+                let max_span = i32::from(MAX_CANVAS_DIM) * 4;
+                if w <= 0 || h <= 0 || w > max_span || h > max_span {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "marquee w/h must be in 1..={max_span}"
+                    )));
+                }
+                let built = SelectionMask::from_rect(size, x, y, w, h, wrap, wrap);
+                combine_selection(self.selections.get(&doc_id), size, &built, mode)?
+            }
+            "lasso" => {
+                let raw_verts =
+                    args.get("vertices")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            DaemonError::InvalidParams("lasso requires vertices array".into())
+                        })?;
+                if raw_verts.len() < 3 {
+                    return Err(DaemonError::InvalidParams(
+                        "lasso requires at least 3 vertices".into(),
+                    ));
+                }
+                if raw_verts.len() > MAX_LASSO_VERTICES {
+                    return Err(DaemonError::LimitExceeded {
+                        kind: "lasso_vertices",
+                        limit: MAX_LASSO_VERTICES,
+                        requested: raw_verts.len(),
+                    });
+                }
+                let mut vertices = Vec::with_capacity(raw_verts.len());
+                for item in raw_verts {
+                    let (vx, vy) = parse_vertex(item)?;
+                    vertices.push((vx, vy));
+                }
+                let built = SelectionMask::from_lasso(size, &vertices, wrap, wrap);
+                combine_selection(self.selections.get(&doc_id), size, &built, mode)?
+            }
+            "wand" => {
+                let seed_x = req_i32(args, "x")?;
+                let seed_y = req_i32(args, "y")?;
+                let layer_id = LayerId(req_u32_default(args, "layer_id", 1)?);
+                let frame_id = FrameId(req_u32_default(args, "frame_id", 1)?);
+                let contiguous = match args.get("contiguous") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(DaemonError::InvalidParams(
+                            "contiguous must be a boolean".into(),
+                        ));
+                    }
+                };
+                let tolerance = match args.get("tolerance") {
+                    None => 0u8,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            DaemonError::InvalidParams(
+                                "tolerance must be an integer 0..=255".into(),
+                            )
+                        })?,
+                };
+                let connectivity = match args.get("connectivity") {
+                    None => Connectivity::Four,
+                    Some(v) => match v.as_u64() {
+                        Some(4) => Connectivity::Four,
+                        Some(8) => Connectivity::Eight,
+                        _ => {
+                            return Err(DaemonError::InvalidParams(
+                                "connectivity must be 4 or 8".into(),
+                            ));
+                        }
+                    },
+                };
+                let doc = self.get_doc(&doc_id)?.doc();
+                let built = magic_wand_mask(
+                    doc,
+                    layer_id,
+                    frame_id,
+                    seed_x,
+                    seed_y,
+                    connectivity,
+                    contiguous,
+                    tolerance,
+                    wrap,
+                )?;
+                combine_selection(self.selections.get(&doc_id), size, &built, mode)?
+            }
+            other => {
+                return Err(DaemonError::InvalidParams(format!(
+                    "unknown selection_op '{other}' (expected marquee, lasso, wand, select_all, clear, or invert)"
+                )));
+            }
+        };
+
+        let active = !next_mask.is_empty();
+        let selected_count = next_mask.selected_count();
+        let bounds = next_mask.bounds().map(DirtyRectJson::from);
+        if active {
+            self.selections.insert(doc_id.clone(), next_mask);
+        } else {
+            self.selections.remove(&doc_id);
+        }
+
+        let notif = PixelEventNotification {
+            topic: TOPIC_DOC_CHANGED.to_owned(),
+            seq: self.alloc_event_seq(),
+            doc_id: Some(doc_id.clone()),
+            revision,
+            actor: format_actor(&actor),
+            batch_id: None,
+            dirty_rect: bounds,
+            layer_id: None,
+            frame_id: None,
+            kind: "selection_changed".to_owned(),
+            label: Some(format!("selection.{op}")),
+            takeover_active: None,
+        };
+
+        Ok((
+            json!({
+                "doc_id": doc_id,
+                "op": op,
+                "active": active,
+                "selected_count": selected_count,
+                "bounds": bounds,
             }),
             vec![notif],
         ))
@@ -912,7 +1186,17 @@ impl PixelEngine {
             },
         };
         let generated = generate_preset(preset, seed, width, height, gen_mode, dither)?;
-        let cel_buffer = adapt_generated_buffer(generated.buffer, &generated.palette, doc_mode)?;
+        let mut cel_buffer =
+            adapt_generated_buffer(generated.buffer, &generated.palette, doc_mode)?;
+        if let Some(mask) = self
+            .selections
+            .get(&doc_id)
+            .filter(|m| !m.is_empty())
+            .cloned()
+        {
+            let doc = self.get_doc(&doc_id)?.doc();
+            cel_buffer = clip_buffer_to_selection(doc, layer_id, frame_id, cel_buffer, &mask)?;
+        }
 
         let bus = self.get_doc_mut(&doc_id)?;
         let (batch_id, _) =
@@ -1925,4 +2209,316 @@ fn adapt_generated_buffer(
             "cannot adapt generated procgen buffer to document color_mode".into(),
         )),
     }
+}
+
+fn parse_mirror_mode(args: &Map<String, Value>) -> Result<MirrorMode, DaemonError> {
+    match args.get("mirror_mode") {
+        None => Ok(MirrorMode::None),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(MirrorMode::None),
+            "x" => Ok(MirrorMode::Horizontal { axis_x: None }),
+            "y" => Ok(MirrorMode::Vertical { axis_y: None }),
+            "quad" => Ok(MirrorMode::Quad {
+                axis_x: None,
+                axis_y: None,
+            }),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid mirror_mode '{other}' (expected 'none', 'x', 'y', or 'quad')"
+            ))),
+        },
+        Some(_) => Err(DaemonError::InvalidParams(
+            "mirror_mode must be a string ('none', 'x', 'y', or 'quad')".into(),
+        )),
+    }
+}
+
+fn parse_paint_dither_mode(
+    args: &Map<String, Value>,
+) -> Result<Option<CoreBayerMatrix>, DaemonError> {
+    match args.get("dither_mode") {
+        None => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(None),
+            "bayer2x2" => Ok(Some(CoreBayerMatrix::Bayer2x2)),
+            "bayer4x4" => Ok(Some(CoreBayerMatrix::Bayer4x4)),
+            "bayer8x8" => Ok(Some(CoreBayerMatrix::Bayer8x8)),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid dither_mode '{other}' (expected 'none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')"
+            ))),
+        },
+        Some(_) => Err(DaemonError::InvalidParams(
+            "dither_mode must be a string ('none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')".into(),
+        )),
+    }
+}
+
+fn parse_optional_secondary_value(
+    args: &Map<String, Value>,
+    color_mode: ColorMode,
+) -> Result<Option<PixelValue>, DaemonError> {
+    match color_mode {
+        ColorMode::Rgba32 => match args.get("secondary_rgba") {
+            None => Ok(None),
+            Some(_) => Ok(Some(PixelValue::Rgba(parse_rgba_field(
+                args,
+                "secondary_rgba",
+            )?))),
+        },
+        ColorMode::Indexed4 | ColorMode::Indexed8 => match args.get("secondary_index") {
+            None => Ok(None),
+            Some(v) => {
+                let idx = v
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidParams(
+                            "secondary_index must be an integer 0..=255".into(),
+                        )
+                    })?;
+                Ok(Some(PixelValue::Index(idx)))
+            }
+        },
+    }
+}
+
+fn parse_selection_combine_mode(args: &Map<String, Value>) -> Result<SelectionOp, DaemonError> {
+    match args.get("mode") {
+        None => Ok(SelectionOp::Replace),
+        Some(Value::String(s)) => match s.as_str() {
+            "replace" => Ok(SelectionOp::Replace),
+            "add" => Ok(SelectionOp::Add),
+            "subtract" => Ok(SelectionOp::Subtract),
+            "intersect" => Ok(SelectionOp::Intersect),
+            other => Err(DaemonError::InvalidParams(format!(
+                "invalid selection mode '{other}' (expected 'replace', 'add', 'subtract', or 'intersect')"
+            ))),
+        },
+        Some(_) => Err(DaemonError::InvalidParams("mode must be a string".into())),
+    }
+}
+
+fn parse_vertex(val: &Value) -> Result<(i32, i32), DaemonError> {
+    if let Some(arr) = val.as_array()
+        && arr.len() == 2
+        && let (Some(x), Some(y)) = (
+            arr[0].as_i64().and_then(|v| i32::try_from(v).ok()),
+            arr[1].as_i64().and_then(|v| i32::try_from(v).ok()),
+        )
+    {
+        return Ok((x, y));
+    }
+    if let Some(obj) = val.as_object() {
+        return Ok((req_i32(obj, "x")?, req_i32(obj, "y")?));
+    }
+    Err(DaemonError::InvalidParams(
+        "each lasso vertex must be [x, y] or {x, y} with integer coordinates".into(),
+    ))
+}
+
+fn combine_selection(
+    existing: Option<&SelectionMask>,
+    size: CanvasSize,
+    incoming: &SelectionMask,
+    op: SelectionOp,
+) -> Result<SelectionMask, DaemonError> {
+    let mut base = existing
+        .filter(|m| m.size() == size)
+        .cloned()
+        .unwrap_or_else(|| SelectionMask::new_empty(size));
+    base.combine(incoming, op)?;
+    Ok(base)
+}
+
+fn expand_mirror_coords(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    mirror: MirrorMode,
+    tile_wrap: bool,
+) -> Vec<(i32, i32)> {
+    let w64 = i64::from(width);
+    let h64 = i64::from(height);
+    let bx = if tile_wrap {
+        i64::from(x).rem_euclid(w64)
+    } else {
+        i64::from(x)
+    };
+    let by = if tile_wrap {
+        i64::from(y).rem_euclid(h64)
+    } else {
+        i64::from(y)
+    };
+    let mut raw: Vec<(i64, i64)> = Vec::with_capacity(4);
+    raw.push((bx, by));
+    if !matches!(mirror, MirrorMode::None) {
+        let mx = (w64 - 1) - bx;
+        let my = (h64 - 1) - by;
+        match mirror {
+            MirrorMode::None => {}
+            MirrorMode::Horizontal { .. } => raw.push((mx, by)),
+            MirrorMode::Vertical { .. } => raw.push((bx, my)),
+            MirrorMode::Quad { .. } => {
+                raw.push((mx, by));
+                raw.push((bx, my));
+                raw.push((mx, my));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (cx, cy) in raw {
+        let (rx, ry) = if tile_wrap {
+            (cx.rem_euclid(w64), cy.rem_euclid(h64))
+        } else {
+            (cx, cy)
+        };
+        let pt = (
+            rx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ry.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        );
+        if !out.contains(&pt) {
+            out.push(pt);
+        }
+    }
+    out
+}
+
+fn apply_bayer_dither(
+    matrix: Option<CoreBayerMatrix>,
+    x: u16,
+    y: u16,
+    primary: PixelValue,
+    secondary: Option<PixelValue>,
+    density: u8,
+    color_mode: ColorMode,
+) -> PixelValue {
+    let Some(m) = matrix else {
+        return primary;
+    };
+    let sec = secondary.unwrap_or(match color_mode {
+        ColorMode::Rgba32 => PixelValue::Rgba(Rgba8::TRANSPARENT),
+        ColorMode::Indexed4 | ColorMode::Indexed8 => PixelValue::Index(0),
+    });
+    if density == 0 {
+        return sec;
+    }
+    if density == 255 {
+        return primary;
+    }
+    let t = u32::from(m.threshold(x, y));
+    let levels = u32::from(m.levels());
+    if t * 256 < u32::from(density) * levels {
+        primary
+    } else {
+        sec
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn magic_wand_mask(
+    doc: &Document,
+    layer_id: LayerId,
+    frame_id: FrameId,
+    seed_x: i32,
+    seed_y: i32,
+    connectivity: Connectivity,
+    contiguous: bool,
+    tolerance: u8,
+    wrap: bool,
+) -> Result<SelectionMask, DaemonError> {
+    if !wrap || (doc.wrap_x() && doc.wrap_y()) {
+        return Ok(SelectionMask::from_magic_wand(
+            doc,
+            layer_id,
+            frame_id,
+            seed_x,
+            seed_y,
+            connectivity,
+            contiguous,
+            tolerance,
+        )?);
+    }
+    let size = doc.size();
+    let wi = i32::from(size.width());
+    let hi = i32::from(size.height());
+    let start_x = seed_x.rem_euclid(wi) as u16;
+    let start_y = seed_y.rem_euclid(hi) as u16;
+    let target = doc.get_pixel(layer_id, frame_id, i32::from(start_x), i32::from(start_y))?;
+    let mut mask = SelectionMask::new_empty(size);
+    if !contiguous {
+        for y in 0..size.height() {
+            for x in 0..size.width() {
+                let px = doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))?;
+                if pixel_within_tol(px, target, tolerance) {
+                    mask.set(x, y, true);
+                }
+            }
+        }
+        return Ok(mask);
+    }
+    let mut visited = SelectionMask::new_empty(size);
+    let mut stack = vec![(start_x, start_y)];
+    visited.set(start_x, start_y, true);
+    let offsets: &[(i32, i32)] = match connectivity {
+        Connectivity::Four => &[(1, 0), (-1, 0), (0, 1), (0, -1)],
+        Connectivity::Eight => &[
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ],
+    };
+    while let Some((cx, cy)) = stack.pop() {
+        let px = doc.get_pixel(layer_id, frame_id, i32::from(cx), i32::from(cy))?;
+        if !pixel_within_tol(px, target, tolerance) {
+            continue;
+        }
+        mask.set(cx, cy, true);
+        for &(dx, dy) in offsets {
+            let nx = (i32::from(cx) + dx).rem_euclid(wi) as u16;
+            let ny = (i32::from(cy) + dy).rem_euclid(hi) as u16;
+            if !visited.contains(nx, ny) {
+                visited.set(nx, ny, true);
+                stack.push((nx, ny));
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn pixel_within_tol(a: PixelValue, b: PixelValue, tolerance: u8) -> bool {
+    match (a, b) {
+        (PixelValue::Index(ia), PixelValue::Index(ib)) => ia.abs_diff(ib) <= tolerance,
+        (PixelValue::Rgba(ca), PixelValue::Rgba(cb)) => {
+            ca.r.abs_diff(cb.r) <= tolerance
+                && ca.g.abs_diff(cb.g) <= tolerance
+                && ca.b.abs_diff(cb.b) <= tolerance
+                && ca.a.abs_diff(cb.a) <= tolerance
+        }
+        _ => false,
+    }
+}
+
+fn clip_buffer_to_selection(
+    doc: &Document,
+    layer_id: LayerId,
+    frame_id: FrameId,
+    mut generated: PixelBuffer,
+    mask: &SelectionMask,
+) -> Result<PixelBuffer, DaemonError> {
+    let w = generated.width();
+    let h = generated.height();
+    for y in 0..h {
+        for x in 0..w {
+            if !mask.contains(x, y) {
+                let prev = doc.get_pixel(layer_id, frame_id, i32::from(x), i32::from(y))?;
+                generated.set_pixel(x, y, prev)?;
+            }
+        }
+    }
+    Ok(generated)
 }
