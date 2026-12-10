@@ -490,6 +490,7 @@ impl PixelEngine {
         let biomes: Vec<&str> = BiomePreset::ALL.iter().map(|p| p.id()).collect();
         json!({
             "biomes": biomes,
+            "procgen_biomes": biomes,
             "clut_presets": ["engine_clut4_64", "engine_clut8_64", "engine_clut4_128", "engine_clut8_128"],
             "buddy_presets": ["owo_buddy_16x16"],
             "ambient_presets": ["owo_mux_ambient"],
@@ -887,37 +888,28 @@ impl PixelEngine {
                 ));
             }
         };
-        let clut_bits = match args.get("clut_bits") {
-            None => None,
+        let (width, height, doc_mode) = {
+            let doc = self.get_doc(&doc_id)?.doc();
+            (doc.size().width(), doc.size().height(), doc.color_mode())
+        };
+        let (clut_bits, gen_mode) = match args.get("clut_bits") {
+            None => (None, doc_mode),
             Some(v) => match v.as_u64() {
-                Some(4) => Some(4u8),
-                Some(8) => Some(8u8),
+                Some(4) => (Some(4u8), ColorMode::Indexed4),
+                Some(8) => {
+                    if doc_mode == ColorMode::Indexed4 {
+                        return Err(DaemonError::InvalidParams(
+                            "clut_bits 8 exceeds document color_mode 'indexed4' (max 4-bit)".into(),
+                        ));
+                    }
+                    (Some(8u8), ColorMode::Indexed8)
+                }
                 _ => {
                     return Err(DaemonError::InvalidParams(
                         "clut_bits must be 4 or 8".into(),
                     ));
                 }
             },
-        };
-
-        let (width, height, doc_mode) = {
-            let doc = self.get_doc(&doc_id)?.doc();
-            (doc.size().width(), doc.size().height(), doc.color_mode())
-        };
-        let gen_mode = match (doc_mode, clut_bits) {
-            (ColorMode::Indexed4, Some(8)) => {
-                return Err(DaemonError::InvalidParams(
-                    "clut_bits 8 exceeds document color_mode 'indexed4' (max 4-bit)".into(),
-                ));
-            }
-            (_, Some(4)) => ColorMode::Indexed4,
-            (_, Some(8)) => ColorMode::Indexed8,
-            (mode, None) => mode,
-            (_, Some(_)) => {
-                return Err(DaemonError::InvalidParams(
-                    "clut_bits must be 4 or 8".into(),
-                ));
-            }
         };
         let generated = generate_preset(preset, seed, width, height, gen_mode, dither)?;
         let cel_buffer = adapt_generated_buffer(generated.buffer, &generated.palette, doc_mode)?;
@@ -1298,7 +1290,7 @@ impl PixelEngine {
         &mut self,
         action: &'static str,
         args: &Map<String, Value>,
-        content_blake3: &str,
+        content_blake3: Option<&str>,
         diff_preview: Value,
         actor: &ActorId,
         now_ms: u64,
@@ -1307,7 +1299,7 @@ impl PixelEngine {
             let card = self.approvals.stage(
                 action,
                 args,
-                Some(content_blake3),
+                content_blake3,
                 diff_preview,
                 &format_actor(actor),
                 now_ms,
@@ -1322,7 +1314,7 @@ impl PixelEngine {
         };
         let card =
             self.approvals
-                .verify_and_consume(action, args, Some(content_blake3), token, now_ms)?;
+                .verify_and_consume(action, args, content_blake3, token, now_ms)?;
         Ok(card.approval_id)
     }
 
@@ -1379,7 +1371,7 @@ impl PixelEngine {
         let approval_id = self.require_or_consume_approval(
             action,
             args,
-            &after_blake3,
+            Some(&after_blake3),
             diff_preview,
             &actor,
             now_ms,
@@ -1424,8 +1416,16 @@ impl PixelEngine {
         let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let config_toml = req_str(args, "config_toml")?;
-        // Fail-closed: validate proposed config against schemas/v1/pixel.schema.json before staging or writing.
+        // Fail-closed: validate proposed config and expand allowed_roots BEFORE staging/writing
+        // so on-disk pixel.toml and in-memory daemon state can never diverge on error.
         let parsed_cfg = PixelConfig::parse_toml(config_toml)?;
+        let next_allowed_roots = match parsed_cfg.export.allowed_roots {
+            Some(ref roots) => roots
+                .iter()
+                .map(|r| expand_tilde(r))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
 
         let target = match args.get("path").and_then(Value::as_str) {
             Some(raw) => validate_privileged_target_path(Path::new(raw))?,
@@ -1452,7 +1452,7 @@ impl PixelEngine {
         let approval_id = self.require_or_consume_approval(
             "config_write",
             args,
-            &after_blake3,
+            Some(&after_blake3),
             diff_preview,
             &actor,
             now_ms,
@@ -1460,21 +1460,14 @@ impl PixelEngine {
         write_atomic(&target, config_toml.as_bytes(), None)?;
 
         // Refresh derived engine state from the newly persisted config.
-        // Removing export.allowed_roots resets in-memory roots to empty (fail-closed).
-        self.allowed_roots = match parsed_cfg.export.allowed_roots {
-            Some(ref roots) => roots
-                .iter()
-                .map(|r| expand_tilde(r))
-                .collect::<Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
-        // Preserve any active Instant Human Takeover Lock, updating only idle_release_secs.
-        let lock_released = self
-            .takeover
-            .set_idle_release_secs(parsed_cfg.takeover_lock.idle_release_secs, now_ms);
+        // Removing export.allowed_roots resets in-memory roots to empty (fail-closed);
+        // any active Instant Human Takeover Lock is preserved (updating only idle_release_secs).
+        self.allowed_roots = next_allowed_roots;
+        self.takeover
+            .set_idle_release_secs(parsed_cfg.takeover_lock.idle_release_secs);
         self.config = parsed_cfg;
 
-        let mut notifs = vec![PixelEventNotification {
+        let notif = PixelEventNotification {
             topic: TOPIC_DOC_CHANGED.to_owned(),
             seq: self.alloc_event_seq(),
             doc_id: None,
@@ -1487,23 +1480,7 @@ impl PixelEngine {
             kind: "config_written".to_owned(),
             label: Some(approval_id.clone()),
             takeover_active: None,
-        }];
-        if lock_released {
-            notifs.push(PixelEventNotification {
-                topic: TOPIC_LOCK_CHANGED.to_owned(),
-                seq: self.alloc_event_seq(),
-                doc_id: None,
-                revision: 0,
-                actor: format_actor(&actor),
-                batch_id: None,
-                dirty_rect: None,
-                layer_id: None,
-                frame_id: None,
-                kind: "lock_idle_released".to_owned(),
-                label: None,
-                takeover_active: Some(false),
-            });
-        }
+        };
 
         Ok((
             json!({
@@ -1513,7 +1490,7 @@ impl PixelEngine {
                 "after_blake3": after_blake3,
                 "approval_id": approval_id,
             }),
-            notifs,
+            vec![notif],
         ))
     }
 
@@ -1540,25 +1517,42 @@ impl PixelEngine {
                 ),
             });
         }
+        crate::cli::validate_arguments_against_schema(spec, inner_args)?;
         let actor = parse_actor(inner_args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
-        let content_blake3 = ApprovalStore::canonical_request_blake3(spec.id, inner_args, None)?;
-        let arg_keys: Vec<&str> = inner_args
-            .keys()
-            .filter(|k| k.as_str() != "approval_token")
-            .map(String::as_str)
-            .collect();
-        let diff_preview = json!({
-            "command": spec.ctl_command,
-            "action": spec.id,
-            "doc_id": inner_args.get("doc_id"),
-            "arg_keys": arg_keys,
-        });
+        // Bind target document revision (when doc exists) so post-staging mutations invalidate the token.
+        let doc_rev_binding = inner_args
+            .get("doc_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.docs.get(id))
+            .map(|bus| format!("rev:{}", bus.revision()));
+        let mut preview = Map::new();
+        preview.insert("command".into(), Value::String(spec.ctl_command.to_owned()));
+        preview.insert("action".into(), Value::String(spec.id.to_owned()));
+        for key in [
+            "doc_id",
+            "path",
+            "format",
+            "op",
+            "preset",
+            "seed",
+            "width",
+            "height",
+            "dither",
+            "clut_bits",
+        ] {
+            if let Some(val) = inner_args.get(key) {
+                preview.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(edits) = inner_args.get("edits").and_then(Value::as_array) {
+            preview.insert("edits_count".into(), Value::from(edits.len()));
+        }
         let _approval_id = self.require_or_consume_approval(
             spec.id,
             inner_args,
-            &content_blake3,
-            diff_preview,
+            doc_rev_binding.as_deref(),
+            Value::Object(preview),
             &actor,
             now_ms,
         )?;

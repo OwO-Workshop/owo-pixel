@@ -310,8 +310,21 @@ def run_negative_security_check(repo_root: Path, case: str) -> int:
             )[0]
             apr_id = resp["result"]["structuredContent"]["details"]["approval_id"]
             self_conf = _run([str(bin_path), "cli", "--socket", str(sock), "--actor", "agent:mcp", "approval-confirm", "--approval-id", apr_id], repo_root)
-            print(self_conf.stderr.strip())
-            return 1 if self_conf.returncode != 0 else 0
+            if self_conf.returncode == 0:
+                print("FAIL: agent self-approval unexpectedly succeeded")
+                return 0
+            # Human confirms, then agent attempts argument-swap attack (width/height 32x32 instead of 16x16).
+            hum_conf = _run([str(bin_path), "cli", "--socket", str(sock), "--actor", "human", "approval-confirm", "--approval-id", apr_id], repo_root)
+            tok = json.loads(hum_conf.stdout)["approval_token"]
+            swap = _mcp_exchange(
+                bin_path,
+                sock,
+                policy_path,
+                [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_pixel_new", "arguments": {"doc_id": "x", "width": 32, "height": 32, "approval_token": tok}}}],
+                repo_root,
+            )[0]
+            print(json.dumps({"self_approval_err": self_conf.stderr.strip(), "arg_swap_resp": swap}))
+            return 1 if swap["result"]["isError"] is True else 0
 
         if case == "agent-config-write-under-human-lock":
             _run([str(bin_path), "cli", "--socket", str(sock), "--actor", "human", "lock-engage", "--reason", "locked"], repo_root)

@@ -301,15 +301,201 @@ fn noise_generate_honors_dither_and_clut_bits_and_preset_list_scopes() {
     assert_eq!(inv.arguments["dither"], json!("bayer8x8"));
     assert_eq!(inv.arguments["clut_bits"], json!(4));
 
-    // list-presets exposes clear preset_scopes.
+    // list-presets exposes clear preset_scopes and procgen_biomes.
     let (presets, _) = engine
         .dispatch_command("pixel.preset_list", &Map::new(), 1_300)
         .expect("preset_list");
     assert_eq!(presets["preset_scopes"]["biomes"], json!("procgen"));
+    assert_eq!(presets["procgen_biomes"], presets["biomes"]);
     assert_eq!(
         presets["preset_scopes"]["clut_presets"],
         json!("canvas_template")
     );
+
+    // Indexed4 + clut_bits=8 must fail closed with INVALID_PARAMS.
+    engine
+        .dispatch_command(
+            "pixel.doc_create",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "i4_doc",
+                "width": 16,
+                "height": 16,
+                "color_mode": "indexed4"
+            })),
+            1_400,
+        )
+        .expect("create i4 doc");
+    let err_i4 = engine
+        .dispatch_command(
+            "pixel.noise_generate",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "i4_doc",
+                "preset": "rock",
+                "seed": 1,
+                "clut_bits": 8
+            })),
+            1_450,
+        )
+        .expect_err("clut_bits=8 on indexed4 must fail closed");
+    assert_eq!(err_i4.code(), "INVALID_PARAMS");
+
+    // Indexed8 + clut_bits=4 adapts cleanly; Rgba32 + clut_bits=8 adapts cleanly.
+    engine
+        .dispatch_command(
+            "pixel.doc_create",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "i8_doc",
+                "width": 16,
+                "height": 16,
+                "color_mode": "indexed8"
+            })),
+            1_500,
+        )
+        .expect("create i8 doc");
+    engine
+        .dispatch_command(
+            "pixel.noise_generate",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "i8_doc",
+                "preset": "sand",
+                "seed": 2,
+                "clut_bits": 4
+            })),
+            1_550,
+        )
+        .expect("indexed8 + clut_bits=4 succeeds");
+    engine
+        .dispatch_command(
+            "pixel.noise_generate",
+            &map_from(json!({
+                "actor": "human",
+                "doc_id": "rgba_doc",
+                "preset": "ice",
+                "seed": 3,
+                "clut_bits": 8
+            })),
+            1_600,
+        )
+        .expect("rgba32 + clut_bits=8 succeeds");
+}
+
+#[test]
+fn approved_invoke_rejects_bad_scope_invalid_schema_and_stale_doc_revision() {
+    let mut engine = PixelEngine::new(PixelConfig::default(), vec![]).expect("engine");
+    engine
+        .dispatch_command(
+            "pixel.doc_create",
+            &map_from(json!({ "actor": "human", "doc_id": "rev_doc", "width": 16, "height": 16 })),
+            1_000,
+        )
+        .expect("create doc");
+
+    // 1. Wrapping a ReadOnly or PromptUser tool must fail closed without staging a card.
+    let ro_err = engine
+        .dispatch_command(
+            "pixel.approved_invoke",
+            &map_from(json!({
+                "command": "pixel.doc_inspect",
+                "action": "inspect",
+                "arguments": { "doc_id": "rev_doc" }
+            })),
+            1_100,
+        )
+        .expect_err("ReadOnly scope must be rejected");
+    assert_eq!(ro_err.code(), "POLICY_DENIED");
+
+    let pu_err = engine
+        .dispatch_command(
+            "pixel.approved_invoke",
+            &map_from(json!({
+                "command": "pixel.config_write",
+                "action": "config_write",
+                "arguments": { "actor": "agent:mcp", "config_toml": "schema_version = 1\n" }
+            })),
+            1_150,
+        )
+        .expect_err("PromptUser scope must be rejected");
+    assert_eq!(pu_err.code(), "POLICY_DENIED");
+
+    // 2. Schema-invalid arguments must fail closed BEFORE staging any ApprovalCard.
+    let bad_schema = engine
+        .dispatch_command(
+            "pixel.approved_invoke",
+            &map_from(json!({
+                "command": "pixel.doc_create",
+                "action": "new",
+                "arguments": { "actor": "agent:mcp", "bogus_key": 1 }
+            })),
+            1_200,
+        )
+        .expect_err("invalid schema must fail before staging");
+    assert_eq!(bad_schema.code(), "INVALID_PARAMS");
+    let (list_val, _) = engine
+        .dispatch_command("pixel.approval_list", &Map::new(), 1_250)
+        .expect("list");
+    assert_eq!(list_val["approvals"].as_array().map(Vec::len), Some(0));
+
+    // 3. Document revision mutation between staging and replay invalidates the approval token.
+    let stage_err = engine
+        .dispatch_command(
+            "pixel.approved_invoke",
+            &map_from(json!({
+                "command": "pixel.layer_mutate",
+                "action": "layer_op",
+                "arguments": { "actor": "agent:mcp", "doc_id": "rev_doc", "op": "add", "name": "a" }
+            })),
+            1_300,
+        )
+        .expect_err("must stage card");
+    let approval_id = match stage_err {
+        owo_pixeld::error::DaemonError::ApprovalRequired {
+            approval_id, card, ..
+        } => {
+            assert_eq!(card["diff_preview"]["op"], json!("add"));
+            approval_id
+        }
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    let (conf, _) = engine
+        .dispatch_command(
+            "pixel.approval_confirm",
+            &map_from(json!({ "actor": "human", "approval_id": approval_id })),
+            1_350,
+        )
+        .expect("confirm");
+    let token = conf["approval_token"].as_str().expect("token").to_owned();
+
+    // Human mutates rev_doc before agent replays -> revision advances!
+    engine
+        .dispatch_command(
+            "pixel.layer_mutate",
+            &map_from(json!({ "actor": "human", "doc_id": "rev_doc", "op": "add", "name": "human_layer" })),
+            1_400,
+        )
+        .expect("human mutate");
+
+    let stale_err = engine
+        .dispatch_command(
+            "pixel.approved_invoke",
+            &map_from(json!({
+                "command": "pixel.layer_mutate",
+                "action": "layer_op",
+                "arguments": {
+                    "actor": "agent:mcp",
+                    "doc_id": "rev_doc",
+                    "op": "add",
+                    "name": "a",
+                    "approval_token": token
+                }
+            })),
+            1_450,
+        )
+        .expect_err("stale revision replay must fail closed");
+    assert_eq!(stale_err.code(), "POLICY_DENIED");
 }
 
 #[test]
