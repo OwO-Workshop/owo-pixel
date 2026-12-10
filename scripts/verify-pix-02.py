@@ -154,11 +154,12 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
             repo_root,
         )
         export_names = [export_fn for _, _, export_fn in suites]
-        node_rc, node_stderr, wasm_hashes = (
-            _read_wasm_hashes(repo_root, wasm_path, export_names)
-            if wasm_build.returncode == 0 and wasm_path.is_file()
-            else (-1, "", {})
-        )
+        if wasm_build.returncode != 0:
+            node_rc, node_stderr, wasm_hashes = (-1, "", {})
+        elif not wasm_path.is_file():
+            node_rc, node_stderr, wasm_hashes = (-1, f"missing wasm artifact: {wasm_path}", {})
+        else:
+            node_rc, node_stderr, wasm_hashes = _read_wasm_hashes(repo_root, wasm_path, export_names)
 
         for test_name, hash_label, export_fn in suites:
             native = _run(
@@ -187,20 +188,23 @@ def run_tier3_sim(repo_root: Path) -> dict[str, Any]:
                 and native_hash is not None
                 and native_hash == wasm_hash
             )
-            checks.append(
-                {
-                    "pkg": pkg,
-                    "test": test_name,
-                    "ok": pair_ok,
-                    "native_blake3": native_hash,
-                    "wasm32_blake3": wasm_hash,
-                    "parity_match": native_hash is not None and native_hash == wasm_hash,
-                    "native_rc": native.returncode,
-                    "wasm_build_rc": wasm_build.returncode,
-                    "node_rc": node_rc,
-                    "node_stderr": node_stderr,
-                }
-            )
+            check: dict[str, Any] = {
+                "pkg": pkg,
+                "test": test_name,
+                "ok": pair_ok,
+                "native_blake3": native_hash,
+                "wasm32_blake3": wasm_hash,
+                "parity_match": native_hash is not None and native_hash == wasm_hash,
+                "native_rc": native.returncode,
+                "wasm_build_rc": wasm_build.returncode,
+                "node_rc": node_rc,
+                "node_stderr": node_stderr,
+            }
+            if wasm_build.returncode != 0:
+                check["wasm_build_stderr_tail"] = wasm_build.stderr.strip().splitlines()[-5:]
+            if native.returncode != 0:
+                check["native_stderr_tail"] = native.stderr.strip().splitlines()[-5:]
+            checks.append(check)
 
     primary = checks[0]
     ok = all(c["ok"] for c in checks)

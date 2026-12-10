@@ -92,7 +92,7 @@ test("viewport canvas dimension validation, presets, dirty patches, and stage pa
   const fb = new Uint8ClampedArray(4 * 4 * 4);
   const patch = new Uint8ClampedArray([255, 0, 128, 255, 10, 20, 30, 255]);
   const applied = applyDirtyPatch(fb, 4, 4, { x: 1, y: 2, w: 2, h: 1 }, patch);
-  assert.ok(applied !== null);
+  assert.equal(applied, 2);
   const idx = (2 * 4 + 1) * 4;
   assert.deepEqual(Array.from(fb.slice(idx, idx + 8)), [255, 0, 128, 255, 10, 20, 30, 255]);
 
@@ -188,9 +188,13 @@ test("SelectionMask rect/lasso/magic-wand/combine and floodFillCel clipping", ()
   assert.equal(wand.contains(1, 3), true);
   assert.equal(wand.contains(3, 0), false);
 
-  const filled = floodFillCel(cel, 4, 4, 0, 0, [0, 255, 0, 255], { selectionMask: wand });
-  assert.equal(filled.changed, 8);
-  assert.equal(filled.coords.length, 8);
+  // Selection clipping: restrict flood fill to a strict 2x2 subset of the 2x4 fillable region
+  const clipMask = new SelectionMask(4, 4);
+  clipMask.setRect(0, 0, 1, 1);
+  const filled = floodFillCel(cel, 4, 4, 0, 0, [0, 255, 0, 255], { selection: clipMask });
+  assert.equal(filled.changed, 4);
+  assert.equal(filled.coords.length, 4);
   assert.deepEqual(Array.from(cel.slice(0, 4)), [0, 255, 0, 255]);
+  assert.deepEqual(Array.from(cel.slice((2 * 4 + 0) * 4, (2 * 4 + 0) * 4 + 4)), [0, 0, 0, 0]);
   assert.deepEqual(Array.from(cel.slice(3 * 4, 3 * 4 + 4)), [0, 0, 0, 0]);
 });

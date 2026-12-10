@@ -61,7 +61,8 @@ test("timeline integer blend math, duration validation, FPS, and tag sequences",
 test("TimelineController frames, layers, linked cels, compositing, and onion skin", () => {
   const tl = new TimelineController({ width: 4, height: 4 });
   tl.addFrame();
-  assert.equal(tl.frames.length, 2);
+  tl.addFrame();
+  assert.equal(tl.frames.length, 3);
   assert.equal(tl.frames[0].durationMs, DEFAULT_FRAME_DURATION_MS);
 
   // Add second layer, paint different colors, composite
@@ -88,11 +89,11 @@ test("TimelineController frames, layers, linked cels, compositing, and onion ski
   tl.unlinkCel(l0, 1);
   assert.equal(tl.isLinkedCel(l0, 1), false);
 
-  // Tag CRUD + onion skin
+  // Tag CRUD + onion skin (frame 1 of 3 with prevFrames=1, nextFrames=0 must omit frame 2)
   const tag = tl.addTag({ name: "idle", from: 0, to: 1, direction: "ping_pong" });
   assert.ok(tag && tag.ok !== false);
   tl.seekFrame(1);
-  tl.setOnionSkin({ enabled: true, prev: 1, next: 0 });
+  tl.setOnionSkin({ enabled: true, prevFrames: 1, nextFrames: 0 });
   const ghosts = tl.getOnionSkinGhosts();
   assert.equal(ghosts.length, 1);
   assert.equal(ghosts[0].role, "prev");
@@ -118,26 +119,26 @@ test("UnifiedHistoryStack cel deltas, agent undo extraction, and standalone .opi
   stack.pushCelDelta({
     actor: "human",
     label: "pencil",
-    layerId: "layer_0",
+    layerId: 1,
     frameIndex: 0,
     dirtyRect: { x: 0, y: 0, w: 2, h: 1 },
     deltas,
   });
   stack.pushCelDelta({
     actor: "agent:bot1",
-    batchId: "b_1",
+    batchId: 7,
     label: "agent stroke",
-    layerId: "layer_0",
+    layerId: 1,
     frameIndex: 0,
     dirtyRect: { x: 0, y: 0, w: 2, h: 1 },
     deltas,
   });
   assert.equal(stack.undoLen(), 2);
-  const found = stack.findLatestAgentEntry();
-  assert.ok(found && found.entry.actor === "agent:bot1");
+  const found = stack.findLatestAgentEntry(7);
+  assert.ok(found && found.entry.actor === "agent:bot1" && found.entry.batchId === 7);
 
-  const extracted = stack.extractAgentBatchUndo();
-  assert.ok(extracted && extracted.entry.actor === "agent:bot1");
+  const extracted = stack.extractAgentBatchUndo(7);
+  assert.ok(extracted && extracted.entry.actor === "agent:bot1" && extracted.entry.batchId === 7);
   assert.equal(stack.undoLen(), 1);
   const popped = stack.popUndo();
   assert.ok(popped && popped.actor === "human");

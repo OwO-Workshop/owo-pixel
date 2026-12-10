@@ -84,7 +84,7 @@ test("procgen 8 biome presets, CLUT builder, and deterministic toroidal preview"
   assert.equal(normalizeSeed("42"), 42);
   assert.equal(normalizeSeed(-1) >= 0, true);
 
-  const serialized = serializeProcgenParams({ preset: "rock", seed: 1234, width: 16, height: 16, octaves: 3 });
+  const serialized = serializeProcgenParams({ preset: "rock", seed: 1234, width: 16, height: 16 });
   assert.equal(serialized.ok, true);
   assert.equal(serialized.params.preset, "rock");
   assert.equal(serialized.params.seed, 1234);
@@ -120,11 +120,12 @@ test("export presets, ambient dimension bounds, workspace path confinement, and 
   const req = buildExportRequest({
     presetId: "opix",
     docId: "doc_1",
-    outputPath: "exports/hero.opix",
+    path: "exports/hero.opix",
     width: 32,
     height: 32,
   });
   assert.equal(req.ok, true);
+  assert.equal(req.rpc.params.path, "exports/hero.opix");
 
   assert.equal(extractDaemonError({ error: { message: "denied" } }), "denied");
   assert.equal(extractDaemonError({ ok: true }), null);
