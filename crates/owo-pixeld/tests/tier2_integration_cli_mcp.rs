@@ -635,7 +635,7 @@ fn default_open_executes_all_tools_and_out_of_box_export_without_approvals_while
     let daemon = LiveDaemon::start("open");
     let mcp_open = McpServer::new(daemon.socket.clone(), McpPolicy::default_open(), None);
 
-    // 1. All 16 parity tools are visible in tools/list under default-open allow.
+    // 1. All parity tools are visible in tools/list under default-open allow.
     let list = mcp_open
         .handle_value(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
         .expect("tools/list");
