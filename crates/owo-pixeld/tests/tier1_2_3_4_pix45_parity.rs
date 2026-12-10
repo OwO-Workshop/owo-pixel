@@ -555,31 +555,75 @@ fn tier2_end_to_end_daemon_cli_mcp_parity_and_security_boundaries() {
         }),
     );
     assert_eq!(cel_put["result"]["isError"], json!(false), "{cel_put}");
-    for (id, c_args) in [
+    for (id, c_args, expected_fid) in [
         (
             31,
             json!({ "doc_id": "hero", "op": "set_opacity", "layer_id": child_id, "frame_id": 1, "opacity": 200 }),
+            1u64,
         ),
         (
             32,
             json!({ "doc_id": "hero", "op": "trim", "layer_id": child_id, "frame_id": 1 }),
+            1u64,
         ),
         (
             33,
             json!({ "doc_id": "hero", "op": "link", "layer_id": child_id, "src_frame_id": 1, "dst_frame_id": 2 }),
+            2u64,
         ),
         (
             34,
             json!({ "doc_id": "hero", "op": "unlink", "layer_id": child_id, "frame_id": 2 }),
+            2u64,
         ),
         (
             35,
             json!({ "doc_id": "hero", "op": "remove", "layer_id": child_id, "frame_id": 2 }),
+            2u64,
         ),
     ] {
         let r = mcp_call(&mcp, id, "owo_pixel_cel_op", c_args);
         assert_eq!(r["result"]["isError"], json!(false), "cel_op {id}: {r}");
+        assert_eq!(
+            r["result"]["structuredContent"]["frame_id"],
+            json!(expected_fid)
+        );
     }
+
+    // 7b. Frame duplicate succeeds even when a layer is locked (skips locked layer cel).
+    let lock_child = mcp_call(
+        &mcp,
+        351,
+        "owo_pixel_layer_op",
+        json!({ "doc_id": "hero", "op": "set_locked", "layer_id": child_id, "locked": true }),
+    );
+    assert_eq!(
+        lock_child["result"]["isError"],
+        json!(false),
+        "{lock_child}"
+    );
+    let dup_locked = mcp_call(
+        &mcp,
+        352,
+        "owo_pixel_timeline_op",
+        json!({ "doc_id": "hero", "op": "duplicate", "index": 0 }),
+    );
+    assert_eq!(
+        dup_locked["result"]["isError"],
+        json!(false),
+        "{dup_locked}"
+    );
+    let unlock_child = mcp_call(
+        &mcp,
+        353,
+        "owo_pixel_layer_op",
+        json!({ "doc_id": "hero", "op": "set_locked", "layer_id": child_id, "locked": false }),
+    );
+    assert_eq!(
+        unlock_child["result"]["isError"],
+        json!(false),
+        "{unlock_child}"
+    );
 
     // 8. Bulk palette ops: set_palette on RGBA + swap/remap/quantize on Indexed8 + palette_get.
     let p_set_rgba = mcp_call(
@@ -738,6 +782,25 @@ fn tier2_end_to_end_daemon_cli_mcp_parity_and_security_boundaries() {
         json!({ "doc_id": "hero", "path": opix_path.to_string_lossy() }),
     );
     assert_eq!(save_res["result"]["isError"], json!(false), "{save_res}");
+
+    // Security boundary: MCP agent calling `owo_pixel_save` outside workspace MUST fail closed
+    // (must use `owo_pixel_export_outside_workspace` so policy/denylist/approval cannot be bypassed).
+    let outside_path = dir.join("outside_escape.opix");
+    let save_outside = mcp_call(
+        &mcp,
+        441,
+        "owo_pixel_save",
+        json!({ "doc_id": "hero", "path": outside_path.to_string_lossy() }),
+    );
+    assert_eq!(
+        save_outside["result"]["isError"],
+        json!(true),
+        "{save_outside}"
+    );
+    assert!(
+        !outside_path.exists(),
+        "outside path must not be written by owo_pixel_save"
+    );
 
     let ase_exp = mcp_call(
         &mcp,

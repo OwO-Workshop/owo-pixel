@@ -41,33 +41,15 @@ impl ParityToolSpec {
     #[must_use]
     pub fn input_schema(&self) -> Map<String, Value> {
         match self.id {
-            "inspect" => obj_schema(
+            "inspect" | "layer_list" | "palette_get" | "history_list" => obj_schema(
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
                 }),
                 &["doc_id"],
             ),
-            "doc_list" => obj_schema(json!({}), &[]),
-            "layer_list" => obj_schema(
-                json!({
-                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
-                }),
-                &["doc_id"],
-            ),
-            "palette_get" => obj_schema(
-                json!({
-                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
-                }),
-                &["doc_id"],
-            ),
-            "history_list" => obj_schema(
-                json!({
-                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 }
-                }),
-                &["doc_id"],
-            ),
-            "lock_status" => obj_schema(json!({}), &[]),
-            "approval_list" => obj_schema(json!({}), &[]),
+            "doc_list" | "list_presets" | "lock_status" | "approval_list" => {
+                obj_schema(json!({}), &[])
+            }
             "read_region" => obj_schema(
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -80,7 +62,6 @@ impl ParityToolSpec {
                 }),
                 &["doc_id", "x", "y", "w", "h"],
             ),
-            "list_presets" => obj_schema(json!({}), &[]),
             "render_preview" => obj_schema(
                 json!({
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -426,7 +407,8 @@ impl ParityToolSpec {
                 "mime_type": { "type": "string" },
                 "png_bytes": { "type": "integer" },
                 "png_blake3": { "type": "string" },
-                "png_base64": { "type": ["string", "null"] }
+                "png_base64": { "type": ["string", "null"] },
+                "png_omitted_reason": { "type": ["string", "null"] }
             }),
             "layer_list" => json!({
                 "doc_id": { "type": "string" },
@@ -475,10 +457,7 @@ impl ParityToolSpec {
                 "revision": { "type": "integer" }
             }),
         };
-        let mut map = Map::new();
-        map.insert("type".into(), Value::String("object".into()));
-        map.insert("properties".into(), props);
-        map
+        out_schema(props)
     }
 }
 
@@ -700,7 +679,7 @@ pub const PARITY_TOOLS: &[ParityToolSpec] = &[
         ctl_command: "pixel.palette_set",
         tier: ToolTier::WorkspaceWrite,
         requires_approval: false,
-        description: "Set a CLUT/RGBA palette entry on an active document.",
+        description: "Mutate CLUT/RGBA palettes on an active document (set_entry, set_palette, swap, remap, quantize).",
     },
     ParityToolSpec {
         id: "procgen",
@@ -834,7 +813,7 @@ pub fn verify_parity_invariants() -> Result<(), String> {
     Ok(())
 }
 
-fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
+pub(crate) fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("type".into(), Value::String("object".into()));
     map.insert("additionalProperties".into(), Value::Bool(false));
@@ -850,5 +829,12 @@ fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
             ),
         );
     }
+    map
+}
+
+pub(crate) fn out_schema(props: Value) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("type".into(), Value::String("object".into()));
+    map.insert("properties".into(), props);
     map
 }

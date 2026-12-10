@@ -112,7 +112,13 @@ def run_with_daemon(mode: str) -> int:
             if not sock.exists():
                 raise RuntimeError("owo-pixeld did not create control.sock in time")
 
-            if mode == "negative-lock":
+            negative_cases = {
+                "negative-lock": ("owo_pixel_lock_release", {}, "UNKNOWN_TOOL"),
+                "negative-approval": ("owo_pixel_approval_confirm", {"approval_id": "apr_0000"}, "UNKNOWN_TOOL"),
+                "negative-spoof": ("owo_pixel_new", {"doc_id": "spoof", "width": 8, "height": 8, "actor": "human"}, "POLICY_DENIED"),
+            }
+            if mode in negative_cases:
+                tool_name, tool_args, expected_code = negative_cases[mode]
                 resp = mcp_request(
                     bin_path,
                     sock,
@@ -121,51 +127,11 @@ def run_with_daemon(mode: str) -> int:
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": {"name": "owo_pixel_lock_release", "arguments": {}},
+                        "params": {"name": tool_name, "arguments": tool_args},
                     },
                 )
                 print(json.dumps(resp))
-                if resp["result"]["isError"] and resp["result"]["structuredContent"]["code"] == "UNKNOWN_TOOL":
-                    return 2
-                return 0
-
-            if mode == "negative-approval":
-                resp = mcp_request(
-                    bin_path,
-                    sock,
-                    policy,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "owo_pixel_approval_confirm",
-                            "arguments": {"approval_id": "apr_0000"},
-                        },
-                    },
-                )
-                print(json.dumps(resp))
-                if resp["result"]["isError"] and resp["result"]["structuredContent"]["code"] == "UNKNOWN_TOOL":
-                    return 2
-                return 0
-
-            if mode == "negative-spoof":
-                resp = mcp_request(
-                    bin_path,
-                    sock,
-                    policy,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "owo_pixel_new",
-                            "arguments": {"doc_id": "spoof", "width": 8, "height": 8, "actor": "human"},
-                        },
-                    },
-                )
-                print(json.dumps(resp))
-                if resp["result"]["isError"] and resp["result"]["structuredContent"]["code"] == "POLICY_DENIED":
+                if resp["result"]["isError"] and resp["result"]["structuredContent"]["code"] == expected_code:
                     return 2
                 return 0
 

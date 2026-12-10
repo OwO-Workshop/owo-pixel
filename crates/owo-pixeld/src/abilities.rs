@@ -6,7 +6,7 @@
 pub use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
 use serde_json::{Map, Value, json};
 
-use crate::parity::{PARITY_TOOLS, ToolTier};
+use crate::parity::{PARITY_TOOLS, ToolTier, obj_schema, out_schema};
 use crate::policy::ApprovalRequirements;
 
 /// Canonical OwO Line service identifier for OwO Pixel.
@@ -18,32 +18,6 @@ pub const TOPIC_DIRTY_RECT: &str = "pixel.dirty_rect";
 pub const TOPIC_LOCK_CHANGED: &str = "pixel.lock.changed";
 /// Event topic emitted whenever a document is created or exported.
 pub const TOPIC_DOC_CHANGED: &str = "pixel.doc.changed";
-
-fn obj_schema(props: Value, required: &[&str]) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert("type".into(), Value::String("object".into()));
-    map.insert("additionalProperties".into(), Value::Bool(false));
-    map.insert("properties".into(), props);
-    if !required.is_empty() {
-        map.insert(
-            "required".into(),
-            Value::Array(
-                required
-                    .iter()
-                    .map(|k| Value::String((*k).to_owned()))
-                    .collect(),
-            ),
-        );
-    }
-    map
-}
-
-fn out_schema(props: Value) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert("type".into(), Value::String("object".into()));
-    map.insert("properties".into(), props);
-    map
-}
 
 fn cmd(
     name: &str,

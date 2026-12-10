@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::error::DaemonError;
-use crate::parity::{ParityToolSpec, ToolTier, find_by_cli_subcommand};
+use crate::parity::{PARITY_TOOLS, ParityToolSpec, ToolTier, find_by_cli_subcommand};
 use crate::paths::{default_control_socket_path, reject_traversal_or_control};
 
 /// Parsed CLI invocation ready to dispatch over `owo-ctl`.
@@ -66,9 +66,11 @@ pub fn parse_cli_invocation(args: &[String]) -> Result<CliInvocation, DaemonErro
     }
 
     let Some(sub) = subcommand else {
-        return Err(DaemonError::InvalidParams(
-            "missing pixel subcommand (try: inspect, doc-list, read-region, list-presets, render-preview, layer-list, palette-get, history-list, lock-status, approval-list, new, open, save, resize, close, set-wrap, draw, draw-tool, cel-op, transform-cel, selection-op, layer-op, timeline-op, palette-op, procgen, undo-redo, export, baseline-overwrite, export-outside-workspace, config-write)".into(),
-        ));
+        let available: Vec<&str> = PARITY_TOOLS.iter().map(|t| t.cli_subcommand).collect();
+        return Err(DaemonError::InvalidParams(format!(
+            "missing pixel subcommand (try: {})",
+            available.join(", ")
+        )));
     };
 
     let (ctl_command, parity_spec): (String, Option<&'static ParityToolSpec>) = if let Some(spec) =

@@ -793,7 +793,7 @@ impl PixelEngine {
             (doc.size(), doc.color_mode())
         };
         let mirror_mode = parse_mirror_mode(args)?;
-        let dither_mode = parse_paint_dither_mode(args)?;
+        let dither_mode = parse_optional_core_bayer(args, "dither_mode")?;
         let dither_density = match args.get("dither_density") {
             None => 128u8,
             Some(v) => v
@@ -954,10 +954,7 @@ impl PixelEngine {
         let cmd = match op {
             "pencil" => {
                 let points = parse_points_array(args, "points")?;
-                let pixel_perfect = args
-                    .get("pixel_perfect")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let pixel_perfect = opt_bool_default(args, "pixel_perfect", false)?;
                 let fill = parse_brush_fill(args, color_mode)?;
                 PixelCommand::DrawPencil {
                     layer_id,
@@ -970,10 +967,7 @@ impl PixelEngine {
             }
             "eraser" => {
                 let points = parse_points_array(args, "points")?;
-                let pixel_perfect = args
-                    .get("pixel_perfect")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let pixel_perfect = opt_bool_default(args, "pixel_perfect", false)?;
                 PixelCommand::DrawEraser {
                     layer_id,
                     frame_id,
@@ -1119,17 +1113,18 @@ impl PixelEngine {
         let layer_id = LayerId(req_u32_default(args, "layer_id", default_layer)?);
         let frame_id = FrameId(req_u32_default(args, "frame_id", default_frame)?);
 
-        let cmd = match op {
+        let (cmd, target_frame_id) = match op {
             "put" => {
-                let x = args.get("x").and_then(Value::as_i64).unwrap_or(0);
-                let y = args.get("y").and_then(Value::as_i64).unwrap_or(0);
-                let x = i32::try_from(x)
-                    .map_err(|_| DaemonError::InvalidParams("x out of i32 range".into()))?;
-                let y = i32::try_from(y)
-                    .map_err(|_| DaemonError::InvalidParams("y out of i32 range".into()))?;
+                let x = opt_i32_default(args, "x", 0)?;
+                let y = opt_i32_default(args, "y", 0)?;
                 let w = req_u16(args, "w")?;
                 let h = req_u16(args, "h")?;
-                if w == 0 || h == 0 || w > MAX_READ_REGION_DIM || h > MAX_READ_REGION_DIM {
+                if w == 0 || h == 0 {
+                    return Err(DaemonError::InvalidParams(
+                        "cel_op put requires w >= 1 and h >= 1".into(),
+                    ));
+                }
+                if w > MAX_READ_REGION_DIM || h > MAX_READ_REGION_DIM {
                     return Err(DaemonError::LimitExceeded {
                         kind: "cel_put_dim",
                         limit: usize::from(MAX_READ_REGION_DIM),
@@ -1150,27 +1145,40 @@ impl PixelEngine {
                     )));
                 }
                 let buffer = build_cel_buffer_from_json(w, h, color_mode, raw_pixels)?;
-                PixelCommand::PutCel {
+                (
+                    PixelCommand::PutCel {
+                        layer_id,
+                        frame_id,
+                        x,
+                        y,
+                        buffer,
+                    },
+                    frame_id,
+                )
+            }
+            "remove" => (PixelCommand::RemoveCel { layer_id, frame_id }, frame_id),
+            "link" => {
+                let src_frame_id = FrameId(req_u32(args, "src_frame_id")?);
+                let dst_frame_id = FrameId(req_u32(args, "dst_frame_id")?);
+                (
+                    PixelCommand::LinkCel {
+                        layer_id,
+                        src_frame_id,
+                        dst_frame_id,
+                    },
+                    dst_frame_id,
+                )
+            }
+            "unlink" => (PixelCommand::UnlinkCel { layer_id, frame_id }, frame_id),
+            "set_opacity" => (
+                PixelCommand::SetCelOpacity {
                     layer_id,
                     frame_id,
-                    x,
-                    y,
-                    buffer,
-                }
-            }
-            "remove" => PixelCommand::RemoveCel { layer_id, frame_id },
-            "link" => PixelCommand::LinkCel {
-                layer_id,
-                src_frame_id: FrameId(req_u32(args, "src_frame_id")?),
-                dst_frame_id: FrameId(req_u32(args, "dst_frame_id")?),
-            },
-            "unlink" => PixelCommand::UnlinkCel { layer_id, frame_id },
-            "set_opacity" => PixelCommand::SetCelOpacity {
-                layer_id,
+                    opacity: req_u8(args, "opacity")?,
+                },
                 frame_id,
-                opacity: req_u8(args, "opacity")?,
-            },
-            "trim" => PixelCommand::TrimCel { layer_id, frame_id },
+            ),
+            "trim" => (PixelCommand::TrimCel { layer_id, frame_id }, frame_id),
             other => {
                 return Err(DaemonError::InvalidParams(format!(
                     "unknown cel_op '{other}' (expected put, remove, link, unlink, set_opacity, or trim)"
@@ -1185,7 +1193,7 @@ impl PixelEngine {
             &doc_id,
             &ev,
             Some(layer_id.0),
-            Some(frame_id.0),
+            Some(target_frame_id.0),
             Some(format!("cel.{op}")),
         );
         Ok((
@@ -1193,7 +1201,7 @@ impl PixelEngine {
                 "doc_id": doc_id,
                 "op": op,
                 "layer_id": layer_id.0,
-                "frame_id": frame_id.0,
+                "frame_id": target_frame_id.0,
                 "revision": revision,
                 "dirty_rect": ev.dirty_rect.map(DirtyRectJson::from),
             }),
@@ -1478,15 +1486,7 @@ impl PixelEngine {
         let doc_id = req_str(args, "doc_id")?.to_owned();
         let op = req_str(args, "op")?;
 
-        let existing_layer_ids: std::collections::BTreeSet<u32> = if op == "add" {
-            let doc = self.get_doc(&doc_id)?.doc();
-            let mut ids = std::collections::BTreeSet::new();
-            collect_layer_ids_recursive(doc, doc.root_layers(), &mut ids);
-            ids
-        } else {
-            std::collections::BTreeSet::new()
-        };
-
+        let mut add_parent: Option<LayerId> = None;
         let cmd = match op {
             "add" => {
                 let name = args
@@ -1512,6 +1512,7 @@ impl PixelEngine {
                     }
                 };
                 let parent = parse_optional_parent_id(args)?;
+                add_parent = parent;
                 PixelCommand::AddLayer { name, kind, parent }
             }
             "remove" => PixelCommand::RemoveLayer {
@@ -1559,9 +1560,13 @@ impl PixelEngine {
         let revision = bus.revision();
         let layer_count = bus.doc().layer_count();
         let created_layer_id = if op == "add" {
-            let mut after = std::collections::BTreeSet::new();
-            collect_layer_ids_recursive(bus.doc(), bus.doc().root_layers(), &mut after);
-            after.difference(&existing_layer_ids).next().copied()
+            let children = match add_parent {
+                Some(pid) => bus.doc().layer(pid).map(|l| l.children()),
+                None => Some(bus.doc().root_layers()),
+            };
+            children
+                .and_then(|list| list.last().copied())
+                .map(|id| id.0)
         } else {
             None
         };
@@ -1605,6 +1610,9 @@ impl PixelEngine {
                 collect_image_layer_ids_recursive(doc, doc.root_layers(), &mut image_layers);
                 let mut cels = Vec::new();
                 for lid in image_layers {
+                    if doc.is_layer_effectively_locked(lid)? {
+                        continue;
+                    }
                     if let Some(cel) = doc.cel(lid, src_frame.id)
                         && let Some(buf) = doc.cel_buffer(cel.data_id)
                     {
@@ -1764,10 +1772,7 @@ impl PixelEngine {
         let actor = parse_actor(args)?;
         self.takeover.check_write_allowed(&actor, now_ms)?;
         let doc_id = req_str(args, "doc_id")?.to_owned();
-        let op = args
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or("set_entry");
+        let op = opt_str_default(args, "op", "set_entry")?;
 
         let doc_mode = self.get_doc(&doc_id)?.doc().color_mode();
         let (cmd, extra) = match op {
@@ -1790,10 +1795,7 @@ impl PixelEngine {
             "swap" => {
                 let index_a = req_u8(args, "index_a")?;
                 let index_b = req_u8(args, "index_b")?;
-                let remap_pixels = args
-                    .get("remap_pixels")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let remap_pixels = opt_bool_default(args, "remap_pixels", false)?;
                 (
                     PixelCommand::PaletteSwap {
                         index_a,
@@ -1851,7 +1853,8 @@ impl PixelEngine {
         let bus = self.get_doc_mut(&doc_id)?;
         let ev = bus.execute(actor, None, cmd)?;
         let revision = bus.revision();
-        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some(format!("palette.{op}")));
+        // Keep canonical `"palette_set"` label so `owo ui pixel` live-syncs all palette mutations.
+        let notif = self.build_event_notif(&doc_id, &ev, None, None, Some("palette_set".into()));
 
         let mut out = json!({
             "doc_id": doc_id,
@@ -2246,6 +2249,13 @@ impl PixelEngine {
             Err(DaemonError::PathRejected {
                 reason: "outside_confined_root",
             }) => {
+                // Agents must use the dedicated `owo_pixel_export_outside_workspace` tool so MCP
+                // policy/denylists and opt-in Pillar 5 approval gates can never be bypassed via `save`.
+                if matches!(actor, ActorId::Agent(_)) {
+                    return Err(DaemonError::PathRejected {
+                        reason: "outside_confined_root",
+                    });
+                }
                 // Reject symlink escapes rooted inside workspace; only genuine outside-workspace paths trigger Pillar 5 approval.
                 let starts_inside_root = self.allowed_roots.iter().any(|root| {
                     candidate.starts_with(root)
@@ -3646,24 +3656,10 @@ fn parse_pixel_value(obj: &Map<String, Value>, mode: ColorMode) -> Result<PixelV
 }
 
 fn parse_rgba_field(obj: &Map<String, Value>, key: &str) -> Result<Rgba8, DaemonError> {
-    let arr = obj
+    let val = obj
         .get(key)
-        .and_then(Value::as_array)
         .ok_or_else(|| DaemonError::InvalidParams(format!("{key} must be [r, g, b, a]")))?;
-    if arr.len() != 4 {
-        return Err(DaemonError::InvalidParams(format!(
-            "{key} must have exactly 4 elements"
-        )));
-    }
-    let mut bytes = [0u8; 4];
-    for (i, v) in arr.iter().enumerate() {
-        let n = v
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| DaemonError::InvalidParams(format!("{key}[{i}] must be 0..=255")))?;
-        bytes[i] = n;
-    }
-    Ok(Rgba8::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    parse_rgba_value(val)
 }
 
 fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, DaemonError> {
@@ -3867,26 +3863,6 @@ fn parse_mirror_mode(args: &Map<String, Value>) -> Result<MirrorMode, DaemonErro
         },
         Some(_) => Err(DaemonError::InvalidParams(
             "mirror_mode must be a string ('none', 'x', 'y', or 'quad')".into(),
-        )),
-    }
-}
-
-fn parse_paint_dither_mode(
-    args: &Map<String, Value>,
-) -> Result<Option<CoreBayerMatrix>, DaemonError> {
-    match args.get("dither_mode") {
-        None => Ok(None),
-        Some(Value::String(s)) => match s.as_str() {
-            "none" => Ok(None),
-            "bayer2x2" => Ok(Some(CoreBayerMatrix::Bayer2x2)),
-            "bayer4x4" => Ok(Some(CoreBayerMatrix::Bayer4x4)),
-            "bayer8x8" => Ok(Some(CoreBayerMatrix::Bayer8x8)),
-            other => Err(DaemonError::InvalidParams(format!(
-                "invalid dither_mode '{other}' (expected 'none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')"
-            ))),
-        },
-        Some(_) => Err(DaemonError::InvalidParams(
-            "dither_mode must be a string ('none', 'bayer2x2', 'bayer4x4', or 'bayer8x8')".into(),
         )),
     }
 }
@@ -4399,21 +4375,6 @@ fn collect_layers_recursive(
     }
 }
 
-fn collect_layer_ids_recursive(
-    doc: &Document,
-    ids: &[LayerId],
-    out: &mut std::collections::BTreeSet<u32>,
-) {
-    for &id in ids {
-        if let Some(layer) = doc.layer(id) {
-            out.insert(id.0);
-            if !layer.children().is_empty() {
-                collect_layer_ids_recursive(doc, layer.children(), out);
-            }
-        }
-    }
-}
-
 fn collect_image_layer_ids_recursive(doc: &Document, ids: &[LayerId], out: &mut Vec<LayerId>) {
     for &id in ids {
         if let Some(layer) = doc.layer(id) {
@@ -4450,6 +4411,44 @@ fn encode_base64_std(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn opt_bool_default(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, DaemonError> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(DaemonError::InvalidParams(format!(
+            "{key} must be a boolean"
+        ))),
+    }
+}
+
+fn opt_i32_default(obj: &Map<String, Value>, key: &str, default: i32) -> Result<i32, DaemonError> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| DaemonError::InvalidParams(format!("{key} must be an i32"))),
+    }
+}
+
+fn opt_str_default<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    default: &'a str,
+) -> Result<&'a str, DaemonError> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(DaemonError::InvalidParams(format!(
+            "{key} must be a string"
+        ))),
+    }
 }
 
 fn parse_optional_parent_id(args: &Map<String, Value>) -> Result<Option<LayerId>, DaemonError> {
@@ -4497,7 +4496,7 @@ fn parse_points_array(
 
 fn parse_brush_fill(args: &Map<String, Value>, mode: ColorMode) -> Result<BrushFill, DaemonError> {
     let primary = parse_pixel_value(args, mode)?;
-    let dither = parse_paint_dither_mode(args)?;
+    let dither = parse_optional_core_bayer(args, "dither_mode")?;
     match dither {
         None => Ok(BrushFill::Solid(primary)),
         Some(matrix) => {
