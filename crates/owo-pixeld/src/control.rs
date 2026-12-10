@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use owo_ctl::logging::{LogContext, LogLevel, OwoLogger};
 use serde_json::{Map, Value, json};
 
 use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest_with_approvals};
@@ -28,6 +29,10 @@ use crate::ctl::{
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
+use crate::logging::{
+    emit_to, json_fields, reload_level_from_owo_config, resolve_active_logger,
+    spawn_owo_config_watcher,
+};
 use crate::paths::{default_workspace_export_roots, ensure_state_dir, expand_tilde};
 use crate::peer_auth::{VerifiedPeer, bind_secure_unix_listener, set_nosigpipe, verify_peer};
 use crate::policy::ApprovalRequirements;
@@ -176,13 +181,28 @@ struct SubscriberEntry {
 }
 
 /// Bounded live fan-out hub delivering `PixelEvent` notifications to subscribed clients.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EventHub {
     subscribers: Mutex<BTreeMap<u64, SubscriberEntry>>,
     dropped_total: AtomicU64,
     lagged_evictions_total: AtomicU64,
     disconnected_evictions_total: AtomicU64,
     publish_errors_total: AtomicU64,
+    logger: Option<Arc<OwoLogger>>,
+}
+
+impl std::fmt::Debug for EventHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventHub")
+            .field("dropped_total", &self.dropped_total())
+            .field("lagged_evictions_total", &self.lagged_evictions_total())
+            .field(
+                "disconnected_evictions_total",
+                &self.disconnected_evictions_total(),
+            )
+            .field("publish_errors_total", &self.publish_errors_total())
+            .finish()
+    }
 }
 
 impl EventHub {
@@ -363,18 +383,19 @@ impl EventHub {
         drop(guard);
 
         for (sub_id, reason) in evict {
-            eprintln!(
-                "{}",
-                json!({
-                    "component": "owo-pixeld",
-                    "subsystem": "event_hub",
-                    "event": "subscriber_evicted",
+            emit_to(
+                self.logger.as_deref(),
+                LogLevel::Warn,
+                "pixel::event_hub",
+                "event_hub.subscriber_evicted",
+                LogContext::default(),
+                json_fields(json!({
                     "reason": reason,
                     "sub_id": sub_id,
                     "topic": notif.topic,
                     "seq": notif.seq,
                     "queue_cap": SUBSCRIBER_QUEUE_CAP,
-                })
+                })),
             );
         }
         Ok(report)
@@ -396,7 +417,6 @@ pub fn topic_matches(topic: &str, pattern: &str) -> bool {
 }
 
 /// Shared daemon state across `control.sock` worker threads and `owod.sock` bridge.
-#[derive(Debug)]
 pub struct DaemonState {
     pub state_dir: PathBuf,
     pub control_socket_path: PathBuf,
@@ -406,10 +426,34 @@ pub struct DaemonState {
     pub owod_connected: Arc<AtomicBool>,
     pub engine: Mutex<PixelEngine>,
     pub hub: EventHub,
+    pub logger: Option<Arc<OwoLogger>>,
+    pub owo_config_path: Option<PathBuf>,
     next_session_seq: AtomicU64,
 }
 
+impl std::fmt::Debug for DaemonState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonState")
+            .field("state_dir", &self.state_dir)
+            .field("control_socket_path", &self.control_socket_path)
+            .field("active_connections", &self.active_connections)
+            .field("owod_connected", &self.owod_connected)
+            .field("hub", &self.hub)
+            .finish()
+    }
+}
+
 impl DaemonState {
+    fn log(
+        &self,
+        level: LogLevel,
+        target: &str,
+        event: &str,
+        ctx: LogContext<'_>,
+        fields: Map<String, Value>,
+    ) {
+        emit_to(self.logger.as_deref(), level, target, event, ctx, fields);
+    }
     fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -484,6 +528,8 @@ impl DaemonServer {
             owod_connected: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(engine),
             hub: EventHub::default(),
+            logger: None,
+            owo_config_path: None,
             next_session_seq: AtomicU64::new(0),
         });
 
@@ -492,6 +538,28 @@ impl DaemonServer {
             state,
             owod_socket_path: options.owod_socket_path,
         })
+    }
+
+    /// Attach an explicit [`OwoLogger`] instance (must be called before [`DaemonServer::state`]).
+    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Result<Self, DaemonError> {
+        let st = Arc::get_mut(&mut self.state).ok_or_else(|| {
+            DaemonError::ConfigInvalid("with_logger must be called before state() is shared".into())
+        })?;
+        st.hub.logger = Some(Arc::clone(&logger));
+        st.logger = Some(logger);
+        Ok(self)
+    }
+
+    /// Configure the `~/.config/owo/owo.toml` path monitored for live `[logging]` level reload
+    /// (must be called before [`DaemonServer::state`]).
+    pub fn with_owo_config_path(mut self, path: PathBuf) -> Result<Self, DaemonError> {
+        let st = Arc::get_mut(&mut self.state).ok_or_else(|| {
+            DaemonError::ConfigInvalid(
+                "with_owo_config_path must be called before state() is shared".into(),
+            )
+        })?;
+        st.owo_config_path = Some(path);
+        Ok(self)
     }
 
     /// Shared handle to daemon state (for graceful shutdown or inspection in tests).
@@ -504,12 +572,38 @@ impl DaemonServer {
     /// until `shutdown` is signalled.
     pub fn serve(self) -> Result<(), DaemonError> {
         let owod_handle = self.spawn_owod_bridge();
+        let watcher_handle = self.state.owo_config_path.clone().and_then(|cfg_path| {
+            spawn_owo_config_watcher(
+                cfg_path,
+                self.state.logger.clone(),
+                Arc::clone(&self.state.owod_connected),
+                Arc::clone(&self.state.shutdown),
+            )
+        });
+        self.state.log(
+            LogLevel::Info,
+            "pixel::daemon",
+            "daemon.started",
+            LogContext::default(),
+            json_fields(json!({
+                "version": DAEMON_VERSION,
+                "owod_bridge_enabled": self.owod_socket_path.is_some(),
+                "config_watcher_enabled": watcher_handle.is_some(),
+            })),
+        );
 
         while !self.state.shutdown.load(Ordering::SeqCst) {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     let _ = set_nosigpipe(&stream);
                     let Ok(peer) = verify_peer(&stream) else {
+                        self.state.log(
+                            LogLevel::Warn,
+                            "pixel::control",
+                            "client.peer_rejected",
+                            LogContext::default(),
+                            Map::new(),
+                        );
                         drop(stream);
                         continue;
                     };
@@ -517,6 +611,13 @@ impl DaemonServer {
                     let prev = self.state.active_connections.fetch_add(1, Ordering::SeqCst);
                     if prev >= max_total {
                         self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                        self.state.log(
+                            LogLevel::Warn,
+                            "pixel::control",
+                            "client.connection_cap_reached",
+                            LogContext::default(),
+                            json_fields(json!({ "max_total": max_total })),
+                        );
                         drop(stream);
                         continue;
                     }
@@ -543,6 +644,16 @@ impl DaemonServer {
         if let Some(handle) = owod_handle {
             let _ = handle.join();
         }
+        if let Some(handle) = watcher_handle {
+            let _ = handle.join();
+        }
+        self.state.log(
+            LogLevel::Info,
+            "pixel::daemon",
+            "daemon.stopped",
+            LogContext::default(),
+            json_fields(json!({ "uptime_secs": self.state.uptime_secs() })),
+        );
         Ok(())
     }
 
@@ -613,6 +724,15 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                 {
                     delay_ms = 50;
                     state.owod_connected.store(true, Ordering::SeqCst);
+                    state.log(
+                        LogLevel::Info,
+                        "pixel::owod_bridge",
+                        "owod.connected",
+                        LogContext::default(),
+                        json_fields(json!({
+                            "negotiated_protocol_version": hello_res.negotiated_protocol_version.to_string(),
+                        })),
+                    );
                     let _ = send_health_report(&mut client, &state);
                     let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
 
@@ -626,20 +746,40 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                             }
                             Ok(Envelope::Req { id, method, params }) => {
                                 let dummy_ch = SubscriberChannel::new(1);
+                                let req_id_str = id.to_string();
                                 let reply =
                                     match handle_request(&method, params, 0, &dummy_ch, &state) {
                                         Ok((result, events)) => {
-                                            publish_events(&state.hub, &events, "owod_bridge");
+                                            publish_events(&state, &events, "owod_bridge");
                                             Envelope::ResOk { id, result }
                                         }
-                                        Err(err) => Envelope::ResErr {
-                                            id,
-                                            error: err.to_error_object(),
-                                        },
+                                        Err(err) => {
+                                            state.log(
+                                                LogLevel::Warn,
+                                                "pixel::rpc",
+                                                "rpc.error",
+                                                LogContext {
+                                                    session_id: None,
+                                                    request_id: Some(&req_id_str),
+                                                },
+                                                json_fields(json!({
+                                                    "source": "owod_bridge",
+                                                    "method": method,
+                                                    "error_code": err.code(),
+                                                })),
+                                            );
+                                            Envelope::ResErr {
+                                                id,
+                                                error: err.to_error_object(),
+                                            }
+                                        }
                                     };
                                 if client.send_envelope(&reply).is_err() {
                                     break;
                                 }
+                            }
+                            Ok(Envelope::Notify { method, params, .. }) => {
+                                handle_owod_notify(&method, &params, &state);
                             }
                             Ok(_) => {}
                             Err(DaemonError::Io(ref err))
@@ -655,6 +795,13 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                         }
                     }
                     state.owod_connected.store(false, Ordering::SeqCst);
+                    state.log(
+                        LogLevel::Info,
+                        "pixel::owod_bridge",
+                        "owod.disconnected",
+                        LogContext::default(),
+                        Map::new(),
+                    );
                 }
             }
         } else {
@@ -671,6 +818,40 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
         }
     }
     state.owod_connected.store(false, Ordering::SeqCst);
+}
+
+fn handle_owod_notify(method: &str, params: &Map<String, Value>, state: &DaemonState) {
+    let is_config_changed = method == "config.changed"
+        || (method == "event.emit"
+            && params.get("topic").and_then(Value::as_str) == Some("config.changed"));
+    if !is_config_changed {
+        return;
+    }
+    let file = params.get("file").and_then(Value::as_str).or_else(|| {
+        params
+            .get("payload")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("file"))
+            .and_then(Value::as_str)
+    });
+    if let Some(f) = file
+        && f != "owo.toml"
+    {
+        return;
+    }
+    state.log(
+        LogLevel::Debug,
+        "pixel::owod_bridge",
+        "owod.config_changed",
+        LogContext::default(),
+        json_fields(json!({ "file": file.unwrap_or("owo.toml") })),
+    );
+    if let (Some(logger), Some(cfg_path)) = (
+        resolve_active_logger(state.logger.as_deref()),
+        state.owo_config_path.as_deref(),
+    ) {
+        let _ = reload_level_from_owo_config(logger, cfg_path, "owod_config_changed");
+    }
 }
 
 fn send_health_report(client: &mut CtlClient, state: &DaemonState) -> Result<(), DaemonError> {
@@ -710,7 +891,7 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                 theme_preset: ThemePreset::OwoBrass,
                 config_rev: 1,
             };
-            match negotiate_hello_params(params, &server_cfg, session_id, snapshot) {
+            match negotiate_hello_params(params, &server_cfg, session_id.clone(), snapshot) {
                 Ok(res) => {
                     let negotiated = (res.max_frame_bytes as usize).clamp(4_096, MAX_FRAME_BYTES);
                     let Ok(Value::Object(res_map)) = serde_json::to_value(&res) else {
@@ -728,9 +909,35 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
                     {
                         return;
                     }
+                    state.log(
+                        LogLevel::Debug,
+                        "pixel::control",
+                        "client.connected",
+                        LogContext {
+                            session_id: Some(&session_id),
+                            request_id: None,
+                        },
+                        json_fields(json!({
+                            "peer_pid": peer.pid,
+                            "sub_id": seq,
+                        })),
+                    );
                     negotiated
                 }
                 Err(err) => {
+                    state.log(
+                        LogLevel::Warn,
+                        "pixel::control",
+                        "client.handshake_failed",
+                        LogContext {
+                            session_id: Some(&session_id),
+                            request_id: None,
+                        },
+                        json_fields(json!({
+                            "peer_pid": peer.pid,
+                            "error_code": format!("{:?}", err.to_error_object().code),
+                        })),
+                    );
                     let _ = write_frame(
                         &mut stream,
                         &Envelope::ResErr {
@@ -793,7 +1000,15 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     while !state.shutdown.load(Ordering::SeqCst) {
         match read_frame(&mut stream, max_frame_bytes) {
             Ok(env) => {
-                if !dispatch_envelope(env, seq, &channel, &write_lock, max_frame_bytes, &state) {
+                if !dispatch_envelope(
+                    env,
+                    seq,
+                    &session_id,
+                    &channel,
+                    &write_lock,
+                    max_frame_bytes,
+                    &state,
+                ) {
                     break;
                 }
             }
@@ -809,11 +1024,22 @@ fn handle_connection(mut stream: UnixStream, peer: VerifiedPeer, state: Arc<Daem
     state.hub.remove(seq);
     channel.close();
     let _ = writer_handle.join();
+    state.log(
+        LogLevel::Debug,
+        "pixel::control",
+        "client.disconnected",
+        LogContext {
+            session_id: Some(&session_id),
+            request_id: None,
+        },
+        json_fields(json!({ "sub_id": seq })),
+    );
 }
 
 fn dispatch_envelope(
     env: Envelope,
     sub_id: u64,
+    session_id: &str,
     channel: &SubscriberChannel,
     write_lock: &Arc<Mutex<UnixStream>>,
     max_frame_bytes: usize,
@@ -824,6 +1050,7 @@ fn dispatch_envelope(
             write_env(write_lock, &Envelope::Pong { ts_ms }, max_frame_bytes).is_ok()
         }
         Envelope::Req { id, method, params } => {
+            let req_id_str = id.to_string();
             match handle_request(&method, params, sub_id, channel, state) {
                 Ok((result_map, events)) => {
                     let ok = write_env(
@@ -835,39 +1062,55 @@ fn dispatch_envelope(
                         max_frame_bytes,
                     )
                     .is_ok();
-                    publish_events(&state.hub, &events, "control_sock");
+                    publish_events(state, &events, "control_sock");
                     ok
                 }
-                Err(err) => write_env(
-                    write_lock,
-                    &Envelope::ResErr {
-                        id,
-                        error: err.to_error_object(),
-                    },
-                    max_frame_bytes,
-                )
-                .is_ok(),
+                Err(err) => {
+                    state.log(
+                        LogLevel::Warn,
+                        "pixel::rpc",
+                        "rpc.error",
+                        LogContext {
+                            session_id: Some(session_id),
+                            request_id: Some(&req_id_str),
+                        },
+                        json_fields(json!({
+                            "source": "control_sock",
+                            "method": method,
+                            "error_code": err.code(),
+                        })),
+                    );
+                    write_env(
+                        write_lock,
+                        &Envelope::ResErr {
+                            id,
+                            error: err.to_error_object(),
+                        },
+                        max_frame_bytes,
+                    )
+                    .is_ok()
+                }
             }
         }
         _ => true,
     }
 }
 
-fn publish_events(hub: &EventHub, events: &[PixelEventNotification], source: &str) {
+fn publish_events(state: &DaemonState, events: &[PixelEventNotification], source: &str) {
     for ev in events {
-        if let Err(err) = hub.publish(ev) {
-            hub.record_publish_error();
-            eprintln!(
-                "{}",
-                json!({
-                    "component": "owo-pixeld",
-                    "subsystem": "event_hub",
-                    "event": "publish_error",
+        if let Err(err) = state.hub.publish(ev) {
+            state.hub.record_publish_error();
+            state.log(
+                LogLevel::Error,
+                "pixel::event_hub",
+                "event_hub.publish_error",
+                LogContext::default(),
+                json_fields(json!({
                     "source": source,
                     "topic": ev.topic,
                     "seq": ev.seq,
-                    "error": err.to_string(),
-                })
+                    "error_code": err.code(),
+                })),
             );
         }
     }
@@ -938,11 +1181,31 @@ fn handle_request(
             let subscribed = state
                 .hub
                 .subscribe_channel(sub_id, &topics, channel.clone())?;
+            state.log(
+                LogLevel::Debug,
+                "pixel::event_hub",
+                "event_hub.subscribed",
+                LogContext::default(),
+                json_fields(json!({
+                    "sub_id": sub_id,
+                    "topic_count": subscribed.len(),
+                })),
+            );
             Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
         }
         "event.unsubscribe" => {
             let topics = extract_topics(&params)?;
             let subscribed = state.hub.unsubscribe(sub_id, &topics);
+            state.log(
+                LogLevel::Debug,
+                "pixel::event_hub",
+                "event_hub.unsubscribed",
+                LogContext::default(),
+                json_fields(json!({
+                    "sub_id": sub_id,
+                    "remaining_topics": subscribed.len(),
+                })),
+            );
             Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
         }
         "command.invoke" => {
@@ -975,6 +1238,36 @@ fn handle_request(
                 }
             };
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            state.log(
+                LogLevel::Debug,
+                "pixel::rpc",
+                "rpc.dispatch",
+                LogContext::default(),
+                json_fields(json!({
+                    "command": command,
+                    "duration_ms": duration_ms,
+                    "event_count": events.len(),
+                })),
+            );
+            if matches!(
+                command.as_str(),
+                "pixel.doc_open"
+                    | "pixel.doc_save"
+                    | "pixel.export_workspace"
+                    | "pixel.export_outside_workspace"
+                    | "pixel.baseline_overwrite"
+            ) {
+                state.log(
+                    LogLevel::Debug,
+                    "pixel::codec",
+                    "codec.completed",
+                    LogContext::default(),
+                    json_fields(json!({
+                        "command": command,
+                        "duration_ms": duration_ms,
+                    })),
+                );
+            }
             let res = json!({
                 "command": command,
                 "service_id": PIXEL_SERVICE_ID,

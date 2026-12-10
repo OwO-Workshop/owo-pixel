@@ -372,10 +372,18 @@ impl ApprovalStore {
         }
         for card in expired {
             if let Err(err) = self.persist_card(&card) {
-                eprintln!(
-                    "owo-pixeld: failed to persist expired approval '{}': {err}",
-                    card.approval_id
+                #[cfg(unix)]
+                crate::logging::log_global(
+                    owo_ctl::logging::LogLevel::Warn,
+                    "pixel::approvals",
+                    "approvals.expire_persist_failed",
+                    crate::logging::json_fields(serde_json::json!({
+                        "approval_id": card.approval_id,
+                        "error_code": err.code(),
+                    })),
                 );
+                #[cfg(not(unix))]
+                let _ = err;
             }
         }
     }
