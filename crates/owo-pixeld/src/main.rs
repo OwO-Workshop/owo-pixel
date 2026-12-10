@@ -390,12 +390,31 @@ fn serve_daemon(
     state_dir_override: Option<PathBuf>,
     standalone: bool,
 ) -> ExitCode {
+    use owo_ctl::logging::LogLevel;
     use owo_pixeld::control::{DaemonOptions, DaemonServer};
+    use owo_pixeld::logging::{
+        default_owo_config_path, init_pixel_logger, json_fields, log_global,
+    };
+
+    let owo_cfg_path = default_owo_config_path();
+    let _ = init_pixel_logger(owo_cfg_path.as_deref(), None);
+
+    let log_fatal = |stage: &str, err: &owo_pixeld::error::DaemonError| {
+        log_global(
+            LogLevel::Error,
+            "pixel::daemon",
+            "daemon.startup_failed",
+            json_fields(serde_json::json!({
+                "stage": stage,
+                "error_code": err.code(),
+            })),
+        );
+    };
 
     let cfg_path = match config_path {
         Some(p) => {
             if let Err(err) = reject_traversal_or_control(&p) {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
+                log_fatal("config_path", &err);
                 return ExitCode::FAILURE;
             }
             p
@@ -403,7 +422,7 @@ fn serve_daemon(
         None => match default_config_path() {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
+                log_fatal("default_config_path", &err);
                 return ExitCode::FAILURE;
             }
         },
@@ -411,14 +430,14 @@ fn serve_daemon(
     let config = match PixelConfig::load_or_default(&cfg_path) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            log_fatal("load_config", &err);
             return ExitCode::FAILURE;
         }
     };
     let state_dir = match state_dir_override {
         Some(d) => {
             if let Err(err) = reject_traversal_or_control(&d) {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
+                log_fatal("state_dir", &err);
                 return ExitCode::FAILURE;
             }
             d
@@ -426,7 +445,7 @@ fn serve_daemon(
         None => match default_state_dir() {
             Ok(d) => d,
             Err(err) => {
-                eprintln!("owo-pixeld [{}]: {err}", err.code());
+                log_fatal("default_state_dir", &err);
                 return ExitCode::FAILURE;
             }
         },
@@ -434,7 +453,7 @@ fn serve_daemon(
     let control_socket_path = match resolve_control_socket(socket_override, &config) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            log_fatal("control_socket", &err);
             return ExitCode::FAILURE;
         }
     };
@@ -447,7 +466,7 @@ fn serve_daemon(
     let policy = match load_policy(policy_path) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            log_fatal("load_policy", &err);
             return ExitCode::FAILURE;
         }
     };
@@ -462,10 +481,20 @@ fn serve_daemon(
         allowed_roots_override: None,
         approval_requirements,
     };
-    match DaemonServer::bind(opts).and_then(DaemonServer::serve) {
+    let server = match DaemonServer::bind(opts) {
+        Ok(s) => match owo_cfg_path {
+            Some(p) => s.with_owo_config_path(p),
+            None => s,
+        },
+        Err(err) => {
+            log_fatal("bind", &err);
+            return ExitCode::FAILURE;
+        }
+    };
+    match server.serve() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("owo-pixeld [{}]: {err}", err.code());
+            log_fatal("serve", &err);
             ExitCode::FAILURE
         }
     }

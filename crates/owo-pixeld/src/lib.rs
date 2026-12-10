@@ -16,6 +16,8 @@ pub mod ctl;
 pub mod engine;
 pub mod error;
 #[cfg(unix)]
+pub mod logging;
+#[cfg(unix)]
 pub mod mcp;
 pub mod parity;
 pub mod paths;
