@@ -66,6 +66,39 @@
       </div>
     </header>
 
+    <div id="embedded-tool-strip" class="pixel-embedded-strip" role="toolbar" aria-label="Embedded studio tools">
+      <div class="pixel-embedded-strip-left">
+        <div id="embedded-tool-list" class="pixel-embedded-tool-list" role="radiogroup" aria-label="Drawing tools"></div>
+        <span class="pixel-embedded-sep" aria-hidden="true"></span>
+        <div class="pixel-embedded-group" role="group" aria-label="Zoom controls">
+          <button id="embedded-zoom-out-btn" type="button" class="pixel-embedded-btn pixel-icon-btn" aria-label="Zoom out" title="Zoom out (-)">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+          <span id="embedded-zoom-readout" class="owo-mono pixel-embedded-readout" aria-live="polite">8×</span>
+          <button id="embedded-zoom-in-btn" type="button" class="pixel-embedded-btn pixel-icon-btn" aria-label="Zoom in" title="Zoom in (+)">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+          <button id="embedded-zoom-fit-btn" type="button" class="pixel-embedded-btn" aria-label="Center canvas" title="Center canvas">Fit</button>
+        </div>
+        <span class="pixel-embedded-sep" aria-hidden="true"></span>
+        <div class="pixel-embedded-group" role="group" aria-label="Undo and redo">
+          <button id="embedded-undo-btn" type="button" class="pixel-embedded-btn pixel-icon-btn" aria-label="Undo" title="Undo (⌘Z)" disabled>
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M5.5 4.5L2.5 7.5l3 3M3 7.5h6.5a3.5 3.5 0 1 1 0 7H7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="embedded-redo-btn" type="button" class="pixel-embedded-btn pixel-icon-btn" aria-label="Redo" title="Redo (⇧⌘Z)" disabled>
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M10.5 4.5l3 3-3 3M13 7.5H6.5a3.5 3.5 0 1 0 0 7H9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="pixel-embedded-strip-right">
+        <button id="embedded-takeover-btn" type="button" class="pixel-embedded-takeover-btn" aria-pressed="false" data-active="false" title="Engage Instant Human Takeover Lock (pause agent writes)">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="3.5" y="7.2" width="9" height="6.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span id="embedded-takeover-label">Human Takeover Lock</span>
+        </button>
+      </div>
+    </div>
+
     <aside id="tool-dock" class="pixel-dock pixel-left-dock" aria-label="Tool dock">
       <section class="pixel-panel" aria-label="Drawing tools">
         <div class="pixel-dock-header">
