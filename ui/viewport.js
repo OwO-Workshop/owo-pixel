@@ -462,7 +462,8 @@ export class Canvas2DRenderer {
         ctx.strokeRect(cx + 0.5, cy + 0.5, Math.max(4, z - 1), Math.max(4, z - 1));
       }
 
-      // Floating badge pill anchored to cursor
+      // Floating badge pill anchored to cursor (set font before measuring text)
+      ctx.font = "11px monospace";
       const badgeH = 20;
       const textW = typeof ctx.measureText === "function" ? Math.ceil(ctx.measureText(label).width) : label.length * 7;
       const badgeW = 24 + textW + 10;
@@ -488,7 +489,6 @@ export class Canvas2DRenderer {
 
       if (typeof ctx.fillText === "function") {
         ctx.fillStyle = "#ECEAE4";
-        ctx.font = "11px monospace";
         ctx.textBaseline = "middle";
         ctx.fillText(label, bx + 20, by + 10);
       }

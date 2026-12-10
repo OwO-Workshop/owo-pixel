@@ -10,7 +10,7 @@ import { DirtyRectStreamClient } from "./stream.js";
 import { TimelineController } from "./timeline.js";
 import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
 import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
-import { LiveAgentController } from "./live-agent.js";
+import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
 
 const TOOLS = Object.freeze([
   { id: "pencil", label: "Pencil", key: "B" },
@@ -465,6 +465,7 @@ function initEditorShell() {
 
   // Live-watchable agent painting controller, takeover lock & atomic Cmd+Z batch undo
   let agentOverlayRafId = null;
+  let agentCursorHideTimer = null;
 
   function renderTakeoverUi() {
     const snap = liveAgent.takeover.snapshot();
@@ -496,7 +497,7 @@ function initEditorShell() {
       li.dataset.undone = String(Boolean(item.undone));
 
       const title = document.createElement("span");
-      const batchTag = item.batchId !== null ? ` #${item.batchId}` : "";
+      const batchTag = item.batchId !== null && item.batchId >= 0 ? ` #${item.batchId}` : "";
       title.textContent = `${item.actor}${batchTag} · ${item.label}`;
 
       const meta = document.createElement("span");
@@ -514,15 +515,14 @@ function initEditorShell() {
 
   function stepAgentOverlayAnimation() {
     agentOverlayRafId = null;
-    const overlay = liveAgent.getOverlayState();
-    renderer.setAgentOverlay(overlay);
-    renderer.scheduleRender();
-    if (overlay.hasActiveAnimations && typeof globalThis.requestAnimationFrame === "function") {
-      agentOverlayRafId = globalThis.requestAnimationFrame(stepAgentOverlayAnimation);
-    }
+    ensureAgentOverlayAnimation();
   }
 
   function ensureAgentOverlayAnimation() {
+    if (agentCursorHideTimer !== null) {
+      clearTimeout(agentCursorHideTimer);
+      agentCursorHideTimer = null;
+    }
     const overlay = liveAgent.getOverlayState();
     renderer.setAgentOverlay(overlay);
     renderer.scheduleRender();
@@ -532,17 +532,19 @@ function initEditorShell() {
       typeof globalThis.requestAnimationFrame === "function"
     ) {
       agentOverlayRafId = globalThis.requestAnimationFrame(stepAgentOverlayAnimation);
+    } else if (overlay.cursor && !overlay.hasActiveAnimations) {
+      const remaining = Math.max(16, CURSOR_IDLE_HIDE_MS - (liveAgent.nowMs() - liveAgent.cursor.updatedAtMs) + 16);
+      agentCursorHideTimer = setTimeout(() => {
+        agentCursorHideTimer = null;
+        ensureAgentOverlayAnimation();
+      }, remaining);
     }
   }
 
   const liveAgent = new LiveAgentController({
     docId: state.docId,
     renderer,
-    onRestoreFramebuffer: (restoredRgba) => {
-      const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
-      if (cel && cel.rgba.length === restoredRgba.length) {
-        cel.rgba.set(restoredRgba);
-      }
+    onRestoreFramebuffer: () => {
       state.revision += 1;
       renderer.scheduleRender();
       updateViewportHud();
@@ -558,14 +560,7 @@ function initEditorShell() {
   const stream = new DirtyRectStreamClient({
     onDirtyRect: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
-      const res = liveAgent.handlePixelEvent(ev);
-      if (res.applied) {
-        const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
-        if (cel && cel.rgba.length === renderer.framebuffer.length) {
-          cel.rgba.set(renderer.framebuffer);
-        }
-        ensureAgentOverlayAnimation();
-      }
+      liveAgent.handlePixelEvent(ev);
       updateViewportHud();
     },
     onDocChanged: (ev) => {
@@ -905,8 +900,6 @@ function initEditorShell() {
   });
 
   canvas.addEventListener("pointerdown", (ev) => {
-    // Engage Instant Human Takeover Lock immediately on any canvas pointer interaction
-    void liveAgent.engageTakeover("pointer_down");
     if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
       canvas.setPointerCapture?.(ev.pointerId);
       state.panning = true;
@@ -916,9 +909,12 @@ function initEditorShell() {
     if (ev.button !== 0) {
       return;
     }
+    // Capture pointer coordinate BEFORE showing #takeover-banner so layout shift cannot offset the stroke.
+    const pt = canvasPointFromEvent(ev);
+    void liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
     state.drawing = true;
-    applyPointerToolAt(canvasPointFromEvent(ev));
+    applyPointerToolAt(pt);
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -968,12 +964,12 @@ function initEditorShell() {
     if (exportDialog instanceof HTMLDialogElement && exportDialog.open) {
       return;
     }
+    if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
+      return;
+    }
     if (ev.key === "Escape") {
       ev.preventDefault();
       void liveAgent.engageTakeover("escape_key");
-      return;
-    }
-    if (ev.target instanceof HTMLSelectElement || ev.target instanceof HTMLInputElement) {
       return;
     }
     const upper = ev.key.toUpperCase();

@@ -131,10 +131,13 @@ assert.equal(lock.owner, 'human');
 assert.equal(lock.reason, 'pointer_down');
 assert.equal(lock.engagedAtMs, 200);
 
-// Agent write immediately blocked with human_takeover_active
+// Agent write & unknown actor write immediately blocked with human_takeover_active
 const blocked = lock.checkWriteAllowed('agent:mcp-1');
 assert.equal(blocked.ok, false);
 assert.equal(blocked.error, 'human_takeover_active');
+const blockedUnknown = lock.checkWriteAllowed('unknown');
+assert.equal(blockedUnknown.ok, false);
+assert.equal(blockedUnknown.error, 'human_takeover_active');
 // Human write still allowed while locked
 assert.equal(lock.checkWriteAllowed('human').ok, true);
 
@@ -314,7 +317,7 @@ assert.equal(live.pulses.length, 1);
 assert.ok(drawOps.some((op) => op[0] === 'fillText' && String(op[1]).includes('claude-7')), 'cursor badge must render session ID');
 assert.deepEqual(renderer.getPixel(4, 6), [200, 168, 107, 255]);
 
-// Trigger Instant Human Takeover Lock via pointerdown
+// Trigger Instant Human Takeover Lock via pointerdown (and verify repeat call is deduplicated)
 clockMs = 1100;
 const engageRes = await live.engageTakeover('pointer_down');
 assert.equal(engageRes.ok, true);
@@ -323,6 +326,10 @@ assert.equal(rpcCalls.length, 1);
 assert.equal(rpcCalls[0].body.method, 'pixel.lock_engage');
 assert.equal(rpcCalls[0].body.params.actor, 'human');
 assert.equal(rpcCalls[0].body.params.reason, 'pointer_down');
+const dupEngage = await live.engageTakeover('pointer_down');
+assert.equal(dupEngage.ok, true);
+assert.equal(dupEngage.alreadyActive, true);
+assert.equal(rpcCalls.length, 1, 'repeat engageTakeover with same reason must not spam RPC');
 
 // Next agent write MUST be immediately blocked with human_takeover_active
 clockMs = 1150;
@@ -431,15 +438,10 @@ function runSession() {
   const preBurstHex = Buffer.from(renderer.framebuffer).toString('hex');
 
   let clockMs = 5000;
-  const rpcLog = [];
   const live = new LiveAgentController({
     docId: 'doc-sim-14',
     renderer,
     nowMs: () => clockMs,
-    transport: async (_ep, body) => {
-      rpcLog.push(body);
-      return { ok: true };
-    },
   });
 
   const stream = new DirtyRectStreamClient({

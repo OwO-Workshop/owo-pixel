@@ -80,28 +80,25 @@ export function selectLatestAgentBatch(stack) {
   return null;
 }
 
+function rgbTripleToHex(rgb) {
+  return (
+    "#" +
+    [rgb[0], rgb[1], rgb[2]]
+      .map((c) => (Number(c) & 255).toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase()
+  );
+}
+
 function normalizeColorHex(color, fallbackRgba) {
   if (typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color.trim())) {
     return color.trim().toUpperCase();
   }
   if (Array.isArray(color) && color.length >= 3) {
-    return (
-      "#" +
-      color
-        .slice(0, 3)
-        .map((c) => (Number(c) & 255).toString(16).padStart(2, "0"))
-        .join("")
-        .toUpperCase()
-    );
+    return rgbTripleToHex(color);
   }
   if (fallbackRgba && fallbackRgba.length >= 4 && fallbackRgba[3] > 0) {
-    return (
-      "#" +
-      [fallbackRgba[0], fallbackRgba[1], fallbackRgba[2]]
-        .map((c) => (c & 255).toString(16).padStart(2, "0"))
-        .join("")
-        .toUpperCase()
-    );
+    return rgbTripleToHex(fallbackRgba);
   }
   return DEFAULT_AGENT_COLOR_HEX;
 }
@@ -120,7 +117,8 @@ function sampleFirstOpaqueRgba(rgba) {
 
 /**
  * Deterministic Instant Human Takeover Lock state machine mirroring crates/owo-pixeld/src/takeover.rs.
- * Hard fail-closed invariant: allowAgentRelease is always false; agents can NEVER engage or release.
+ * Hard fail-closed invariant: allowAgentRelease is always false; only "human" may engage, release,
+ * or write while the takeover lock is active.
  */
 export class TakeoverLockState {
   constructor() {
@@ -170,7 +168,8 @@ export class TakeoverLockState {
   }
 
   checkWriteAllowed(actor) {
-    if (this.active && isAgentActor(actor)) {
+    // Fail closed: any non-"human" actor (including "agent:*" and "unknown") is blocked while locked.
+    if (this.active && actor !== "human") {
       return {
         ok: false,
         error: "human_takeover_active",
@@ -212,6 +211,7 @@ export class LiveAgentController {
     this.feed = [];
     this.pulses = [];
     this.undoStack = [];
+    this._nextSyntheticBatchId = -1;
     this.cursor = {
       visible: false,
       actor: null,
@@ -236,7 +236,6 @@ export class LiveAgentController {
     const actor = typeof ev.actor === "string" ? ev.actor : "unknown";
     const ts = Number.isFinite(ev.ts_ms) ? Math.trunc(ev.ts_ms) : Math.trunc(this.nowMs());
 
-    // Fail-closed: block agent mutations while Instant Human Takeover Lock is active.
     const writeCheck = this.takeover.checkWriteAllowed(actor);
     if (!writeCheck.ok) {
       this._pushFeed({
@@ -258,25 +257,28 @@ export class LiveAgentController {
     const isAgent = isAgentActor(actor);
     const dirtyRect = ev.dirty_rect || null;
     const hasRgba = ev.rgba instanceof Uint8ClampedArray || ev.rgba instanceof Uint8Array;
+    const feedBatchId = Number.isInteger(ev.batch_id) ? ev.batch_id : isAgent ? this._nextSyntheticBatchId-- : null;
 
-    // Capture exact pre-burst framebuffer snapshot BEFORE applying the first patch of a new Agent BatchId.
-    if (isAgent && hasRgba && dirtyRect && this.renderer) {
-      const batchKey = Number.isInteger(ev.batch_id) ? ev.batch_id : -(ev.seq || this.undoStack.length + 1);
-      this._recordOrExtendAgentBatch(batchKey, actor, ev.label || ev.kind || "paint_batch", dirtyRect, ts);
-    }
+    // Capture pre-patch snapshot only if we may need a new agent batch entry; commit to undoStack after applyPatch succeeds.
+    const needsSnapshot =
+      isAgent &&
+      hasRgba &&
+      dirtyRect &&
+      this.renderer &&
+      !this._canExtendTopAgentBatch(feedBatchId, actor);
+    const preSnapshot = needsSnapshot ? new Uint8ClampedArray(this.renderer.framebuffer) : null;
 
     let pixelDiffCount = 0;
-    if (Number.isInteger(ev.pixel_diff_count) && ev.pixel_diff_count >= 0) {
+    if (hasRgba && dirtyRect && this.renderer) {
+      const patched = this.renderer.applyPatch(dirtyRect, ev.rgba);
+      pixelDiffCount = Number.isInteger(ev.pixel_diff_count) && ev.pixel_diff_count >= 0 ? ev.pixel_diff_count : patched;
+      if (isAgent && patched > 0) {
+        this._recordOrExtendAgentBatch(feedBatchId, actor, ev.label || ev.kind || "paint_batch", dirtyRect, patched, preSnapshot);
+      }
+    } else if (Number.isInteger(ev.pixel_diff_count) && ev.pixel_diff_count >= 0) {
       pixelDiffCount = ev.pixel_diff_count;
     } else if (dirtyRect && dirtyRect.w > 0 && dirtyRect.h > 0) {
       pixelDiffCount = dirtyRect.w * dirtyRect.h;
-    }
-
-    if (hasRgba && dirtyRect && this.renderer) {
-      const patched = this.renderer.applyPatch(dirtyRect, ev.rgba);
-      if (!Number.isInteger(ev.pixel_diff_count)) {
-        pixelDiffCount = patched;
-      }
     }
 
     if (isAgent) {
@@ -314,15 +316,13 @@ export class LiveAgentController {
           rect: { x: dirtyRect.x, y: dirtyRect.y, w: dirtyRect.w, h: dirtyRect.h },
           startedAtMs: ts,
           durationMs: DEFAULT_PULSE_DURATION_MS,
-          actor,
-          batchId: ev.batch_id ?? null,
         });
       }
     }
 
     this._pushFeed({
       seq: ev.seq ?? null,
-      batchId: ev.batch_id ?? null,
+      batchId: feedBatchId,
       actor,
       kind: ev.kind || "paint_batch",
       label: ev.label || ev.kind || "paint_batch",
@@ -351,10 +351,15 @@ export class LiveAgentController {
   /** Engage Instant Human Takeover Lock (pointerdown / Esc) and notify owo-pixeld. */
   async engageTakeover(reason = "pointer_down") {
     const ts = Math.trunc(this.nowMs());
-    const local = this.takeover.engage("human", reason, ts);
-    if (!local.ok) {
-      return local;
+    const normalizedReason = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 128) : "pointer_down";
+    const alreadyActiveSameReason = this.takeover.active && this.takeover.reason === normalizedReason;
+    const local = this.takeover.engage("human", normalizedReason, ts);
+
+    // Avoid flooding the Live Feed or daemon RPCs when already locked for the same reason.
+    if (alreadyActiveSameReason) {
+      return { ok: true, mode: "local", alreadyActive: true, snapshot: local.snapshot };
     }
+
     this._pushFeed({
       seq: null,
       batchId: null,
@@ -369,24 +374,11 @@ export class LiveAgentController {
     });
     this._notifyChange();
 
-    const caller = this._resolveTransport();
-    if (!caller) {
-      return { ok: true, mode: "local", snapshot: local.snapshot };
-    }
-    try {
-      const response = await caller("/api/pixel/rpc", {
-        method: "pixel.lock_engage",
-        params: { actor: "human", reason: local.snapshot.reason },
-      });
-      return { ok: true, mode: "daemon", snapshot: local.snapshot, response };
-    } catch (err) {
-      return {
-        ok: true,
-        mode: "local_fallback",
-        snapshot: local.snapshot,
-        warning: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return this._callRpc(
+      "pixel.lock_engage",
+      { actor: "human", reason: local.snapshot.reason },
+      { ok: true, snapshot: local.snapshot }
+    );
   }
 
   /** Release Instant Human Takeover Lock (human actor only; agents fail closed). */
@@ -410,24 +402,7 @@ export class LiveAgentController {
     });
     this._notifyChange();
 
-    const caller = this._resolveTransport();
-    if (!caller) {
-      return { ok: true, mode: "local", snapshot: local.snapshot };
-    }
-    try {
-      const response = await caller("/api/pixel/rpc", {
-        method: "pixel.lock_release",
-        params: { actor: "human" },
-      });
-      return { ok: true, mode: "daemon", snapshot: local.snapshot, response };
-    } catch (err) {
-      return {
-        ok: true,
-        mode: "local_fallback",
-        snapshot: local.snapshot,
-        warning: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return this._callRpc("pixel.lock_release", { actor: "human" }, { ok: true, snapshot: local.snapshot });
   }
 
   /** Synchronously revert the latest ActorId::Agent BatchId atomically in-memory. */
@@ -439,6 +414,7 @@ export class LiveAgentController {
     target.undone = true;
     const ts = Math.trunc(this.nowMs());
 
+    // shortcut: restores full pre-burst framebuffer on Cmd+Z; per-pixel delta layers can replace this when multi-layer client compositing syncs with daemon undo.
     if (this.renderer && target.preBurstFramebuffer) {
       this.renderer.applyPatch(
         { x: 0, y: 0, w: this.renderer.canvasWidth, h: this.renderer.canvasHeight },
@@ -454,12 +430,13 @@ export class LiveAgentController {
         item.undone = true;
       }
     }
+    const batchLabel = target.batchId >= 0 ? `#${target.batchId}` : "(unbatched)";
     this._pushFeed({
       seq: null,
       batchId: target.batchId,
       actor: "human",
       kind: "undo_agent_batch",
-      label: `Cmd+Z reverted batch #${target.batchId} (${extractAgentSessionId(target.actor)})`,
+      label: `Cmd+Z reverted batch ${batchLabel} (${extractAgentSessionId(target.actor)})`,
       tool: "undo",
       pixelDiffCount: target.pixelDiffCount,
       dirtyRect: target.dirtyRect,
@@ -482,23 +459,7 @@ export class LiveAgentController {
     if (!local.ok) {
       return local;
     }
-    const caller = this._resolveTransport();
-    if (!caller) {
-      return { ...local, mode: "local" };
-    }
-    try {
-      const response = await caller("/api/pixel/rpc", {
-        method: "pixel.undo",
-        params: { doc_id: this.docId, actor: "human", batch_id: local.batchId },
-      });
-      return { ...local, mode: "daemon", response };
-    } catch (err) {
-      return {
-        ...local,
-        mode: "local_fallback",
-        warning: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return this._callRpc("pixel.undo", { doc_id: this.docId, actor: "human" }, local);
   }
 
   /** Return interpolated canvas pixel coordinates for the animated agent cursor at nowMs. */
@@ -511,18 +472,19 @@ export class LiveAgentController {
     );
   }
 
-  /** Prune expired brass pulses and build the Canvas2D overlay state snapshot at nowMs. */
+  /** Prune expired brass pulses in one pass and build the Canvas2D overlay snapshot at nowMs. */
   getOverlayState(nowMs = this.nowMs()) {
     const now = Number.isFinite(nowMs) ? nowMs : 0;
     const activePulses = [];
+    const keptPulses = [];
     for (const p of this.pulses) {
       const alpha = computePulseAlpha(p, now);
       if (alpha > 0) {
+        keptPulses.push(p);
         activePulses.push({ rect: p.rect, alpha });
       }
     }
-    // Prune expired pulses in-place so memory stays bounded.
-    this.pulses = this.pulses.filter((p) => computePulseAlpha(p, now) > 0);
+    this.pulses = keptPulses;
 
     let cursorOverlay = null;
     if (this.cursor.visible && now - this.cursor.updatedAtMs <= CURSOR_IDLE_HIDE_MS) {
@@ -539,29 +501,30 @@ export class LiveAgentController {
     return {
       cursor: cursorOverlay,
       pulses: activePulses,
-      hasActiveAnimations: activePulses.length > 0 || (cursorOverlay !== null && now - this.cursor.movedAtMs < CURSOR_LERP_DURATION_MS),
+      hasActiveAnimations:
+        activePulses.length > 0 || (cursorOverlay !== null && now - this.cursor.movedAtMs < CURSOR_LERP_DURATION_MS),
     };
   }
 
-  _recordOrExtendAgentBatch(batchId, actor, label, dirtyRect, timestampMs) {
-    const existing = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
-    if (existing && !existing.undone && existing.batchId === batchId && existing.actor === actor) {
-      existing.eventCount += 1;
-      existing.pixelDiffCount += dirtyRect.w * dirtyRect.h;
+  _canExtendTopAgentBatch(batchId, actor) {
+    const top = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
+    return Boolean(top && !top.undone && top.batchId === batchId && top.actor === actor);
+  }
+
+  _recordOrExtendAgentBatch(batchId, actor, label, dirtyRect, pixelDiffCount, preSnapshot) {
+    if (this._canExtendTopAgentBatch(batchId, actor)) {
+      const existing = this.undoStack[this.undoStack.length - 1];
+      existing.pixelDiffCount += pixelDiffCount;
       existing.dirtyRect = _unionRects(existing.dirtyRect, dirtyRect);
-      existing.timestampMs = timestampMs;
       return;
     }
-    const snapshot = new Uint8ClampedArray(this.renderer.framebuffer);
     this.undoStack.push({
       batchId,
       actor,
       label,
-      preBurstFramebuffer: snapshot,
+      preBurstFramebuffer: preSnapshot,
       dirtyRect: { x: dirtyRect.x, y: dirtyRect.y, w: dirtyRect.w, h: dirtyRect.h },
-      pixelDiffCount: dirtyRect.w * dirtyRect.h,
-      eventCount: 1,
-      timestampMs,
+      pixelDiffCount,
       undone: false,
     });
     if (this.undoStack.length > MAX_AGENT_UNDO_BATCHES) {
@@ -580,6 +543,23 @@ export class LiveAgentController {
     this.feed.push(entry);
     if (this.feed.length > MAX_FEED_ENTRIES) {
       this.feed.splice(0, this.feed.length - MAX_FEED_ENTRIES);
+    }
+  }
+
+  async _callRpc(method, params, baseResult) {
+    const caller = this._resolveTransport();
+    if (!caller) {
+      return { ...baseResult, mode: "local" };
+    }
+    try {
+      const response = await caller("/api/pixel/rpc", { method, params });
+      return { ...baseResult, mode: "daemon", response };
+    } catch (err) {
+      return {
+        ...baseResult,
+        mode: "local_fallback",
+        warning: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
