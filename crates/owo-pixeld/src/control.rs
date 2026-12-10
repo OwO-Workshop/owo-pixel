@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest};
+use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest_with_approvals};
 use crate::config::PixelConfig;
 use crate::ctl::{
     ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
@@ -28,8 +28,9 @@ use crate::ctl::{
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
-use crate::paths::{ensure_state_dir, expand_tilde};
+use crate::paths::{default_workspace_export_roots, ensure_state_dir, expand_tilde};
 use crate::peer_auth::{VerifiedPeer, bind_secure_unix_listener, set_nosigpipe, verify_peer};
+use crate::policy::ApprovalRequirements;
 
 /// Daemon version reported in `hello`, `register`, and `health.get`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,6 +49,8 @@ pub struct DaemonOptions {
     pub owod_socket_path: Option<PathBuf>,
     /// Optional explicit workspace roots overriding `config.export.allowed_roots`.
     pub allowed_roots_override: Option<Vec<PathBuf>>,
+    /// Live opt-in Pillar 5 Micro-Approval Card requirements derived from `mcp-policy.toml`.
+    pub approval_requirements: ApprovalRequirements,
 }
 
 #[derive(Debug)]
@@ -259,22 +262,21 @@ impl DaemonServer {
         let state_dir = ensure_state_dir(&options.state_dir)?;
         let allowed_roots = match options.allowed_roots_override {
             Some(roots) => roots,
-            None => options
-                .config
-                .export
-                .allowed_roots
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|raw| expand_tilde(raw))
-                .collect::<Result<Vec<_>, _>>()?,
+            None => match options.config.export.allowed_roots.as_deref() {
+                Some(roots) => roots
+                    .iter()
+                    .map(|raw| expand_tilde(raw))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => default_workspace_export_roots(),
+            },
         };
-        let engine = PixelEngine::with_state_and_config_path(
+        let mut engine = PixelEngine::with_state_and_config_path(
             options.config,
             allowed_roots,
             &state_dir,
             options.config_path,
         )?;
+        engine.set_approval_requirements(options.approval_requirements);
 
         let listener = bind_secure_unix_listener(&options.control_socket_path)?;
         listener.set_nonblocking(true)?;
@@ -397,6 +399,11 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                 capabilities: vec!["events".into(), "commands".into()],
             };
             if let Ok(hello_res) = client.handshake(&hello) {
+                let approval_reqs = state
+                    .engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .approval_requirements();
                 let reg_val = json!({
                     "service_id": PIXEL_SERVICE_ID,
                     "version": DAEMON_VERSION,
@@ -405,7 +412,7 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                     "pid": std::process::id(),
                     "capabilities": ["events", "commands"],
                     "direct_socket_path": state.control_socket_path.to_string_lossy(),
-                    "abilities": pixel_ability_manifest(),
+                    "abilities": pixel_ability_manifest_with_approvals(approval_reqs),
                 });
                 if let Value::Object(reg_map) = reg_val
                     && client.call("register", reg_map).is_ok()
@@ -693,6 +700,11 @@ fn handle_request(
         "abilities.get" => {
             let filter = params.get("service_id").and_then(Value::as_str);
             let products = if filter.is_none() || filter == Some(PIXEL_SERVICE_ID) {
+                let approval_reqs = state
+                    .engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .approval_requirements();
                 json!([{
                     "service_id": PIXEL_SERVICE_ID,
                     "online": true,
@@ -702,7 +714,7 @@ fn handle_request(
                     "negotiated_protocol_version": PROTOCOL_VERSION_STR,
                     "protocol_compat": ProtocolCompat::Current,
                     "capabilities": ["events", "commands", "health"],
-                    "abilities": pixel_ability_manifest(),
+                    "abilities": pixel_ability_manifest_with_approvals(approval_reqs),
                 }])
             } else {
                 json!([])

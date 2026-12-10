@@ -15,7 +15,7 @@ use owo_pixeld::cli::{execute_cli, parse_cli_invocation};
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer};
 use owo_pixeld::mcp::McpServer;
-use owo_pixeld::policy::{McpPolicy, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyTier};
 use serde_json::{Value, json};
 
 struct SimDaemon {
@@ -46,6 +46,7 @@ impl SimDaemon {
             control_socket_path: socket.clone(),
             owod_socket_path: None,
             allowed_roots_override: Some(vec![workspace.clone()]),
+            approval_requirements: ApprovalRequirements::default(),
         })
         .expect("bind daemon");
         let state = server.state();
@@ -420,4 +421,126 @@ fn headless_cli_and_mcp_workflows_produce_bit_identical_artifact_blake3_hashes()
     assert_eq!(cli_hash, mcp_hash, "CLI and MCP artifact BLAKE3 must match");
     println!("CLI_ARTIFACT_BLAKE3={cli_hash}");
     println!("MCP_ARTIFACT_BLAKE3={mcp_hash}");
+}
+
+#[test]
+fn sim_policy_profile_switching_with_active_human_takeover_lock() {
+    let daemon = SimDaemon::start("profiles");
+    let mcp_open = McpServer::new(daemon.socket.clone(), McpPolicy::default_open(), None);
+    let mcp_prompt = McpServer::new(
+        daemon.socket.clone(),
+        McpPolicy::for_pixel_mode(PolicyTier::PromptUser),
+        None,
+    );
+    let mcp_ro = McpServer::new(
+        daemon.socket.clone(),
+        McpPolicy::default_pixel_read_only(),
+        None,
+    );
+
+    // 1. Default-open creates document directly.
+    let _ = run_mcp(
+        &mcp_open,
+        1,
+        "owo_pixel_new",
+        json!({ "doc_id": "sim_prof", "width": 16, "height": 16 }),
+    );
+
+    // 2. Read-only allows inspect, denies draw.
+    let _ = run_mcp(
+        &mcp_ro,
+        2,
+        "owo_pixel_inspect",
+        json!({ "doc_id": "sim_prof" }),
+    );
+    let ro_draw = mcp_ro
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_pixel_draw",
+                "arguments": { "doc_id": "sim_prof", "edits": [{ "x": 0, "y": 0, "rgba": [10, 20, 30, 255] }] }
+            }
+        }))
+        .expect("ro draw");
+    assert_eq!(ro_draw["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        ro_draw["result"]["structuredContent"]["code"],
+        json!("POLICY_READ_ONLY")
+    );
+
+    // 3. Opt-in prompt-user stages approval for draw, succeeds once human confirms.
+    let staged = mcp_prompt
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_pixel_draw",
+                "arguments": { "doc_id": "sim_prof", "edits": [{ "x": 1, "y": 1, "rgba": [255, 0, 0, 255] }] }
+            }
+        }))
+        .expect("staged draw");
+    assert_eq!(staged["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        staged["result"]["structuredContent"]["code"],
+        json!("APPROVAL_REQUIRED")
+    );
+    let apr_id = staged["result"]["structuredContent"]["details"]["approval_id"]
+        .as_str()
+        .expect("apr_id")
+        .to_owned();
+    let token = run_cli(
+        &daemon.socket,
+        &[
+            "--actor",
+            "human",
+            "approval-confirm",
+            "--approval-id",
+            &apr_id,
+        ],
+    )["approval_token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let _ = run_mcp(
+        &mcp_prompt,
+        5,
+        "owo_pixel_draw",
+        json!({
+            "doc_id": "sim_prof",
+            "edits": [{ "x": 1, "y": 1, "rgba": [255, 0, 0, 255] }],
+            "approval_token": token
+        }),
+    );
+
+    // 4. Active Instant Human Takeover Lock blocks default-open agent writes until human releases.
+    let _ = run_cli(
+        &daemon.socket,
+        &["--actor", "human", "lock-engage", "--reason", "sim lock"],
+    );
+    let locked = mcp_open
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_pixel_draw",
+                "arguments": { "doc_id": "sim_prof", "edits": [{ "x": 2, "y": 2, "rgba": [0, 255, 0, 255] }] }
+            }
+        }))
+        .expect("locked draw");
+    assert_eq!(locked["result"]["isError"], Value::Bool(true));
+    assert_eq!(
+        locked["result"]["structuredContent"]["code"],
+        json!("CONFLICT")
+    );
+    let _ = run_cli(&daemon.socket, &["--actor", "human", "lock-release"]);
+    let _ = run_mcp(
+        &mcp_open,
+        7,
+        "owo_pixel_draw",
+        json!({ "doc_id": "sim_prof", "edits": [{ "x": 2, "y": 2, "rgba": [0, 255, 0, 255] }] }),
+    );
 }

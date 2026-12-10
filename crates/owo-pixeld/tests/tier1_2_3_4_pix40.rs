@@ -304,7 +304,8 @@ fn tier1_doc_save_and_open_roundtrip_and_path_confinement() {
         );
     }
 
-    // Outside-workspace save requires Pillar 5 approval
+    // Outside-workspace save requires Pillar 5 approval when opted in via mcp-policy.toml
+    engine.set_approval_requirements(owo_pixeld::policy::ApprovalRequirements::all_required());
     let outside_file = outside.join("outside.opix");
     let outside_res = engine.dispatch_command(
         "pixel.doc_save",
@@ -407,6 +408,7 @@ fn tier2_uds_roundtrip_resize_save_open_undo_redo() {
         control_socket_path: sock_path.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![workspace.clone()]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind daemon");
     let shared = server.state();

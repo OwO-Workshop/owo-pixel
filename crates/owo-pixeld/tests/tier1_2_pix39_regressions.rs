@@ -17,7 +17,7 @@ use owo_pixeld::config::PixelConfig;
 use owo_pixeld::control::{DaemonOptions, DaemonServer};
 use owo_pixeld::engine::PixelEngine;
 use owo_pixeld::mcp::McpServer;
-use owo_pixeld::policy::{McpPolicy, PolicyTier};
+use owo_pixeld::policy::{ApprovalRequirements, McpPolicy, PolicyTier};
 use serde_json::{Map, Value, json};
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -115,6 +115,7 @@ fn config_write_preserves_active_takeover_lock_and_clears_removed_allowed_roots(
         Some(cfg_path.clone()),
     )
     .expect("engine");
+    engine.set_approval_requirements(ApprovalRequirements::all_required());
 
     // Engage Instant Human Takeover Lock.
     engine
@@ -513,6 +514,7 @@ fn mcp_prompt_user_stages_and_executes_workspace_write_with_approval_token() {
         control_socket_path: socket.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![ws]),
+        approval_requirements: ApprovalRequirements::all_required(),
     })
     .expect("bind");
     let state = server.state();
@@ -643,6 +645,7 @@ fn daemon_honors_config_path_override_in_config_write() {
         control_socket_path: socket.clone(),
         owod_socket_path: None,
         allowed_roots_override: None,
+        approval_requirements: ApprovalRequirements::all_required(),
     })
     .expect("bind");
     let state = server.state();

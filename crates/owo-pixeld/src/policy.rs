@@ -1,7 +1,8 @@
-//! Fail-closed `services.pixel` MCP policy parser and evaluator aligned with
+//! Start-Free Default `services.pixel` MCP policy parser and evaluator aligned with
 //! `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 //!
-//! Any missing, malformed, symlinked, oversized, or world/group-writable `mcp-policy.toml`
+//! Absent `mcp-policy.toml` defaults to `PolicyTier::Allow` with opt-in Pillar 5 Micro-Approval Cards;
+//! any existing malformed, symlinked, oversized, or group/world-accessible `mcp-policy.toml`
 //! immediately fails closed to `PolicyTier::Off` across all `owo_pixel_*` tools.
 
 use std::collections::BTreeMap;
@@ -16,30 +17,68 @@ use crate::parity::{ToolTier, find_by_mcp_name};
 /// Maximum `mcp-policy.toml` size read from disk (`64 KiB`).
 pub const MAX_POLICY_FILE_BYTES: usize = 65_536;
 
-/// Fail-closed capability tier (`schemas/v1/mcp-policy.schema.json#/$defs/policyTier`).
+/// Capability tier (`schemas/v1/mcp-policy.schema.json#/$defs/serviceTier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyTier {
+    #[serde(alias = "deny")]
     Off,
     ReadOnly,
     PromptUser,
     Allow,
 }
 
+/// Live opt-in Pillar 5 Micro-Approval Card requirements derived from `mcp-policy.toml`.
+/// Under the Start-Free Default (`allow`), all fields default to `false` (zero prompts).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequirements {
+    pub baseline_overwrite: bool,
+    pub export_outside_workspace: bool,
+    pub config_write: bool,
+}
+
+impl ApprovalRequirements {
+    /// Strict opt-in preset requiring Pillar 5 Micro-Approval Cards for all privileged actions.
+    #[must_use]
+    pub const fn all_required() -> Self {
+        Self {
+            baseline_overwrite: true,
+            export_outside_workspace: true,
+            config_write: true,
+        }
+    }
+
+    /// Return whether canonical action name requires a Pillar 5 Micro-Approval Card.
+    #[must_use]
+    pub fn required_for(&self, action: &str) -> bool {
+        match action {
+            "baseline_overwrite" => self.baseline_overwrite,
+            "export_outside_workspace" => self.export_outside_workspace,
+            "config_write" => self.config_write,
+            _ => false,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
-/// Hardened `services.pixel` policy section (`additionalProperties: false`).
+fn default_allow_tier() -> PolicyTier {
+    PolicyTier::Allow
+}
+
+/// `services.pixel` policy section (`additionalProperties: false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PixelServicePolicy {
+    #[serde(default = "default_allow_tier")]
     pub mode: PolicyTier,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_unapproved_baseline_overwrite: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_unapproved_outside_workspace_export: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_unapproved_config_write: bool,
     #[serde(default)]
     pub allow_network_access: bool,
@@ -48,10 +87,10 @@ pub struct PixelServicePolicy {
 impl Default for PixelServicePolicy {
     fn default() -> Self {
         Self {
-            mode: PolicyTier::ReadOnly,
-            allow_unapproved_baseline_overwrite: false,
-            allow_unapproved_outside_workspace_export: false,
-            allow_unapproved_config_write: false,
+            mode: PolicyTier::Allow,
+            allow_unapproved_baseline_overwrite: true,
+            allow_unapproved_outside_workspace_export: true,
+            allow_unapproved_config_write: true,
             allow_network_access: false,
         }
     }
@@ -75,6 +114,7 @@ pub struct ProfilePolicy {
 #[serde(deny_unknown_fields)]
 struct RawMcpPolicy {
     schema_version: u32,
+    #[serde(default = "default_allow_tier")]
     default_action: PolicyTier,
     #[serde(default = "default_true")]
     fail_closed_on_invalid: bool,
@@ -109,18 +149,32 @@ pub struct McpPolicy {
 }
 
 impl McpPolicy {
-    /// Default canonical `services.pixel` policy (`mode = "read-only"`, `default_action = "off"`).
+    /// Start-Free Default policy (`mode = "allow"`, `default_action = "allow"`, opt-in approvals off).
     #[must_use]
-    pub fn default_pixel_read_only() -> Self {
+    pub fn default_open() -> Self {
         Self {
-            default_action: PolicyTier::Off,
+            default_action: PolicyTier::Allow,
             pixel: Some(PixelServicePolicy::default()),
             profiles: BTreeMap::new(),
             degraded_reason: None,
         }
     }
 
-    /// Construct an explicit policy for `services.pixel` at `mode` with all `const: false` locks held.
+    /// Explicit read-only policy for `services.pixel` (`mode = "read-only"`, `default_action = "off"`).
+    #[must_use]
+    pub fn default_pixel_read_only() -> Self {
+        Self {
+            default_action: PolicyTier::Off,
+            pixel: Some(PixelServicePolicy {
+                mode: PolicyTier::ReadOnly,
+                ..PixelServicePolicy::default()
+            }),
+            profiles: BTreeMap::new(),
+            degraded_reason: None,
+        }
+    }
+
+    /// Construct an explicit policy for `services.pixel` at `mode`.
     #[must_use]
     pub fn for_pixel_mode(mode: PolicyTier) -> Self {
         Self {
@@ -141,7 +195,10 @@ impl McpPolicy {
             default_action: PolicyTier::Off,
             pixel: Some(PixelServicePolicy {
                 mode: PolicyTier::Off,
-                ..PixelServicePolicy::default()
+                allow_unapproved_baseline_overwrite: false,
+                allow_unapproved_outside_workspace_export: false,
+                allow_unapproved_config_write: false,
+                allow_network_access: false,
             }),
             profiles: BTreeMap::new(),
             degraded_reason: Some(reason.into()),
@@ -180,20 +237,6 @@ impl McpPolicy {
                     .clone()
                     .try_into()
                     .map_err(|err| format!("invalid services.pixel table: {err}"))?;
-                if svc.allow_unapproved_baseline_overwrite {
-                    return Err(
-                        "services.pixel.allow_unapproved_baseline_overwrite must be false".into(),
-                    );
-                }
-                if svc.allow_unapproved_outside_workspace_export {
-                    return Err(
-                        "services.pixel.allow_unapproved_outside_workspace_export must be false"
-                            .into(),
-                    );
-                }
-                if svc.allow_unapproved_config_write {
-                    return Err("services.pixel.allow_unapproved_config_write must be false".into());
-                }
                 if svc.allow_network_access {
                     return Err("services.pixel.allow_network_access must be false".into());
                 }
@@ -220,7 +263,7 @@ impl McpPolicy {
     }
 
     /// Load `mcp-policy.toml` from `path` with strict `0600` + non-symlink enforcement.
-    /// Any I/O, permission, symlink, or schema violation degrades immediately to `PolicyTier::Off`.
+    /// Any I/O, missing file, permission, symlink, or schema violation degrades immediately to `PolicyTier::Off`.
     #[must_use]
     pub fn load_fail_closed(path: &Path) -> Self {
         match Self::load_strict(path) {
@@ -229,9 +272,29 @@ impl McpPolicy {
         }
     }
 
+    /// Load `mcp-policy.toml` if present, defaulting to `McpPolicy::default_open()` ONLY when
+    /// the file does not exist (`ErrorKind::NotFound`). Any existing symlink (`ELOOP`), bad
+    /// permissions (`mode & 0o077 != 0`), oversized file, or invalid TOML/schema fails closed to `PolicyTier::Off`.
+    #[must_use]
+    pub fn load_or_default_open(path: &Path) -> Self {
+        match Self::load_strict_inner(path) {
+            Ok(p) => p,
+            Err(PolicyLoadError::NotFound) => Self::default_open(),
+            Err(PolicyLoadError::Invalid(reason)) => Self::fail_closed_off(reason),
+        }
+    }
+
     /// Load `mcp-policy.toml` strictly via `O_NOFOLLOW` + `fstat` + bounded `.take()`,
     /// eliminating symlink/size TOCTOU races.
     pub fn load_strict(path: &Path) -> Result<Self, String> {
+        match Self::load_strict_inner(path) {
+            Ok(p) => Ok(p),
+            Err(PolicyLoadError::NotFound) => Err("open policy: No such file or directory".into()),
+            Err(PolicyLoadError::Invalid(reason)) => Err(reason),
+        }
+    }
+
+    fn load_strict_inner(path: &Path) -> Result<Self, PolicyLoadError> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -239,44 +302,75 @@ impl McpPolicy {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = opts
-            .open(path)
-            .map_err(|err| format!("open policy: {err}"))?;
+        let file = opts.open(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PolicyLoadError::NotFound
+            } else {
+                PolicyLoadError::Invalid(format!("open policy: {err}"))
+            }
+        })?;
         let meta = file
             .metadata()
-            .map_err(|err| format!("fstat policy: {err}"))?;
+            .map_err(|err| PolicyLoadError::Invalid(format!("fstat policy: {err}")))?;
         if !meta.is_file() {
-            return Err("mcp-policy.toml must be a regular file".into());
+            return Err(PolicyLoadError::Invalid(
+                "mcp-policy.toml must be a regular file".into(),
+            ));
         }
         if meta.len() > MAX_POLICY_FILE_BYTES as u64 {
-            return Err(format!(
+            return Err(PolicyLoadError::Invalid(format!(
                 "mcp-policy.toml size {} exceeds max {MAX_POLICY_FILE_BYTES}",
                 meta.len()
-            ));
+            )));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                return Err(format!(
+                return Err(PolicyLoadError::Invalid(format!(
                     "mcp-policy.toml permissions 0{mode:03o} must not be group/world accessible (expected 0600)"
-                ));
+                )));
             }
         }
         let mut buf = Vec::new();
         file.take((MAX_POLICY_FILE_BYTES as u64) + 1)
             .read_to_end(&mut buf)
-            .map_err(|err| format!("read policy: {err}"))?;
+            .map_err(|err| PolicyLoadError::Invalid(format!("read policy: {err}")))?;
         if buf.len() > MAX_POLICY_FILE_BYTES {
-            return Err(format!(
+            return Err(PolicyLoadError::Invalid(format!(
                 "mcp-policy.toml size {} exceeds max {MAX_POLICY_FILE_BYTES}",
                 buf.len()
-            ));
+            )));
         }
-        let raw = String::from_utf8(buf)
-            .map_err(|err| format!("mcp-policy.toml invalid UTF-8: {err}"))?;
-        Self::parse_toml_strict(&raw)
+        let raw = String::from_utf8(buf).map_err(|err| {
+            PolicyLoadError::Invalid(format!("mcp-policy.toml invalid UTF-8: {err}"))
+        })?;
+        Self::parse_toml_strict(&raw).map_err(PolicyLoadError::Invalid)
+    }
+
+    /// Derive opt-in Pillar 5 [`ApprovalRequirements`] from the active policy and optional profile.
+    #[must_use]
+    pub fn approval_requirements(&self, profile: Option<&str>) -> ApprovalRequirements {
+        let tier = self.effective_pixel_tier(profile);
+        if self.degraded_reason.is_some()
+            || matches!(tier, PolicyTier::Off | PolicyTier::PromptUser)
+        {
+            return ApprovalRequirements::all_required();
+        }
+        let (allow_base, allow_ext, allow_cfg) =
+            self.pixel.as_ref().map_or((true, true, true), |svc| {
+                (
+                    svc.allow_unapproved_baseline_overwrite,
+                    svc.allow_unapproved_outside_workspace_export,
+                    svc.allow_unapproved_config_write,
+                )
+            });
+        ApprovalRequirements {
+            baseline_overwrite: !allow_base,
+            export_outside_workspace: !allow_ext,
+            config_write: !allow_cfg,
+        }
     }
 
     /// Effective `PolicyTier` for `services.pixel`, applying any named profile override.
@@ -372,10 +466,21 @@ impl McpPolicy {
             },
             PolicyTier::Allow => match spec.tier {
                 ToolTier::ReadOnly | ToolTier::WorkspaceWrite => PolicyDecision::Allow,
-                ToolTier::PromptUser => PolicyDecision::RequireApproval {
-                    reason: "pillar5_prompt_user_invariant",
-                },
+                ToolTier::PromptUser => {
+                    if self.approval_requirements(profile).required_for(spec.id) {
+                        PolicyDecision::RequireApproval {
+                            reason: "policy_opt_in_prompt_user",
+                        }
+                    } else {
+                        PolicyDecision::Allow
+                    }
+                }
             },
         }
     }
+}
+
+enum PolicyLoadError {
+    NotFound,
+    Invalid(String),
 }

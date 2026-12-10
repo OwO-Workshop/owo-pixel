@@ -300,4 +300,28 @@ fn peer_auth_tokens_and_framing_bounds_fail_closed() {
     assert!(!manifest.events.is_empty());
     assert_eq!(manifest.surfaces.len(), 1);
     assert_eq!(manifest.surfaces[0].surface, "pixel");
+    assert!(
+        manifest.commands.iter().all(|c| !c.requires_approval),
+        "default-open manifest must advertise requires_approval=false"
+    );
+
+    // Live ApprovalRequirements are reflected accurately in ability manifest.
+    let opt_in = owo_pixeld::abilities::pixel_ability_manifest_with_approvals(
+        owo_pixeld::policy::ApprovalRequirements {
+            baseline_overwrite: true,
+            export_outside_workspace: false,
+            config_write: true,
+        },
+    );
+    let find_req = |name: &str| {
+        opt_in
+            .commands
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.requires_approval)
+    };
+    assert_eq!(find_req("pixel.baseline_overwrite"), Some(true));
+    assert_eq!(find_req("pixel.export_outside_workspace"), Some(false));
+    assert_eq!(find_req("pixel.config_write"), Some(true));
+    assert_eq!(find_req("pixel.paint_batch"), Some(false));
 }

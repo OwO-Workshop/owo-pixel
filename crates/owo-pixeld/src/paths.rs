@@ -190,3 +190,14 @@ pub fn default_control_socket_path() -> Result<PathBuf, DaemonError> {
     let dir = default_state_dir()?;
     Ok(dir.join("control.sock"))
 }
+
+/// Default confined workspace export root when `export.allowed_roots` is unset.
+/// Resolves to the current working directory if accessible and free of traversal/control chars.
+#[must_use]
+pub fn default_workspace_export_roots() -> Vec<PathBuf> {
+    std::env::current_dir()
+        .ok()
+        .filter(|cwd| reject_traversal_or_control(cwd).is_ok())
+        .map(|cwd| vec![cwd])
+        .unwrap_or_default()
+}

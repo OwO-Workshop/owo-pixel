@@ -7,6 +7,7 @@ pub use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec
 use serde_json::{Map, Value, json};
 
 use crate::parity::{PARITY_TOOLS, ToolTier};
+use crate::policy::ApprovalRequirements;
 
 /// Canonical OwO Line service identifier for OwO Pixel.
 pub const PIXEL_SERVICE_ID: &str = "pixel";
@@ -61,9 +62,15 @@ fn cmd(
     }
 }
 
-/// Build the normative `pixel` [`AbilityManifest`] advertised to `owod` and `abilities.get`.
+/// Build the normative `pixel` [`AbilityManifest`] under the Start-Free Default (all opt-in approvals off).
 #[must_use]
 pub fn pixel_ability_manifest() -> AbilityManifest {
+    pixel_ability_manifest_with_approvals(ApprovalRequirements::default())
+}
+
+/// Build the normative `pixel` [`AbilityManifest`] reflecting live opt-in [`ApprovalRequirements`].
+#[must_use]
+pub fn pixel_ability_manifest_with_approvals(approvals: ApprovalRequirements) -> AbilityManifest {
     let mut commands: Vec<CommandSpec> = PARITY_TOOLS
         .iter()
         .map(|spec| {
@@ -77,7 +84,7 @@ pub fn pixel_ability_manifest() -> AbilityManifest {
                 spec.description,
                 spec.input_schema(),
                 risk_tier,
-                spec.requires_approval,
+                approvals.required_for(spec.id),
             )
         })
         .collect();

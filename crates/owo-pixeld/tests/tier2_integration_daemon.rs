@@ -91,6 +91,7 @@ fn end_to_end_control_sock_fanout_takeover_and_confinement() {
         control_socket_path: sock.clone(),
         owod_socket_path: None,
         allowed_roots_override: Some(vec![workspace.clone()]),
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind daemon");
 
@@ -439,6 +440,7 @@ fn owod_bridge_registers_and_survives_hub_disconnect() {
         control_socket_path: control_sock.clone(),
         owod_socket_path: Some(owod_sock),
         allowed_roots_override: None,
+        approval_requirements: owo_pixeld::policy::ApprovalRequirements::default(),
     })
     .expect("bind pixeld");
     let state = server.state();
