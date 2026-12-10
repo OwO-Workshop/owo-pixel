@@ -1,6 +1,7 @@
-// One-click export dialogs & fail-closed path confinement validator for owo ui pixel.
+// One-click export dialogs, fail-closed path confinement validator, and zero-WASM standalone
+// browser exporter for owo ui pixel.
 // Supports OwO Engine (64x64/128x128 4/8-bit CLUT), 16x16 OwO Spec Buddy, OwO Mux Ambient (160x18),
-// PNG/GIF/JSON sheets, and .aseprite.
+// PNG/GIF/JSON sheets, .aseprite, and native .opix.
 
 import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
 
@@ -78,7 +79,31 @@ export const EXPORT_PRESETS = Object.freeze({
     defaultPath: "exports/project.aseprite",
     format: "aseprite",
   }),
+  opix: Object.freeze({
+    id: "opix",
+    label: "OwO Pixel Project (.opix)",
+    defaultPath: "exports/project.opix",
+    format: "opix",
+  }),
 });
+
+/** Compute the canonical default workspace-relative path for a preset + size/format selection. */
+export function defaultExportPathForPreset(presetId, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  if (presetId === "owo_engine_clut") {
+    const size = opts.size === 128 || opts.size === "128" ? 128 : 64;
+    return `exports/owo_engine_${size}.png`;
+  }
+  if (presetId === "sprite_sheet") {
+    const rawFmt = typeof opts.format === "string" ? opts.format.toLowerCase() : "png";
+    const fmt = EXPORT_PRESETS.sprite_sheet.allowedFormats.includes(rawFmt) ? rawFmt : "png";
+    return `exports/spritesheet.${fmt}`;
+  }
+  const preset = Object.prototype.hasOwnProperty.call(EXPORT_PRESETS, presetId)
+    ? EXPORT_PRESETS[presetId]
+    : null;
+  return preset ? preset.defaultPath : "exports/project.opix";
+}
 
 /** Fail-closed workspace export path validator (rejects traversal, NUL, control chars, absolute paths). */
 export function validateWorkspaceExportPath(rawPath) {
@@ -107,7 +132,35 @@ export function validateWorkspaceExportPath(rawPath) {
   return { ok: true, path: trimmed };
 }
 
-/** Validate and construct a pixel.export_workspace RPC request for any of the 5 export presets. */
+/** Extract a human-readable error string from any daemon JSON-RPC response, or null on success. */
+export function extractDaemonError(response) {
+  if (!response || typeof response !== "object") {
+    return null;
+  }
+  if (response.error !== undefined && response.error !== null) {
+    if (typeof response.error === "string") {
+      return response.error.trim() || "daemon rejected export_workspace";
+    }
+    if (typeof response.error === "object") {
+      const code = typeof response.error.code === "string" ? response.error.code.trim() : "";
+      const message = typeof response.error.message === "string" ? response.error.message.trim() : "";
+      if (code && message) {
+        return `${code}: ${message}`;
+      }
+      if (message || code) {
+        return message || code;
+      }
+      return "daemon rejected export_workspace";
+    }
+    return String(response.error);
+  }
+  if (response.ok === false) {
+    return "daemon rejected export_workspace";
+  }
+  return null;
+}
+
+/** Validate and construct a pixel.export_workspace RPC request for any of the 6 export presets. */
 export function buildExportRequest(options) {
   const opts = options && typeof options === "object" ? options : {};
   const presetId = typeof opts.presetId === "string" ? opts.presetId : "";
@@ -132,13 +185,19 @@ export function buildExportRequest(options) {
   };
 
   if (preset.id === "owo_engine_clut") {
-    const size = opts.size === 128 ? 128 : 64;
-    const clutBits = opts.clutBits === 8 ? 8 : 4;
+    const size = opts.size === undefined ? 64 : opts.size;
+    if (!Number.isInteger(size) || !preset.allowedSizes.includes(size)) {
+      return { ok: false, error: "owo_engine_clut size must be 64 or 128" };
+    }
+    const clutBits = opts.clutBits === undefined ? 4 : opts.clutBits;
+    if (!Number.isInteger(clutBits) || !preset.allowedClutBits.includes(clutBits)) {
+      return { ok: false, error: "owo_engine_clut clutBits must be 4 or 8" };
+    }
     params.format = "png";
     params.width = size;
     params.height = size;
     params.clut_bits = clutBits;
-    params.emit_clut_json = true;
+    params.emit_clut_json = opts.emitClutJson !== false;
   } else if (preset.id === "owo_buddy") {
     params.format = "png";
     params.width = 16;
@@ -190,7 +249,7 @@ export function buildExportRequest(options) {
     if (typeof opts.tag === "string" && opts.tag.trim()) {
       params.tag = opts.tag.trim();
     }
-  } else if (preset.id === "sprite_sheet" || preset.id === "aseprite") {
+  } else if (preset.id === "sprite_sheet" || preset.id === "aseprite" || preset.id === "opix") {
     if (preset.id === "sprite_sheet") {
       const fmt = typeof opts.format === "string" ? opts.format.toLowerCase() : "png";
       if (!preset.allowedFormats.includes(fmt)) {
@@ -201,7 +260,7 @@ export function buildExportRequest(options) {
         params.tag = opts.tag.trim();
       }
     } else {
-      params.format = "aseprite";
+      params.format = preset.format;
     }
     if (opts.width !== undefined || opts.height !== undefined) {
       const dim = validateCanvasDimensions(opts.width, opts.height);
@@ -222,7 +281,208 @@ export function buildExportRequest(options) {
   };
 }
 
-/** Concurrency-safe export dialog controller backed by owo-pixeld transport. */
+function basenameOfPath(rawPath) {
+  const parts = String(rawPath || "").split(/[\\/]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "export.png";
+}
+
+function replaceExtension(filename, nextExt) {
+  const idx = filename.lastIndexOf(".");
+  const stem = idx > 0 ? filename.slice(0, idx) : filename;
+  return `${stem}.${nextExt}`;
+}
+
+/** Trigger a real browser file download using Blob + URL.createObjectURL + <a download>. */
+export function triggerBrowserDownload(blob, filename, env = {}) {
+  const doc = env.document || (typeof globalThis.document === "object" ? globalThis.document : null);
+  const urlApi = env.URL || (typeof globalThis.URL === "function" || typeof globalThis.URL === "object" ? globalThis.URL : null);
+  if (!doc || typeof doc.createElement !== "function" || !urlApi || typeof urlApi.createObjectURL !== "function") {
+    return { ok: false, error: "browser download API unavailable in this environment" };
+  }
+  const objectUrl = urlApi.createObjectURL(blob);
+  const anchor = doc.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  if (doc.body && typeof doc.body.appendChild === "function") {
+    doc.body.appendChild(anchor);
+  }
+  if (typeof anchor.click === "function") {
+    anchor.click();
+  }
+  if (anchor.parentNode && typeof anchor.parentNode.removeChild === "function") {
+    anchor.parentNode.removeChild(anchor);
+  }
+  if (typeof urlApi.revokeObjectURL === "function") {
+    urlApi.revokeObjectURL(objectUrl);
+  }
+  return { ok: true, filename, objectUrl };
+}
+
+async function renderStripToPngBlob(frames, width, height, env = {}) {
+  const doc = env.document || (typeof globalThis.document === "object" ? globalThis.document : null);
+  if (!doc || typeof doc.createElement !== "function") {
+    throw new Error("Canvas2D document unavailable for standalone PNG export");
+  }
+  const count = frames.length;
+  const sheetW = width * count;
+  const sheetH = height;
+  const canvas = doc.createElement("canvas");
+  canvas.width = sheetW;
+  canvas.height = sheetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas2D 2d context unavailable");
+  }
+  ctx.imageSmoothingEnabled = false;
+  for (let i = 0; i < count; i += 1) {
+    const rgba = frames[i].rgba;
+    const imgData =
+      typeof ctx.createImageData === "function"
+        ? ctx.createImageData(width, height)
+        : new ImageData(width, height);
+    imgData.data.set(rgba);
+    ctx.putImageData(imgData, i * width, 0);
+  }
+  return new Promise((resolve, reject) => {
+    if (typeof canvas.toBlob !== "function") {
+      reject(new Error("Canvas2D toBlob unavailable"));
+      return;
+    }
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error("Canvas2D toBlob returned null"));
+        return;
+      }
+      resolve(blob);
+    }, "image/png");
+  });
+}
+
+/**
+ * Perform a real standalone browser export (zero WASM, strict CSP) using Canvas2D toBlob +
+ * URL.createObjectURL + <a download> for browser-supported formats (PNG strip, JSON atlas,
+ * OwO Mux Ambient JSON+PNG), or return an honest daemon-required error for daemon-only binary
+ * formats (.opix, .aseprite, .gif, owo_engine_clut, owo_buddy).
+ */
+export async function exportStandaloneBrowser(params, hooks = {}) {
+  const preset = params.preset || "";
+  const format = params.format || "";
+  const isBrowserPng = format === "png" && preset !== "owo_engine_clut" && preset !== "owo_buddy";
+  const isBrowserJson = format === "json";
+  const isBrowserAmbient = format === "owo_mux_ambient";
+
+  if (!isBrowserPng && !isBrowserJson && !isBrowserAmbient) {
+    const label = preset && preset !== format ? `${preset} (${format})` : format || preset || "unknown";
+    return {
+      ok: false,
+      daemonRequired: true,
+      error: `${label} export requires the owo-pixeld daemon (launch via 'owo ui pixel')`,
+    };
+  }
+
+  const getFrames = typeof hooks.getFrames === "function" ? hooks.getFrames : null;
+  if (!getFrames) {
+    return {
+      ok: false,
+      error: "standalone browser exporter missing frame source",
+    };
+  }
+  const source = getFrames(params);
+  if (!source || !Array.isArray(source.frames) || source.frames.length === 0) {
+    return { ok: false, error: "no frames available to export" };
+  }
+  const { width, height, frames } = source;
+  const baseName = basenameOfPath(params.path);
+  const BlobCtor = hooks.Blob || globalThis.Blob;
+  const downloader = typeof hooks.download === "function" ? hooks.download : (b, f) => triggerBrowserDownload(b, f, hooks);
+
+  try {
+    const downloaded = [];
+    if (isBrowserPng) {
+      const pngName = baseName.toLowerCase().endsWith(".png") ? baseName : replaceExtension(baseName, "png");
+      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
+      const dl = downloader(pngBlob, pngName);
+      if (!dl.ok) {
+        return dl;
+      }
+      downloaded.push(pngName);
+    } else if (isBrowserJson) {
+      const jsonName = baseName.toLowerCase().endsWith(".json") ? baseName : replaceExtension(baseName, "json");
+      const pngName = replaceExtension(jsonName, "png");
+      const stem = jsonName.replace(/\.json$/i, "");
+      const atlas = {
+        frames: frames.map((f, idx) => ({
+          filename: `${stem} ${idx}.opix`,
+          frame: { x: idx * width, y: 0, w: width, h: height },
+          rotated: false,
+          trimmed: false,
+          spriteSourceSize: { x: 0, y: 0, w: width, h: height },
+          sourceSize: { w: width, h: height },
+          duration: f.durationMs || 100,
+        })),
+        meta: {
+          app: "owo-pixel",
+          image: pngName,
+          format: "RGBA8888",
+          size: { w: width * frames.length, h: height },
+          scale: "1",
+        },
+      };
+      const jsonBlob = new BlobCtor([JSON.stringify(atlas, null, 2)], { type: "application/json" });
+      const dlJson = downloader(jsonBlob, jsonName);
+      if (!dlJson.ok) {
+        return dlJson;
+      }
+      downloaded.push(jsonName);
+      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
+      const dlPng = downloader(pngBlob, pngName);
+      if (!dlPng.ok) {
+        return dlPng;
+      }
+      downloaded.push(pngName);
+    } else if (isBrowserAmbient) {
+      const jsonName = baseName.toLowerCase().endsWith(".json") ? baseName : replaceExtension(baseName, "json");
+      const pngName = replaceExtension(jsonName, "png");
+      const id = params.id || jsonName.replace(/\.json$/i, "").toLowerCase();
+      const manifest = {
+        schema_version: 1,
+        id,
+        label: params.label || id,
+        width,
+        height,
+        sheet_width: width * frames.length,
+        sheet_height: height,
+        fps: params.fps || AMBIENT_DEFAULT_FPS,
+        frame_count: frames.length,
+        frame_durations_ms: frames.map((f) => f.durationMs || AMBIENT_DEFAULT_FRAME_DURATION_MS),
+        loop: params.loop !== false,
+        sheet_png: pngName,
+      };
+      const jsonBlob = new BlobCtor([JSON.stringify(manifest, null, 2)], { type: "application/json" });
+      const dlJson = downloader(jsonBlob, jsonName);
+      if (!dlJson.ok) {
+        return dlJson;
+      }
+      downloaded.push(jsonName);
+      const pngBlob = await renderStripToPngBlob(frames, width, height, hooks);
+      const dlPng = downloader(pngBlob, pngName);
+      if (!dlPng.ok) {
+        return dlPng;
+      }
+      downloaded.push(pngName);
+    }
+    return {
+      ok: true,
+      mode: "browser_download",
+      filenames: downloaded,
+      rpc: { method: "pixel.export_workspace", params },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Concurrency-safe export dialog controller backed by owo-pixeld transport or standalone browser download. */
 export class ExportDialogController {
   constructor(options) {
     const opts = options && typeof options === "object" ? options : {};
@@ -232,6 +492,7 @@ export class ExportDialogController {
     this.width = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawW));
     this.height = Math.max(MIN_CANVAS_DIM, Math.min(MAX_CANVAS_DIM, rawH));
     this.transport = typeof opts.transport === "function" ? opts.transport : null;
+    this.localExporter = typeof opts.localExporter === "function" ? opts.localExporter : null;
     this.inFlight = false;
   }
 
@@ -259,11 +520,22 @@ export class ExportDialogController {
     try {
       const caller = this._resolveTransport();
       if (!caller) {
-        return { ok: true, mode: "local", rpc: req.rpc };
+        if (this.localExporter) {
+          return await this.localExporter(req.rpc.params, req.rpc);
+        }
+        if (typeof globalThis.document === "object" && globalThis.document !== null) {
+          return {
+            ok: false,
+            daemonRequired: true,
+            error: "Export requires the owo-pixeld daemon or a configured standalone browser exporter",
+          };
+        }
+        return { ok: true, mode: "dry_run", rpc: req.rpc };
       }
       const response = await caller("/api/pixel/rpc", req.rpc);
-      if (response && (response.ok === false || typeof response.error === "string")) {
-        return { ok: false, error: response.error || "daemon rejected export_workspace", response };
+      const daemonError = extractDaemonError(response);
+      if (daemonError !== null) {
+        return { ok: false, error: daemonError, response };
       }
       return { ok: true, mode: "daemon", rpc: req.rpc, response };
     } catch (err) {

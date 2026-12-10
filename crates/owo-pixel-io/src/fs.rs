@@ -37,16 +37,25 @@ pub fn resolve_confined_path(root: &Path, candidate: &Path) -> Result<PathBuf, I
     };
 
     let mut curr = root_canon.clone();
-    for comp in relative.components() {
+    let mut components = relative.components().peekable();
+    while let Some(comp) = components.next() {
         match comp {
             Component::CurDir => continue,
             Component::Normal(seg) => {
                 curr.push(seg);
+                let has_more = components
+                    .peek()
+                    .is_some_and(|next| !matches!(next, Component::CurDir));
                 match fs::symlink_metadata(&curr) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
                             return Err(IoError::PathRejected {
                                 reason: "symlink_not_allowed",
+                            });
+                        }
+                        if has_more && !meta.is_dir() {
+                            return Err(IoError::PathRejected {
+                                reason: "parent_not_directory",
                             });
                         }
                     }
@@ -100,22 +109,28 @@ pub fn write_atomic(
         Err(err) => return Err(IoError::Io(err)),
     }
 
-    let parent = match target.parent() {
-        Some(p) if p.as_os_str().is_empty() => Path::new("."),
-        Some(p) => p,
+    let parent = match confined_root {
+        Some(root) => ensure_confined_parent_dir(root, &target)?,
         None => {
-            return Err(IoError::PathRejected {
-                reason: "missing_parent_directory",
-            });
+            let p = match target.parent() {
+                Some(p) if p.as_os_str().is_empty() => PathBuf::from("."),
+                Some(p) => p.to_path_buf(),
+                None => {
+                    return Err(IoError::PathRejected {
+                        reason: "missing_parent_directory",
+                    });
+                }
+            };
+            if !p.is_dir() {
+                return Err(IoError::PathRejected {
+                    reason: "parent_not_directory",
+                });
+            }
+            p
         }
     };
-    if !parent.is_dir() {
-        return Err(IoError::PathRejected {
-            reason: "parent_not_directory",
-        });
-    }
 
-    let (mut tmp_file, tmp_path) = create_unique_temp_file(parent)?;
+    let (mut tmp_file, tmp_path) = create_unique_temp_file(&parent)?;
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
     tmp_file.write_all(bytes)?;
@@ -126,7 +141,7 @@ pub fn write_atomic(
     guard.disarm();
 
     // Best-effort directory fsync so the rename entry is durable across power loss.
-    if let Ok(dir_handle) = File::open(parent) {
+    if let Ok(dir_handle) = File::open(&parent) {
         let _ = dir_handle.sync_all();
     }
 
@@ -134,8 +149,9 @@ pub fn write_atomic(
 }
 
 /// Atomically persist multiple `(path, bytes)` outputs together:
-/// validates all target paths (and rejects duplicates) before staging any temp files, then stages
-/// and fsyncs all temp files before performing the final renames.
+/// validates all target paths (and rejects duplicates) before creating confined subdirectories or
+/// staging any temp files, then stages and fsyncs all temp files before performing the final
+/// renames.
 pub(crate) fn write_atomic_batch(
     items: &[(&Path, &[u8])],
     confined_root: Option<&Path>,
@@ -172,7 +188,9 @@ pub(crate) fn write_atomic_batch(
                 });
             }
         };
-        if !parent.is_dir() {
+        if let Some(root) = confined_root {
+            validate_confined_parent_ancestors(root, &target)?;
+        } else if !parent.is_dir() {
             return Err(IoError::PathRejected {
                 reason: "parent_not_directory",
             });
@@ -183,6 +201,12 @@ pub(crate) fn write_atomic_batch(
             });
         }
         targets.push((target, parent));
+    }
+
+    if let Some(root) = confined_root {
+        for (target, parent) in &mut targets {
+            *parent = ensure_confined_parent_dir(root, target)?;
+        }
     }
 
     let mut staged = Vec::with_capacity(items.len());
@@ -299,6 +323,92 @@ fn resolve_target_path(path: &Path, confined_root: Option<&Path>) -> Result<Path
     }
 }
 
+fn validate_confined_parent_ancestors(confined_root: &Path, target: &Path) -> Result<(), IoError> {
+    walk_confined_parent_dir(confined_root, target, false).map(|_| ())
+}
+
+fn ensure_confined_parent_dir(confined_root: &Path, target: &Path) -> Result<PathBuf, IoError> {
+    walk_confined_parent_dir(confined_root, target, true)
+}
+
+/// Walk `target.parent()` strictly inside canonical `confined_root` component-by-component.
+/// Rejects symlinks, non-directory ancestors, `..` traversal, and escapes outside `confined_root`.
+/// When `create_missing` is `true`, creates missing subdirectories one component at a time.
+fn walk_confined_parent_dir(
+    confined_root: &Path,
+    target: &Path,
+    create_missing: bool,
+) -> Result<PathBuf, IoError> {
+    let root_canon = fs::canonicalize(confined_root)?;
+    if !root_canon.is_dir() {
+        return Err(IoError::PathRejected {
+            reason: "confined_root_not_directory",
+        });
+    }
+
+    let parent = target.parent().ok_or(IoError::PathRejected {
+        reason: "missing_parent_directory",
+    })?;
+    let rel_parent = parent
+        .strip_prefix(&root_canon)
+        .map_err(|_| IoError::PathRejected {
+            reason: "outside_confined_root",
+        })?;
+
+    let mut curr = root_canon;
+    for comp in rel_parent.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                curr.push(seg);
+                match fs::symlink_metadata(&curr) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(IoError::PathRejected {
+                                reason: "symlink_not_allowed",
+                            });
+                        }
+                        if !meta.is_dir() {
+                            return Err(IoError::PathRejected {
+                                reason: "parent_not_directory",
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        if create_missing {
+                            match fs::create_dir(&curr) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                                    let meta = fs::symlink_metadata(&curr)?;
+                                    if meta.file_type().is_symlink() {
+                                        return Err(IoError::PathRejected {
+                                            reason: "symlink_not_allowed",
+                                        });
+                                    }
+                                    if !meta.is_dir() {
+                                        return Err(IoError::PathRejected {
+                                            reason: "parent_not_directory",
+                                        });
+                                    }
+                                }
+                                Err(e) => return Err(IoError::Io(e)),
+                            }
+                        }
+                    }
+                    Err(err) => return Err(IoError::Io(err)),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(IoError::PathRejected {
+                    reason: "traversal_not_allowed",
+                });
+            }
+        }
+    }
+
+    Ok(curr)
+}
+
 fn reject_unsafe_path_syntax(path: &Path) -> Result<(), IoError> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -364,5 +474,164 @@ impl Drop for TempFileGuard {
         if let Some(ref path) = self.path {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "owo_pixel_fs_test_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    #[test]
+    fn write_atomic_creates_missing_confined_subdirectories() {
+        let root = unique_test_dir("single_subdir");
+        let p1 = Path::new("exports/foo.png");
+        write_atomic(p1, b"png-bytes", Some(&root)).expect("create exports/");
+        assert_eq!(
+            fs::read(root.join("exports/foo.png")).unwrap(),
+            b"png-bytes"
+        );
+
+        let p2 = Path::new("exports/sub/deep/bar.png");
+        write_atomic(p2, b"nested-bytes", Some(&root)).expect("create nested subdirs");
+        assert_eq!(
+            fs::read(root.join("exports/sub/deep/bar.png")).unwrap(),
+            b"nested-bytes"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_batch_creates_missing_confined_subdirectories() {
+        let root = unique_test_dir("batch_subdir");
+        let a = Path::new("exports/clut/tex.png");
+        let b = Path::new("exports/clut/tex.json");
+        write_atomic_batch(&[(a, b"png"), (b, b"{}")], Some(&root))
+            .expect("batch creates missing confined subdirs");
+        assert_eq!(fs::read(root.join(a)).unwrap(), b"png");
+        assert_eq!(fs::read(root.join(b)).unwrap(), b"{}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_unconfined_missing_parent_still_fails_closed() {
+        let root = unique_test_dir("unconfined_missing");
+        let target = root.join("missing_dir/out.png");
+        let err = write_atomic(&target, b"data", None).expect_err("unconfined missing parent");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "parent_not_directory"
+            }
+        ));
+        assert!(!root.join("missing_dir").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_and_batch_reject_traversal_escape_and_file_parent() {
+        let root = unique_test_dir("reject_paths");
+        let outside = unique_test_dir("outside_escape");
+        fs::write(root.join("not_a_dir"), b"file").expect("create regular file");
+
+        // Regular file in parent path rejected
+        let err = write_atomic(Path::new("not_a_dir/out.png"), b"x", Some(&root))
+            .expect_err("file parent must fail");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "parent_not_directory"
+            }
+        ));
+
+        // Traversal rejected
+        let err = write_atomic(Path::new("exports/../escape.png"), b"x", Some(&root))
+            .expect_err("traversal must fail");
+        assert!(matches!(err, IoError::PathRejected { .. }));
+        assert!(!root.join("exports").exists());
+
+        // Absolute escape outside confined_root rejected
+        let escaped = outside.join("escape.png");
+        let err = write_atomic(&escaped, b"x", Some(&root)).expect_err("escape must fail");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "outside_confined_root"
+            }
+        ));
+
+        // Batch rejects before creating any directory if second item fails
+        let err = write_atomic_batch(
+            &[
+                (Path::new("exports/ok.png"), b"a"),
+                (Path::new("not_a_dir/bad.json"), b"b"),
+            ],
+            Some(&root),
+        )
+        .expect_err("batch with invalid second parent must fail");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "parent_not_directory"
+            }
+        ));
+        assert!(
+            !root.join("exports").exists(),
+            "batch must not create partial directories when validation fails"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_and_batch_reject_symlinked_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("symlink_parent");
+        let outside = unique_test_dir("symlink_outside");
+        symlink(&outside, root.join("exports")).expect("create symlink exports/");
+
+        let err = write_atomic(Path::new("exports/out.png"), b"x", Some(&root))
+            .expect_err("symlinked exports/ must fail");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "symlink_not_allowed"
+            }
+        ));
+        assert!(!outside.join("out.png").exists());
+
+        let err = write_atomic_batch(
+            &[
+                (Path::new("exports/nested/a.png"), b"a"),
+                (Path::new("exports/nested/a.json"), b"b"),
+            ],
+            Some(&root),
+        )
+        .expect_err("batch under symlinked exports/ must fail");
+        assert!(matches!(
+            err,
+            IoError::PathRejected {
+                reason: "symlink_not_allowed"
+            }
+        ));
+        assert!(!outside.join("nested").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

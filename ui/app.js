@@ -16,7 +16,12 @@ import {
   fpsToDurationMs,
 } from "./timeline.js";
 import { ProcgenPanelController, normalizeSeed } from "./procgen.js";
-import { EXPORT_PRESETS, ExportDialogController } from "./export.js";
+import {
+  EXPORT_PRESETS,
+  ExportDialogController,
+  defaultExportPathForPreset,
+  exportStandaloneBrowser,
+} from "./export.js";
 import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
 import { PaletteController, parseHexColor, rgbaToHex } from "./palette.js";
 import {
@@ -1474,6 +1479,32 @@ function initEditorShell() {
     docId: state.docId,
     width: renderer.canvasWidth,
     height: renderer.canvasHeight,
+    localExporter: (params) =>
+      exportStandaloneBrowser(params, {
+        getFrames: (reqParams) => {
+          let indices = timeline.frames.map((_, i) => i);
+          if (typeof reqParams.tag === "string" && reqParams.tag) {
+            const found = timeline.tags.find((t) => t.name === reqParams.tag);
+            if (found) {
+              const from = Math.max(0, found.from);
+              const to = Math.min(timeline.frames.length - 1, found.to);
+              indices = [];
+              for (let i = from; i <= to; i += 1) {
+                indices.push(i);
+              }
+            }
+          }
+          const frames = indices.map((fIdx) => ({
+            rgba: timeline.compositeFrame(fIdx, state.layers),
+            durationMs: timeline.frames[fIdx]?.durationMs || 100,
+          }));
+          return {
+            width: renderer.canvasWidth,
+            height: renderer.canvasHeight,
+            frames,
+          };
+        },
+      }),
   });
 
   function resizeDocument(width, height, options = {}) {
@@ -2072,36 +2103,54 @@ function initEditorShell() {
   });
 
   // Export dialog wiring
-  function syncExportSizeSelect() {
-    if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportSizeSelect instanceof HTMLSelectElement)) {
+  let exportPathCustomized = false;
+
+  function syncExportControlsForPreset() {
+    if (!(exportPresetSelect instanceof HTMLSelectElement)) {
       return;
     }
-    if (exportPresetSelect.value === "owo_engine_clut") {
-      if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
-        exportSizeSelect.value = "64";
+    const presetId = exportPresetSelect.value;
+    if (exportSizeSelect instanceof HTMLSelectElement) {
+      if (presetId === "owo_engine_clut") {
+        exportSizeSelect.disabled = false;
+        if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
+          exportSizeSelect.value = "64";
+        }
+      } else {
+        exportSizeSelect.value = "canvas";
+        exportSizeSelect.disabled = true;
       }
-    } else if (
-      exportPresetSelect.value === "sprite_sheet" ||
-      exportPresetSelect.value === "aseprite" ||
-      exportPresetSelect.value === "owo_mux_ambient"
-    ) {
-      exportSizeSelect.value = "canvas";
+    }
+    if (exportClutSelect instanceof HTMLSelectElement) {
+      exportClutSelect.disabled = presetId !== "owo_engine_clut";
+    }
+    if (exportFormatSelect instanceof HTMLSelectElement) {
+      exportFormatSelect.disabled = presetId !== "sprite_sheet";
+    }
+  }
+
+  function syncExportDefaultPath(forceReset = false) {
+    if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportPathInput instanceof HTMLInputElement)) {
+      return;
+    }
+    if (forceReset) {
+      exportPathCustomized = false;
+    }
+    if (!exportPathCustomized) {
+      const size = exportSizeSelect instanceof HTMLSelectElement ? exportSizeSelect.value : "64";
+      const format = exportFormatSelect instanceof HTMLSelectElement ? exportFormatSelect.value : "png";
+      exportPathInput.value = defaultExportPathForPreset(exportPresetSelect.value, { size, format });
     }
   }
 
   function syncExportPresetDefaults() {
-    if (!(exportPresetSelect instanceof HTMLSelectElement) || !(exportPathInput instanceof HTMLInputElement)) {
-      return;
-    }
-    const preset = EXPORT_PRESETS[exportPresetSelect.value];
-    if (preset) {
-      exportPathInput.value = preset.defaultPath;
-    }
-    syncExportSizeSelect();
+    syncExportControlsForPreset();
+    syncExportDefaultPath(true);
   }
 
   document.getElementById("export-open-btn")?.addEventListener("click", () => {
-    syncExportSizeSelect();
+    syncExportControlsForPreset();
+    syncExportDefaultPath(false);
     if (exportDialog instanceof HTMLDialogElement && typeof exportDialog.showModal === "function") {
       exportDialog.showModal();
     }
@@ -2114,10 +2163,22 @@ function initEditorShell() {
   document.getElementById("export-close-btn")?.addEventListener("click", closeExportDialog);
   document.getElementById("export-cancel-btn")?.addEventListener("click", closeExportDialog);
   exportPresetSelect?.addEventListener("change", syncExportPresetDefaults);
+  exportSizeSelect?.addEventListener("change", () => syncExportDefaultPath(false));
+  exportFormatSelect?.addEventListener("change", () => syncExportDefaultPath(false));
+  exportPathInput?.addEventListener("input", () => {
+    exportPathCustomized = true;
+  });
+  syncExportControlsForPreset();
   document.getElementById("export-run-btn")?.addEventListener("click", async () => {
     const presetId = exportPresetSelect instanceof HTMLSelectElement ? exportPresetSelect.value : "owo_engine_clut";
-    const size = exportSizeSelect instanceof HTMLSelectElement && exportSizeSelect.value === "128" ? 128 : 64;
-    const clutBits = exportClutSelect instanceof HTMLSelectElement && exportClutSelect.value === "8" ? 8 : 4;
+    const size =
+      presetId === "owo_engine_clut" && exportSizeSelect instanceof HTMLSelectElement
+        ? Number(exportSizeSelect.value)
+        : undefined;
+    const clutBits =
+      presetId === "owo_engine_clut" && exportClutSelect instanceof HTMLSelectElement
+        ? Number(exportClutSelect.value)
+        : undefined;
     const format = exportFormatSelect instanceof HTMLSelectElement ? exportFormatSelect.value : "png";
     const path = exportPathInput instanceof HTMLInputElement ? exportPathInput.value : "";
 
@@ -2127,16 +2188,23 @@ function initEditorShell() {
     }
     const res = await exporter.export({
       presetId,
-      size,
-      clutBits,
+      ...(size !== undefined ? { size } : {}),
+      ...(clutBits !== undefined ? { clutBits } : {}),
       format,
       path,
       tag: timeline.activeTag ?? undefined,
     });
     if (exportStatus) {
-      exportStatus.textContent = res.ok
-        ? `Exported (${res.mode}): ${res.rpc.params.path}`
-        : `Rejected: ${res.error}`;
+      if (res.ok && res.mode === "browser_download") {
+        const names = Array.isArray(res.filenames) && res.filenames.length > 0
+          ? res.filenames.join(", ")
+          : res.rpc.params.path;
+        exportStatus.textContent = `Downloaded: ${names}`;
+      } else if (res.ok) {
+        exportStatus.textContent = `Exported (${res.mode}): ${res.rpc.params.path}`;
+      } else {
+        exportStatus.textContent = `Rejected: ${res.error}`;
+      }
       exportStatus.dataset.tone = res.ok ? "ok" : "error";
     }
   });
