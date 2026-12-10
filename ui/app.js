@@ -474,12 +474,20 @@ function initEditorShell() {
     if (!layer) {
       return { ok: false, reason: "not_found" };
     }
+    if (
+      rawOpacity === null ||
+      rawOpacity === undefined ||
+      typeof rawOpacity === "boolean" ||
+      (typeof rawOpacity === "string" && rawOpacity.trim().length === 0)
+    ) {
+      return { ok: false, reason: "invalid_opacity" };
+    }
     const n = Math.trunc(Number(rawOpacity));
     if (!Number.isFinite(n)) {
       return { ok: false, reason: "invalid_opacity" };
     }
     layer.opacity = Math.max(0, Math.min(255, n));
-    renderLayers();
+    syncActiveLayerControls();
     compositeActiveFrameToCanvas();
     return { ok: true, opacity: layer.opacity };
   }
@@ -493,10 +501,12 @@ function initEditorShell() {
       return { ok: false, reason: "invalid_blend_mode" };
     }
     layer.blendMode = blendMode;
-    renderLayers();
+    syncActiveLayerControls();
     compositeActiveFrameToCanvas();
     return { ok: true, blendMode: layer.blendMode };
   }
+
+  const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
   function renameLayer(layerId, rawName) {
     const layer = getLayerById(layerId);
@@ -509,8 +519,9 @@ function initEditorShell() {
       return { ok: false, reason: "locked", message };
     }
     const trimmed = typeof rawName === "string" ? rawName.trim() : "";
-    if (trimmed.length === 0 || trimmed.length > 256 || trimmed.includes("\0")) {
-      const message = "Layer name must be 1..256 characters";
+    const byteLen = utf8Encoder ? utf8Encoder.encode(trimmed).length : trimmed.length;
+    if (trimmed.length === 0 || byteLen > 256 || trimmed.includes("\0")) {
+      const message = "Layer name must be 1..256 UTF-8 bytes";
       setLayerFeedback(message);
       return { ok: false, reason: "invalid_name", message };
     }
@@ -686,10 +697,19 @@ function initEditorShell() {
       actions.append(upBtn, downBtn, lockBtn, visBtn, delBtn);
 
       li.addEventListener("click", () => {
+        if (state.activeLayerId === layer.id) {
+          return;
+        }
         state.activeLayerId = layer.id;
         timeline.selectCell(layer.id, timeline.activeFrameIndex);
         setLayerFeedback("");
-        renderLayers();
+        // Update active markers in place so click 1 -> click 2 dblclick on nameSpan is never detached.
+        for (const child of layerList.children) {
+          if (child && child.dataset) {
+            child.dataset.active = String(Number(child.dataset.layerId) === state.activeLayerId);
+          }
+        }
+        syncActiveLayerControls();
         renderTimeline();
       });
       li.appendChild(actions);
@@ -1227,6 +1247,9 @@ function initEditorShell() {
     }
   });
   timelineLinkBtn?.addEventListener("click", () => {
+    if (!checkActiveLayerWritable("link/unlink cel").ok) {
+      return;
+    }
     const fIdx = timeline.activeFrameIndex;
     if (timeline.isLinkedCel(state.activeLayerId, fIdx)) {
       timeline.unlinkCel(state.activeLayerId, fIdx);

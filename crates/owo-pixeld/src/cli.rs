@@ -156,7 +156,7 @@ fn parse_subcommand_flags(
             "--doc-id" | "--color-mode" | "--op" | "--name" | "--preset" | "--path"
             | "--format" | "--label" | "--config-toml" | "--approval-token" | "--approval-id"
             | "--reason" | "--id" | "--tag" | "--direction" | "--dither" | "--mirror-mode"
-            | "--dither-mode" | "--mode" => {
+            | "--dither-mode" | "--mode" | "--blend-mode" => {
                 let val = next_val(i, flag)?;
                 let key = flag.trim_start_matches("--").replace('-', "_");
                 map.insert(key, Value::String(val.to_owned()));
@@ -174,7 +174,7 @@ fn parse_subcommand_flags(
             "--width" | "--height" | "--w" | "--h" | "--layer-id" | "--frame-id"
             | "--frame-index" | "--index" | "--duration-ms" | "--opacity" | "--seed" | "--fps"
             | "--from-frame" | "--to-frame" | "--clut-bits" | "--tolerance" | "--connectivity"
-            | "--dither-density" | "--secondary-index" => {
+            | "--dither-density" | "--secondary-index" | "--parent-id" => {
                 let raw = next_val(i, flag)?;
                 let n: u64 = raw.parse().map_err(|_| {
                     DaemonError::InvalidParams(format!("{flag} must be a non-negative integer"))

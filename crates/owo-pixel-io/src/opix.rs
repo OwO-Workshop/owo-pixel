@@ -453,6 +453,11 @@ pub fn decode_opix(bytes: &[u8], limits: &OpixDecodeLimits) -> Result<OpixProjec
     }
 
     let layer_count = usize::from(r.read_u16("layer_count")?);
+    if layer_count == 0 {
+        return Err(IoError::InvalidFormat {
+            context: "opix_no_layers",
+        });
+    }
     if layer_count > limits.document.max_layers {
         return Err(IoError::LimitExceeded {
             kind: "layers",

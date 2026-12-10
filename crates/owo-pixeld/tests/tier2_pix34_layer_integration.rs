@@ -3,17 +3,15 @@
 //! `pixel.layer_list` (`blend_mode`), and MCP parity schema checks.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
+use owo_pixeld::cli::parse_cli_invocation;
 use owo_pixeld::config::PixelConfig;
 use owo_pixeld::engine::PixelEngine;
 use owo_pixeld::parity;
 use serde_json::{Map, Value, json};
 
 fn make_engine() -> PixelEngine {
-    let cfg = PixelConfig::default();
-    let root = PathBuf::from("/Volumes/Tabletop/.tmp/owo-pixel-scratch/34-layer-management");
-    PixelEngine::new(cfg, vec![root]).expect("engine")
+    PixelEngine::new(PixelConfig::default(), Vec::new()).expect("engine")
 }
 
 fn call(engine: &mut PixelEngine, method: &str, params: Value) -> Result<Value, String> {
@@ -177,6 +175,39 @@ fn parity_schema_exposes_layer_op_extensions() {
     assert_eq!(blend_enum.len(), 6);
     assert!(schema["properties"].get("index").is_some());
     assert!(schema["properties"].get("parent_id").is_some());
+
+    // Verify CLI flag parser accepts --blend-mode and --parent-id for 1:1 CLI/MCP parity
+    let cli_blend = parse_cli_invocation(&[
+        "layer-op".into(),
+        "--doc-id".into(),
+        "d1".into(),
+        "--op".into(),
+        "set_blend_mode".into(),
+        "--layer-id".into(),
+        "2".into(),
+        "--blend-mode".into(),
+        "multiply".into(),
+    ])
+    .expect("cli parse --blend-mode");
+    assert_eq!(cli_blend.ctl_command, "pixel.layer_mutate");
+    assert_eq!(cli_blend.arguments["blend_mode"], "multiply");
+
+    let cli_reorder = parse_cli_invocation(&[
+        "layer-op".into(),
+        "--doc-id".into(),
+        "d1".into(),
+        "--op".into(),
+        "reorder".into(),
+        "--layer-id".into(),
+        "2".into(),
+        "--parent-id".into(),
+        "1".into(),
+        "--index".into(),
+        "0".into(),
+    ])
+    .expect("cli parse --parent-id");
+    assert_eq!(cli_reorder.arguments["parent_id"], 1);
+    assert_eq!(cli_reorder.arguments["index"], 0);
 }
 
 #[test]
@@ -230,9 +261,13 @@ fn tier4_fuzz_layer_lifecycle_invariants() {
                     assert!(res.is_ok());
                     let after = call(&mut engine, "pixel.layer_list", json!({ "doc_id": "fuzz" }))
                         .expect("list");
-                    let new_id = after["layers"].as_array().unwrap().last().unwrap()["id"]
+                    let new_id = after["layers"]
+                        .as_array()
+                        .expect("layers array")
+                        .last()
+                        .expect("non-empty layers")["id"]
                         .as_u64()
-                        .unwrap();
+                        .expect("layer id");
                     assert!(
                         ever_seen_ids.insert(new_id),
                         "step {step}: layer ID collision {new_id}"
@@ -286,7 +321,7 @@ fn tier4_fuzz_layer_lifecycle_invariants() {
                 );
             }
             5 => {
-                let vis = pick["visible"].as_bool().unwrap();
+                let vis = pick["visible"].as_bool().expect("visible bool");
                 let _ = call(
                     &mut engine,
                     "pixel.layer_mutate",

@@ -303,6 +303,7 @@ makeEl('span', 'layer-opacity-readout');
 makeEl('div', 'layer-feedback');
 makeEl('button', 'procgen-apply-btn');
 makeEl('span', 'procgen-status');
+makeEl('button', 'timeline-link-cel-btn');
 
 globalThis.window = { addEventListener() {}, devicePixelRatio: 1 };
 globalThis.requestAnimationFrame = () => 1;
@@ -338,35 +339,53 @@ byId.get('layer-add-btn').click();
 assert.equal(shell.state.activeLayerId, 4);
 assert.equal(shell.timeline.activeLayerId, 4);
 
-// Rename, opacity, blend mode, reorder
+// Verify click + dblclick inline rename mounts input without detaching nameSpan
+const firstRow = byId.get('layer-list').children[0];
+const nameSpan = firstRow.children[0];
+firstRow.click();
+nameSpan.dispatchEvent({ type: 'dblclick', stopPropagation() {}, preventDefault() {} });
+const mountedAfterDbl = byId.get('layer-list').children[0].children[0];
+assert.equal(mountedAfterDbl.tagName, 'INPUT', 'click + dblclick must mount inline rename input');
 assert.equal(shell.layerOps.renameLayer(4, 'FX Glow').ok, true);
 assert.equal(shell.state.layers[0].name, 'FX Glow');
+assert.equal(shell.layerOps.setLayerOpacity(4, '').ok, false, 'empty string opacity rejected');
+assert.equal(shell.layerOps.setLayerOpacity(4, null).ok, false, 'null opacity rejected');
 assert.equal(shell.layerOps.setLayerOpacity(4, 128).ok, true);
 assert.equal(shell.layerOps.setLayerBlendMode(4, 'multiply').ok, true);
 assert.equal(shell.layerOps.moveLayer(4, 1).ok, true);
 assert.equal(shell.state.layers[1].id, 4);
 
-// Locked write-protection blocks stroke & procgen with feedback
+// Locked write-protection blocks stroke, procgen apply, and timeline link/unlink with feedback
+shell.timeline.addFrame(100);
+shell.timeline.selectCell(4, 1);
 assert.equal(shell.layerOps.setLayerLocked(4, true).ok, true);
 assert.equal(shell.layerOps.deleteLayer(4).ok, false);
 assert.equal(shell.layerOps.renameLayer(4, 'Nope').ok, false);
-const celBefore = new Uint8ClampedArray(shell.timeline.getCel(4, 0).rgba);
+const celBefore = new Uint8ClampedArray(shell.timeline.getCel(4, 1).rgba);
 shell.layerOps.applyPointerToolAt({ x: 2, y: 2, inBounds: true }, false, 'down');
-assert.deepEqual(shell.timeline.getCel(4, 0).rgba, celBefore, 'locked layer must not be painted');
+assert.deepEqual(shell.timeline.getCel(4, 1).rgba, celBefore, 'locked layer must not be painted');
 assert.ok(byId.get('layer-feedback').textContent.includes('locked'), 'locked feedback shown');
+byId.get('procgen-apply-btn').click();
+assert.deepEqual(shell.timeline.getCel(4, 1).rgba, celBefore, 'locked layer must block procgen apply');
+assert.ok(byId.get('procgen-status').textContent.includes('locked'), 'procgen locked feedback shown');
+byId.get('timeline-link-cel-btn').click();
+assert.equal(shell.timeline.isLinkedCel(4, 1), false, 'locked layer must block timeline cel link');
 
-// Hidden write-protection blocks stroke & procgen with feedback
+// Hidden write-protection blocks stroke & procgen apply with feedback
 assert.equal(shell.layerOps.setLayerLocked(4, false).ok, true);
 assert.equal(shell.layerOps.setLayerVisible(4, false).ok, true);
 shell.layerOps.applyPointerToolAt({ x: 3, y: 3, inBounds: true }, false, 'down');
-assert.deepEqual(shell.timeline.getCel(4, 0).rgba, celBefore, 'hidden layer must not be painted');
+assert.deepEqual(shell.timeline.getCel(4, 1).rgba, celBefore, 'hidden layer must not be painted');
 assert.ok(byId.get('layer-feedback').textContent.includes('hidden'), 'hidden feedback shown');
+byId.get('procgen-apply-btn').click();
+assert.deepEqual(shell.timeline.getCel(4, 1).rgba, celBefore, 'hidden layer must block procgen apply');
+assert.ok(byId.get('procgen-status').textContent.includes('hidden'), 'procgen hidden feedback shown');
 
 // Show & unlock -> stroke succeeds
 assert.equal(shell.layerOps.setLayerVisible(4, true).ok, true);
 shell.layerOps.applyPointerToolAt({ x: 3, y: 3, inBounds: true }, false, 'down');
 const off = (3 * shell.renderer.canvasWidth + 3) * 4;
-assert.ok(shell.timeline.getCel(4, 0).rgba[off + 3] > 0, 'unlocked visible layer accepts paint');
+assert.ok(shell.timeline.getCel(4, 1).rgba[off + 3] > 0, 'unlocked visible layer accepts paint');
 
 console.log(JSON.stringify({ ok: true, activeLayerId: shell.state.activeLayerId, layers: shell.state.layers.length }));
 """

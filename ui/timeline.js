@@ -41,33 +41,62 @@ export function blendChannel(mode, dst, src) {
   }
 }
 
-/** Pure-integer Porter-Duff source-over + blend mode matching owo-pixel-core::blend_pixel. */
-export function blendPixel(mode, dstR, dstG, dstB, dstA, srcR, srcG, srcB, srcA, opacity) {
+/** In-place pure-integer Porter-Duff source-over + blend mode into out[offset..offset+4]. */
+function blendPixelInto(out, offset, mode, srcR, srcG, srcB, srcA, opacity) {
   if (srcA === 0 || opacity === 0) {
-    return [dstR, dstG, dstB, dstA];
+    return;
   }
   const sa = opacity === 255 ? srcA : div255(srcA * opacity);
   if (sa === 0) {
-    return [dstR, dstG, dstB, dstA];
+    return;
   }
-  if (dstA === 0) {
-    return [srcR, srcG, srcB, sa];
+  const da = out[offset + 3];
+  if (da === 0) {
+    out[offset] = srcR;
+    out[offset + 1] = srcG;
+    out[offset + 2] = srcB;
+    out[offset + 3] = sa;
+    return;
+  }
+  if (mode === "normal" && sa === 255) {
+    out[offset] = srcR;
+    out[offset + 1] = srcG;
+    out[offset + 2] = srcB;
+    out[offset + 3] = 255;
+    return;
   }
   const invSa = 255 - sa;
-  const outA255 = sa * 255 + dstA * invSa;
+  const outA255 = sa * 255 + da * invSa;
   const outA = div255(outA255);
   if (outA === 0) {
-    return [0, 0, 0, 0];
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = 0;
+    out[offset + 3] = 0;
+    return;
   }
   const half = outA255 >> 1;
+  const invDa = 255 - da;
+  const dstR = out[offset];
+  const dstG = out[offset + 1];
+  const dstB = out[offset + 2];
   const br = blendChannel(mode, dstR, srcR);
   const bg = blendChannel(mode, dstG, srcG);
   const bb = blendChannel(mode, dstB, srcB);
-  const invDa = 255 - dstA;
-  const r = (((sa * (invDa * srcR + dstA * br) + dstA * invSa * dstR + half) / outA255) | 0);
-  const g = (((sa * (invDa * srcG + dstA * bg) + dstA * invSa * dstG + half) / outA255) | 0);
-  const b = (((sa * (invDa * srcB + dstA * bb) + dstA * invSa * dstB + half) / outA255) | 0);
-  return [r > 255 ? 255 : r, g > 255 ? 255 : g, b > 255 ? 255 : b, outA];
+  const r = ((sa * (invDa * srcR + da * br) + da * invSa * dstR + half) / outA255) | 0;
+  const g = ((sa * (invDa * srcG + da * bg) + da * invSa * dstG + half) / outA255) | 0;
+  const b = ((sa * (invDa * srcB + da * bb) + da * invSa * dstB + half) / outA255) | 0;
+  out[offset] = r > 255 ? 255 : r;
+  out[offset + 1] = g > 255 ? 255 : g;
+  out[offset + 2] = b > 255 ? 255 : b;
+  out[offset + 3] = outA;
+}
+
+/** Pure-integer Porter-Duff source-over + blend mode matching owo-pixel-core::blend_pixel. */
+export function blendPixel(mode, dstR, dstG, dstB, dstA, srcR, srcG, srcB, srcA, opacity) {
+  const buf = [dstR, dstG, dstB, dstA];
+  blendPixelInto(buf, 0, mode, srcR, srcG, srcB, srcA, opacity);
+  return buf;
 }
 
 /** Clamp a frame duration to an integer millisecond value in [1, 60000]. */
@@ -711,47 +740,7 @@ export class TimelineController {
         if (srcA === 0) {
           continue;
         }
-        const sa = opacity === 255 ? srcA : div255(srcA * opacity);
-        if (sa === 0) {
-          continue;
-        }
-        const da = out[i + 3];
-        if (da === 0) {
-          out[i] = src[i];
-          out[i + 1] = src[i + 1];
-          out[i + 2] = src[i + 2];
-          out[i + 3] = sa;
-          continue;
-        }
-        if (mode === "normal" && sa === 255) {
-          out[i] = src[i];
-          out[i + 1] = src[i + 1];
-          out[i + 2] = src[i + 2];
-          out[i + 3] = 255;
-          continue;
-        }
-        const invSa = 255 - sa;
-        const outA255 = sa * 255 + da * invSa;
-        const outA = div255(outA255);
-        if (outA === 0) {
-          out[i] = 0;
-          out[i + 1] = 0;
-          out[i + 2] = 0;
-          out[i + 3] = 0;
-          continue;
-        }
-        const half = outA255 >> 1;
-        const invDa = 255 - da;
-        const br = blendChannel(mode, out[i], src[i]);
-        const bg = blendChannel(mode, out[i + 1], src[i + 1]);
-        const bb = blendChannel(mode, out[i + 2], src[i + 2]);
-        const r = ((sa * (invDa * src[i] + da * br) + da * invSa * out[i] + half) / outA255) | 0;
-        const g = ((sa * (invDa * src[i + 1] + da * bg) + da * invSa * out[i + 1] + half) / outA255) | 0;
-        const b = ((sa * (invDa * src[i + 2] + da * bb) + da * invSa * out[i + 2] + half) / outA255) | 0;
-        out[i] = r > 255 ? 255 : r;
-        out[i + 1] = g > 255 ? 255 : g;
-        out[i + 2] = b > 255 ? 255 : b;
-        out[i + 3] = outA;
+        blendPixelInto(out, i, mode, src[i], src[i + 1], src[i + 2], srcA, opacity);
       }
     }
     return out;
