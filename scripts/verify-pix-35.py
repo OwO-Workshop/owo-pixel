@@ -110,9 +110,9 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
         errors.append(
             {"code": "missing_favicon", "field": "ui/index.html", "message": "missing svg favicon link to ./assets/owo-pixel.svg"}
         )
-    if "pixel-brand" not in html:
+    if "owo-product-badge" not in html:
         errors.append(
-            {"code": "missing_brand_lockup", "field": "ui/index.html", "message": "missing .pixel-brand lockup in topbar"}
+            {"code": "missing_brand_lockup", "field": "ui/index.html", "message": "missing .owo-product-badge lockup in topbar"}
         )
     if "owo-segmented" not in html:
         errors.append(
@@ -133,9 +133,9 @@ def run_tier1_unit(repo_root: Path) -> dict[str, Any]:
 
     # 5. styles.css invariants: 284px right dock, 1380px responsive hide, --owo-border-accent active borders, empty tag bar collapse
     styles_text = (ui_root / "styles.css").read_text(encoding="utf-8")
-    if "284px" not in styles_text:
+    if "264px" not in styles_text:
         errors.append(
-            {"code": "right_dock_width", "field": "ui/styles.css", "message": "expected 284px right dock width"}
+            {"code": "right_dock_width", "field": "ui/styles.css", "message": "expected 264px right dock width"}
         )
     if "1380px" not in styles_text:
         errors.append(

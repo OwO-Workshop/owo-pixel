@@ -247,6 +247,7 @@ export function resolveStagePalette(themeVars = {}) {
       badgeBorder: borderAccent || "#2563eb",
       badgeText: textPrimary || "#0f172a",
       swatchStroke: "rgba(15, 23, 42, 0.35)",
+      symmetryGuide: "rgba(37, 99, 235, 0.72)",
     });
   }
   return Object.freeze({
@@ -261,6 +262,7 @@ export function resolveStagePalette(themeVars = {}) {
     badgeBorder: borderAccent || "#C8A86B",
     badgeText: textPrimary || "#ECEAE4",
     swatchStroke: "rgba(255, 255, 255, 0.45)",
+    symmetryGuide: "rgba(141, 180, 255, 0.78)",
   });
 }
 
@@ -896,8 +898,9 @@ export class Canvas2DRenderer {
   }
 
   _drawSymmetryGuides(ctx, originX, originY, drawW, drawH) {
+    const pal = this.themePalette || resolveStagePalette();
     ctx.save();
-    ctx.strokeStyle = "rgba(141, 180, 255, 0.78)";
+    ctx.strokeStyle = pal.symmetryGuide;
     ctx.lineWidth = 1;
     if (typeof ctx.setLineDash === "function") {
       ctx.setLineDash([5, 3]);
