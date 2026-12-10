@@ -650,11 +650,7 @@ fn dispatch_envelope(
                 .is_ok(),
             }
         }
-        Envelope::Pong { .. }
-        | Envelope::Notify { .. }
-        | Envelope::ResOk { .. }
-        | Envelope::ResErr { .. }
-        | _ => true,
+        _ => true,
     }
 }
 

@@ -13,9 +13,8 @@ pub use owo_ctl::{
     HelloResult, HelloSnapshot, LEGACY_V1_VERSION_STR, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS,
     MAX_FRAME_BYTES, MAX_JSON_DEPTH, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR,
     PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole,
-    ProtocolCompat, ProtocolTransport, ProtocolVersion, ProtocolVersionParseError,
-    RESERVED_HEALTH_SLOTS, ServerConfig, ThemePreset, UnsupportedVersionData, WRITE_TIMEOUT_MS,
-    is_valid_topic_pattern, negotiate, negotiate_hello,
+    ProtocolCompat, ProtocolVersion, RESERVED_HEALTH_SLOTS, ServerConfig, ThemePreset,
+    UnsupportedVersionData, WRITE_TIMEOUT_MS, is_valid_topic_pattern, negotiate, negotiate_hello,
 };
 
 use crate::error::DaemonError;
@@ -61,7 +60,11 @@ pub fn negotiate_hello_params(
     snapshot: HelloSnapshot,
 ) -> Result<HelloResult, CtlError> {
     if let Some(Value::Number(num)) = params.get("protocol_version") {
-        if num.as_u64() == Some(1) && !params.contains_key("min_protocol_version") {
+        let is_legacy_v1 = num.as_u64() == Some(1)
+            && !params.contains_key("min_protocol_version")
+            && params.get("protocol").and_then(Value::as_str) == Some(PROTOCOL_NAME)
+            && params.get("min_version").and_then(Value::as_u64) == Some(1);
+        if is_legacy_v1 {
             return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
                 config.protocol_version.to_string(),
                 config.min_protocol_version.to_string(),
@@ -145,7 +148,8 @@ impl CtlClient {
             ))
             .into());
         }
-        self.max_frame_bytes = (res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
+        self.max_frame_bytes =
+            (res.max_frame_bytes.min(hello.max_frame_bytes) as usize).min(MAX_FRAME_BYTES);
         self.handshaken = true;
         Ok(res)
     }

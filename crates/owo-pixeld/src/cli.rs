@@ -1,4 +1,4 @@
-//! CLI argument parser and `owo-ctl/v1` client dispatcher for `bin/owo pixel <subcommand>`
+//! CLI argument parser and `owo-ctl` SemVer 2.0.0 client dispatcher for `bin/owo pixel <subcommand>`
 //! (`owo-pixeld cli <subcommand> ...`) maintaining strict 1:1 parity with `owo_pixel_*` MCP tools.
 
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use crate::error::DaemonError;
 use crate::parity::{ParityToolSpec, ToolTier, find_by_cli_subcommand};
 use crate::paths::{default_control_socket_path, reject_traversal_or_control};
 
-/// Parsed CLI invocation ready to dispatch over `owo-ctl/v1`.
+/// Parsed CLI invocation ready to dispatch over `owo-ctl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
     pub socket_path: Option<PathBuf>,
@@ -340,15 +340,7 @@ pub fn invoke_daemon_command(
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         capabilities: vec!["commands".to_owned()],
     };
-    let hello_res = client.handshake(&hello)?;
-    if hello_res.protocol != PROTOCOL_NAME
-        || hello_res.negotiated_protocol_version.major != PROTOCOL_VERSION.major
-    {
-        return Err(DaemonError::InvalidFrame(format!(
-            "unexpected negotiated owo-ctl protocol {} {}",
-            hello_res.protocol, hello_res.negotiated_protocol_version
-        )));
-    }
+    let _ = client.handshake(&hello)?;
 
     let mut params = Map::new();
     params.insert("command".into(), Value::String(command.to_owned()));
