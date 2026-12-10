@@ -1,22 +1,6 @@
 /* The OwO Line - Shared Zero-Network Local WebView UI Kit (v1.0.0)
  * Machined-metal design system built on themes/themes.css + tokens/tokens.css.
- * Zero external URLs, zero CDN fetches, strict-CSP safe. */
-
-@font-face {
-  font-family: 'Space Grotesk';
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url('./fonts/sub-SpaceGrotesk-700.woff2') format('woff2');
-}
-
-@font-face {
-  font-family: 'JetBrains Mono';
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url('./fonts/sub-JetBrainsMono-400.woff2') format('woff2');
-}
+ * Zero external URLs, zero CDN fetches, strict-CSP safe, local system font stacks. */
 
 *,
 *::before,

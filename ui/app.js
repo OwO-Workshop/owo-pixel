@@ -39,6 +39,51 @@ const TOOLS = Object.freeze([
   { id: "pan", label: "Pan", key: "H" },
 ]);
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const SVG_ICONS = Object.freeze({
+  pencil: [["path", { d: "M11.6 2.4l2 2-7.8 7.8-2.8.8.8-2.8 7.8-7.8z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linejoin": "round" }], ["path", { d: "M9.8 4.2l2 2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }]],
+  eraser: [["path", { d: "M9.5 3.2l3.8 3.8-5.3 5.3H4.6L2.7 10.4 9.5 3.2z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linejoin": "round" }], ["path", { d: "M7.2 12.3h6.3", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round" }]],
+  fill: [["path", { d: "M3 8.5L7.8 3.7l4.5 4.5-4.8 4.8L3 8.5z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linejoin": "round" }], ["path", { d: "M6.2 2.3l1.6 1.6M13.2 10.2c.8 1 .8 2.2 0 2.8-.8.6-1.9 0-1.9-1.1 0-.7.5-1.3 1-1.7l.9 0z", fill: "currentColor" }]],
+  line: [["path", { d: "M3 13L13 3", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round" }], ["circle", { cx: "3.2", cy: "12.8", r: "1.4", fill: "currentColor" }], ["circle", { cx: "12.8", cy: "3.2", r: "1.4", fill: "currentColor" }]],
+  rect: [["rect", { x: "2.8", y: "3.5", width: "10.4", height: "9", rx: "1", fill: "none", stroke: "currentColor", "stroke-width": "1.5" }]],
+  eyedropper: [["path", { d: "M10.2 3.2l2.6 2.6M9.4 4.4l2.2 2.2-5.4 5.4-2.5.7.7-2.5 5-5.8z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round", "stroke-linejoin": "round" }]],
+  select: [["rect", { x: "2.8", y: "3.2", width: "10.4", height: "9.6", rx: "0.8", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-dasharray": "2.4 2" }]],
+  lasso: [["path", { d: "M8 3.2c3.2 0 5.4 1.8 5.4 4.1 0 2.2-2.2 4-5.4 4-3.2 0-5.4-1.8-5.4-4 0-2.3 2.2-4.1 5.4-4.1z", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }], ["path", { d: "M6.5 11.2c-.8.9-.6 2.1.5 2.4 1 .3 1.9-.3 1.7-1.2", fill: "none", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" }]],
+  wand: [["path", { d: "M3 13l6.8-6.8", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round" }], ["path", { d: "M11 2.2v2.2M11 7.2v1.6M8 5h1.6M12.4 5h2M9.2 3.2l1 1M12.6 6.6l1 1", fill: "none", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" }]],
+  pan: [["path", { d: "M5 8.2V4.5a.9.9 0 0 1 1.8 0v2.7M6.8 6.8V3.5a.9.9 0 0 1 1.8 0v3.5M8.6 6.8V4.2a.9.9 0 0 1 1.8 0v3.3M10.4 7.2V5.5a.9.9 0 0 1 1.8 0v4.3c0 2.3-1.6 3.7-3.8 3.7-2 0-3.4-1.1-4.3-2.9l-.9-1.8a.9.9 0 0 1 1.6-.8l.2.2", fill: "none", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round", "stroke-linejoin": "round" }]],
+  eye: [["path", { d: "M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linejoin": "round" }], ["circle", { cx: "8", cy: "8", r: "1.9", fill: "currentColor" }]],
+  eyeOff: [["path", { d: "M2.5 2.5l11 11M6.3 4.1A6.5 6.5 0 0 1 8 3.8c3.9 0 6.2 4.2 6.2 4.2a10.4 10.4 0 0 1-2.1 2.6M9.7 11.9A6.5 6.5 0 0 1 8 12.2C4.1 12.2 1.8 8 1.8 8a10.8 10.8 0 0 1 2.3-2.8", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round", "stroke-linejoin": "round" }]],
+  lock: [["rect", { x: "3.5", y: "7.2", width: "9", height: "6.2", rx: "1.2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }], ["path", { d: "M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round" }]],
+  unlock: [["rect", { x: "3.5", y: "7.2", width: "9", height: "6.2", rx: "1.2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }], ["path", { d: "M5.5 7.2V5.3a2.5 2.5 0 0 1 4.8-1", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round" }]],
+  play: [["path", { d: "M5 3.2L12.5 8 5 12.8V3.2z", fill: "currentColor" }]],
+  pause: [["rect", { x: "4.2", y: "3.5", width: "2.6", height: "9", rx: "0.6", fill: "currentColor" }], ["rect", { x: "9.2", y: "3.5", width: "2.6", height: "9", rx: "0.6", fill: "currentColor" }]],
+});
+
+function createSvgIcon(name, size = 16, className = "") {
+  const mk = (tag) =>
+    typeof document.createElementNS === "function"
+      ? document.createElementNS(SVG_NS, tag)
+      : document.createElement(tag);
+  const svg = mk("svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("aria-hidden", "true");
+  if (className) {
+    svg.setAttribute("class", className);
+  }
+  const shapes = SVG_ICONS[name] || [];
+  for (const [tag, attrs] of shapes) {
+    const node = mk(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
 function initEditorShell() {
   const canvas = document.getElementById("pixel-canvas");
   if (!(canvas instanceof HTMLCanvasElement)) {
@@ -197,14 +242,19 @@ function initEditorShell() {
   const wandToleranceInput = document.getElementById("wand-tolerance-input");
 
   // Timeline dock DOM elements
+  const timelinePrevBtn = document.getElementById("timeline-prev-btn");
   const timelinePlayBtn = document.getElementById("timeline-play-btn");
+  const timelineStopBtn = document.getElementById("timeline-stop-btn");
+  const timelineNextBtn = document.getElementById("timeline-next-btn");
   const timelineLoopBtn = document.getElementById("timeline-loop-btn");
   const timelineDirSelect = document.getElementById("timeline-dir-select");
+  const timelineDelFrameBtn = document.getElementById("timeline-del-frame-btn");
   const timelineLinkBtn = document.getElementById("timeline-link-cel-btn");
   const timelineDurationInput = document.getElementById("timeline-duration-input");
   const timelineTagSelect = document.getElementById("timeline-tag-select");
   const timelineTagBars = document.getElementById("timeline-tag-bars");
   const timelineGrid = document.getElementById("timeline-grid");
+  const onionSkinGroup = document.getElementById("onion-skin-group");
   const onionToggle = document.getElementById("onion-skin-toggle");
   const onionPrevInput = document.getElementById("onion-prev-input");
   const onionNextInput = document.getElementById("onion-next-input");
@@ -320,13 +370,16 @@ function initEditorShell() {
       btn.setAttribute("role", "radio");
       btn.setAttribute("aria-checked", String(state.activeTool === tool.id));
       btn.dataset.tool = tool.id;
+      btn.title = `${tool.label} (${tool.key})`;
 
+      const icon = createSvgIcon(tool.id, 16, "pixel-tool-icon");
       const name = document.createElement("span");
+      name.className = "pixel-tool-label";
       name.textContent = tool.label;
-      const key = document.createElement("span");
+      const key = document.createElement("kbd");
       key.className = "pixel-tool-key owo-mono";
       key.textContent = tool.key;
-      btn.append(name, key);
+      btn.append(icon, name, key);
 
       btn.addEventListener("click", () => {
         state.activeTool = tool.id;
@@ -660,11 +713,12 @@ function initEditorShell() {
 
       const lockBtn = document.createElement("button");
       lockBtn.type = "button";
-      lockBtn.className = "pixel-layer-action-btn owo-mono";
+      lockBtn.className = "pixel-layer-action-btn pixel-icon-btn";
       lockBtn.dataset.action = "lock";
-      lockBtn.textContent = layer.locked ? "LK" : "UL";
       lockBtn.title = layer.locked ? "Unlock layer" : "Lock layer";
+      lockBtn.setAttribute("aria-label", layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`);
       lockBtn.setAttribute("aria-pressed", String(layer.locked));
+      lockBtn.appendChild(createSvgIcon(layer.locked ? "lock" : "unlock", 13, "pixel-layer-icon"));
       lockBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         setLayerLocked(layer.id, !layer.locked);
@@ -672,11 +726,12 @@ function initEditorShell() {
 
       const visBtn = document.createElement("button");
       visBtn.type = "button";
-      visBtn.className = "pixel-layer-vis owo-mono";
+      visBtn.className = "pixel-layer-vis pixel-icon-btn";
       visBtn.dataset.action = "vis";
-      visBtn.textContent = layer.visible ? "ON" : "OFF";
       visBtn.title = layer.visible ? "Hide layer" : "Show layer";
+      visBtn.setAttribute("aria-label", layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`);
       visBtn.setAttribute("aria-pressed", String(layer.visible));
+      visBtn.appendChild(createSvgIcon(layer.visible ? "eye" : "eyeOff", 14, "pixel-layer-icon"));
       visBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         setLayerVisible(layer.id, !layer.visible);
@@ -801,12 +856,45 @@ function initEditorShell() {
 
   let nextTagNum = 1;
 
+  function celHasPixels(layerId, frameIndex) {
+    const cel = timeline.getCel(layerId, frameIndex);
+    if (!cel || !cel.rgba) {
+      return false;
+    }
+    const buf = cel.rgba;
+    for (let i = 3; i < buf.length; i += 4) {
+      if (buf[i] > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function renderTimeline() {
+    const frameCount = timeline.frames.length;
     if (timelinePlayBtn) {
       const playing = timeline.state === "playing";
-      timelinePlayBtn.textContent = playing ? "Pause" : "Play";
+      const label = document.createElement("span");
+      label.className = "pixel-play-label";
+      label.textContent = playing ? "Pause" : "Play";
+      timelinePlayBtn.replaceChildren(
+        createSvgIcon(playing ? "pause" : "play", 13, "pixel-transport-icon"),
+        label
+      );
       timelinePlayBtn.setAttribute("aria-pressed", String(playing));
       timelinePlayBtn.classList.toggle("pixel-btn-active", playing);
+    }
+    if (timelinePrevBtn instanceof HTMLButtonElement) {
+      timelinePrevBtn.disabled = frameCount <= 1;
+    }
+    if (timelineNextBtn instanceof HTMLButtonElement) {
+      timelineNextBtn.disabled = frameCount <= 1;
+    }
+    if (timelineStopBtn instanceof HTMLButtonElement) {
+      timelineStopBtn.disabled = timeline.state !== "playing" && timeline.activeFrameIndex === 0;
+    }
+    if (timelineDelFrameBtn instanceof HTMLButtonElement) {
+      timelineDelFrameBtn.disabled = frameCount <= 1;
     }
     if (timelineLoopBtn) {
       timelineLoopBtn.setAttribute("aria-pressed", String(timeline.looping));
@@ -823,10 +911,22 @@ function initEditorShell() {
       timelineLinkBtn.textContent = linked ? "Unlink Cel" : "Link Cel";
       timelineLinkBtn.setAttribute("aria-pressed", String(linked));
       timelineLinkBtn.classList.toggle("pixel-btn-active", linked);
+      if (timelineLinkBtn instanceof HTMLButtonElement) {
+        timelineLinkBtn.disabled = !linked && timeline.activeFrameIndex === 0;
+      }
     }
     if (onionToggle) {
       onionToggle.setAttribute("aria-pressed", String(timeline.onionSkin.enabled));
       onionToggle.classList.toggle("pixel-btn-active", timeline.onionSkin.enabled);
+    }
+    if (onionSkinGroup) {
+      onionSkinGroup.dataset.enabled = String(timeline.onionSkin.enabled);
+    }
+    if (onionPrevInput instanceof HTMLInputElement) {
+      onionPrevInput.disabled = !timeline.onionSkin.enabled;
+    }
+    if (onionNextInput instanceof HTMLInputElement) {
+      onionNextInput.disabled = !timeline.onionSkin.enabled;
     }
     if (timelineTagSelect instanceof HTMLSelectElement) {
       timelineTagSelect.replaceChildren();
@@ -859,10 +959,36 @@ function initEditorShell() {
     }
     if (timelineGrid) {
       timelineGrid.replaceChildren();
+
+      // Frame ruler / playhead header row
+      const ruler = document.createElement("div");
+      ruler.className = "pixel-timeline-ruler";
+      ruler.setAttribute("role", "row");
+      const corner = document.createElement("span");
+      corner.className = "pixel-timeline-row-label pixel-timeline-ruler-corner owo-mono";
+      corner.textContent = "Layer / Frame";
+      ruler.appendChild(corner);
+
+      timeline.frames.forEach((frame, fIdx) => {
+        const tick = document.createElement("button");
+        tick.type = "button";
+        tick.className = "pixel-ruler-cell owo-mono";
+        tick.dataset.active = String(fIdx === timeline.activeFrameIndex);
+        tick.textContent = String(fIdx + 1);
+        tick.title = `Jump to Frame ${fIdx + 1} (${frame.durationMs}ms)`;
+        tick.addEventListener("click", () => {
+          timeline.seekFrame(fIdx);
+          refreshTimelineView();
+        });
+        ruler.appendChild(tick);
+      });
+      timelineGrid.appendChild(ruler);
+
       for (const layer of state.layers) {
         const row = document.createElement("div");
         row.className = "pixel-timeline-row";
         row.setAttribute("role", "row");
+        row.dataset.activeLayer = String(layer.id === state.activeLayerId);
 
         const label = document.createElement("span");
         label.className = "pixel-timeline-row-label";
@@ -876,10 +1002,18 @@ function initEditorShell() {
           btn.setAttribute("role", "gridcell");
           const isActive = layer.id === state.activeLayerId && fIdx === timeline.activeFrameIndex;
           const isLinked = timeline.isLinkedCel(layer.id, fIdx);
+          const hasContent = celHasPixels(layer.id, fIdx);
           btn.dataset.active = String(isActive);
           btn.dataset.linked = String(isLinked);
-          btn.textContent = isLinked ? `F${fIdx + 1}∞` : `F${fIdx + 1}`;
-          btn.title = `Frame ${fIdx + 1} (${frame.durationMs}ms)${isLinked ? " · Linked cel" : ""}`;
+          btn.dataset.hasContent = String(hasContent);
+          btn.dataset.playhead = String(fIdx === timeline.activeFrameIndex);
+          const dot = document.createElement("span");
+          dot.className = "pixel-cel-dot";
+          dot.setAttribute("aria-hidden", "true");
+          const text = document.createElement("span");
+          text.textContent = isLinked ? `F${fIdx + 1}∞` : `F${fIdx + 1}`;
+          btn.append(dot, text);
+          btn.title = `Frame ${fIdx + 1} (${frame.durationMs}ms)${hasContent ? " · Has pixels" : " · Empty"}${isLinked ? " · Linked cel" : ""}`;
           btn.addEventListener("click", () => {
             state.activeLayerId = layer.id;
             timeline.selectCell(layer.id, fIdx);
@@ -954,6 +1088,13 @@ function initEditorShell() {
       return;
     }
     agentFeedList.replaceChildren();
+    if (liveAgent.feed.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "pixel-feed-empty";
+      empty.textContent = "No agent operations yet · Live MCP strokes appear here";
+      agentFeedList.appendChild(empty);
+      return;
+    }
     const recent = liveAgent.feed.slice(-40).reverse();
     for (const item of recent) {
       const li = document.createElement("li");
@@ -1123,6 +1264,8 @@ function initEditorShell() {
       } else {
         document.documentElement.dataset.owoTheme = themeSelect.value;
       }
+      renderer.refreshThemePalette();
+      renderer.scheduleRender();
     });
   }
 
@@ -1400,7 +1543,20 @@ function initEditorShell() {
     }
     if (canvasSizeStatus) {
       canvasSizeStatus.textContent = `Current: ${renderer.canvasWidth}×${renderer.canvasHeight} · Valid: 1..2048`;
+      canvasSizeStatus.dataset.tone = "neutral";
     }
+    syncCanvasModeButton();
+  }
+
+  function syncCanvasModeButton() {
+    const applyBtn = document.getElementById("canvas-size-apply-btn");
+    if (!applyBtn) {
+      return;
+    }
+    const isNew = canvasModeSelect instanceof HTMLSelectElement && canvasModeSelect.value === "new";
+    applyBtn.classList.toggle("owo-btn-danger", isNew);
+    applyBtn.classList.toggle("owo-btn-primary", !isNew);
+    applyBtn.textContent = isNew ? "Create & Clear" : "Apply";
   }
 
   function parseStrictDimInput(raw) {
@@ -1441,6 +1597,7 @@ function initEditorShell() {
       canvasPresetSelect.value = "custom";
     }
   };
+  canvasModeSelect?.addEventListener("change", syncCanvasModeButton);
   canvasWidthInput?.addEventListener("input", markCustomPreset);
   canvasHeightInput?.addEventListener("input", markCustomPreset);
   document.getElementById("canvas-size-apply-btn")?.addEventListener("click", () => {
@@ -1451,11 +1608,13 @@ function initEditorShell() {
     if (!res.ok) {
       if (canvasSizeStatus) {
         canvasSizeStatus.textContent = `Rejected: ${res.error}`;
+        canvasSizeStatus.dataset.tone = "error";
       }
       return;
     }
     if (canvasSizeStatus) {
       canvasSizeStatus.textContent = `Applied (${res.mode}): ${res.width}×${res.height}`;
+      canvasSizeStatus.dataset.tone = "ok";
     }
     closeCanvasSizeDialog();
   });
@@ -1512,6 +1671,7 @@ function initEditorShell() {
 
     if (exportStatus) {
       exportStatus.textContent = "Exporting…";
+      exportStatus.dataset.tone = "neutral";
     }
     const res = await exporter.export({
       presetId,
@@ -1525,6 +1685,7 @@ function initEditorShell() {
       exportStatus.textContent = res.ok
         ? `Exported (${res.mode}): ${res.rpc.params.path}`
         : `Rejected: ${res.error}`;
+      exportStatus.dataset.tone = res.ok ? "ok" : "error";
     }
   });
 
@@ -1945,6 +2106,7 @@ function initEditorShell() {
   }
   window.addEventListener("resize", syncCanvasSize);
 
+  renderer.refreshThemePalette();
   renderTools();
   renderLayers();
   renderPalette();

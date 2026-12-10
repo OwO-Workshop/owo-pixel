@@ -304,11 +304,92 @@ def _has_strict_script_src_csp(html_text: str) -> bool:
     return False
 
 
+ALLOWED_XML_NS_RE = re.compile(
+    r"""(?<=['"])http://www\.w3\.org/(?:2000/svg|1999/xlink)(?=['"])""",
+)
+
+REQUIRED_TOKEN_CSS_VARS: tuple[str, ...] = (
+    "--owo-space-1",
+    "--owo-space-2",
+    "--owo-space-3",
+    "--owo-space-4",
+    "--owo-space-5",
+    "--owo-space-6",
+    "--owo-space-8",
+    "--owo-radius-sm",
+    "--owo-radius-md",
+    "--owo-radius-lg",
+    "--owo-radius-pill",
+    "--owo-font-display",
+    "--owo-font-mono",
+    "--owo-font-sans",
+)
+
+
+def check_css_tokens(rel_path: str, css_text: str) -> list[dict[str, str]]:
+    """Verify CSS block comments are balanced and :root exposes required design tokens."""
+    violations: list[dict[str, str]] = []
+    idx = 0
+    n = len(css_text)
+    stripped_parts: list[str] = []
+    while idx < n:
+        start = css_text.find("/*", idx)
+        if start == -1:
+            stripped_parts.append(css_text[idx:])
+            break
+        stripped_parts.append(css_text[idx:start])
+        end = css_text.find("*/", start + 2)
+        if end == -1:
+            violations.append(
+                {
+                    "code": "unclosed_css_comment",
+                    "file": rel_path,
+                    "message": f"unclosed CSS block comment at offset {start}",
+                }
+            )
+            break
+        if "/*" in css_text[start + 2 : end]:
+            violations.append(
+                {
+                    "code": "swallowed_css_comment",
+                    "file": rel_path,
+                    "message": f"unclosed CSS comment swallowed subsequent '/*' before offset {end}",
+                }
+            )
+        idx = end + 2
+
+    stripped = "".join(stripped_parts)
+    root_match = re.search(r":root\s*\{([^}]*)\}", stripped, flags=re.DOTALL)
+    if not root_match:
+        violations.append(
+            {
+                "code": "missing_root_tokens",
+                "file": rel_path,
+                "message": "missing top-level :root { ... } block in tokens.css",
+            }
+        )
+        return violations
+
+    found = set(re.findall(r"(--owo-[a-z0-9-]+)\s*:", root_match.group(1)))
+    missing = [tok for tok in REQUIRED_TOKEN_CSS_VARS if tok not in found]
+    if missing:
+        violations.append(
+            {
+                "code": "missing_root_tokens",
+                "file": rel_path,
+                "message": f"missing required :root tokens: {', '.join(missing)}",
+            }
+        )
+    return violations
+
+
 def check_ui_content(rel_path: str, content: str) -> list[dict[str, str]]:
     """Check a single UI file for strict-CSP, zero-WASM, zero-CDN hygiene."""
     violations: list[dict[str, str]] = []
+    url_scan_content = ALLOWED_XML_NS_RE.sub("", content)
     for code, pat in CSP_FORBIDDEN_PATTERNS:
-        if pat.search(content):
+        target = url_scan_content if code == "external_http_url" else content
+        if pat.search(target):
             violations.append(
                 {"code": code, "file": rel_path, "message": f"forbidden pattern {code} found"}
             )
@@ -543,6 +624,10 @@ def run_tier4_fuzz(repo_root: Path) -> dict[str, Any]:
 
     errors.extend(check_ui_tree(repo_root / "ui"))
 
+    tokens_css = repo_root / "ui/tokens/tokens.css"
+    if tokens_css.is_file():
+        errors.extend(check_css_tokens("ui/tokens/tokens.css", tokens_css.read_text(encoding="utf-8")))
+
     schema_path = repo_root / ".owo-spec/schemas/v1/component-manifest.schema.json"
     manifest_path = repo_root / "share/owo/components/pixel.json"
     fuzz_passed = 0
@@ -624,6 +709,21 @@ def run_tier4_fuzz(repo_root: Path) -> dict[str, Any]:
                     "message": f"expected {expected_code}, got {sorted(codes)}",
                 }
             )
+
+    # Fuzz tokens.css unclosed comment swallowing :root
+    fuzz_total += 1
+    broken_tokens = "/* unclosed header\n:root {\n/* Surfaces */\n--owo-space-2: 8px;\n}\n"
+    broken_codes = {v["code"] for v in check_css_tokens("ui/tokens/tokens.css", broken_tokens)}
+    if "swallowed_css_comment" in broken_codes and "missing_root_tokens" in broken_codes:
+        fuzz_passed += 1
+    else:
+        errors.append(
+            {
+                "code": "fuzz_tokens_missed",
+                "field": "unclosed_tokens_comment",
+                "message": f"expected swallowed_css_comment + missing_root_tokens, got {sorted(broken_codes)}",
+            }
+        )
 
     return {
         "tier": 4,
