@@ -34,7 +34,7 @@
           <button id="zoom-in-btn" type="button" class="owo-segment pixel-icon-btn" aria-label="Zoom in" title="Zoom in (+)">
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           </button>
-          <button id="zoom-fit-btn" type="button" class="owo-segment" aria-label="Center canvas" title="Fit &amp; center canvas">Center</button>
+          <button id="zoom-fit-btn" type="button" class="owo-segment" aria-label="Center canvas" title="Center canvas">Center</button>
         </div>
         <button id="tile-wrap-toggle" type="button" class="owo-btn pixel-topbar-btn" aria-pressed="false" title="Toggle 3×3 toroidal wrap (T)">3×3 Tile</button>
       </div>
@@ -434,16 +434,16 @@
         <div class="pixel-wh-row">
           <div class="pixel-wh-field">
             <span class="pixel-wh-tag owo-mono">W</span>
-            <input id="canvas-width-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas width in pixels">
+            <input id="canvas-width-input" type="number" class="pixel-input owo-mono" min="8" max="1024" step="1" value="64" aria-label="Canvas width in pixels">
           </div>
           <span class="pixel-wh-sep owo-mono" aria-hidden="true">×</span>
           <div class="pixel-wh-field">
             <span class="pixel-wh-tag owo-mono">H</span>
-            <input id="canvas-height-input" type="number" class="pixel-input owo-mono" min="1" max="2048" step="1" value="64" aria-label="Canvas height in pixels">
+            <input id="canvas-height-input" type="number" class="pixel-input owo-mono" min="8" max="1024" step="1" value="64" aria-label="Canvas height in pixels">
           </div>
         </div>
       </div>
-      <p id="canvas-size-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Valid range: 1..2048 × 1..2048</p>
+      <p id="canvas-size-status" class="pixel-export-status pixel-status-bar owo-mono" data-tone="neutral" role="status">Valid range: 8..1024 × 8..1024</p>
     </div>
     <div class="owo-card-footer">
       <button id="canvas-size-cancel-btn" type="button" class="owo-btn">Cancel</button>
