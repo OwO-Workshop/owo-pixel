@@ -20,7 +20,12 @@ use owo_pixeld::engine::PixelEngine;
 use serde_json::{Map, Value, json};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = PathBuf::from("/Volumes/Tabletop/.tmp").join(format!(
+    let base = if std::path::Path::new("/Volumes/Tabletop/.tmp").is_dir() {
+        PathBuf::from("/Volumes/Tabletop/.tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!(
         "p40-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -133,6 +138,35 @@ fn tier1_doc_resize_keep_and_clear_with_undo_redo() {
     assert_eq!(redone["width"], 12);
     assert_eq!(redone["height"], 10);
 
+    // Undo resize again, then paint new pixel -> stale resize_redo MUST be cleared so redo cannot wipe it
+    engine
+        .dispatch_command(
+            "pixel.undo",
+            &obj(json!({ "doc_id": "doc_r1", "actor": "human" })),
+            142,
+        )
+        .expect("undo resize 2");
+    engine
+        .dispatch_command(
+            "pixel.paint_batch",
+            &obj(json!({
+                "doc_id": "doc_r1",
+                "actor": "human",
+                "edits": [{ "x": 1, "y": 1, "rgba": [10, 20, 30, 255] }]
+            })),
+            144,
+        )
+        .expect("post-undo paint");
+    let stale_redo = engine.dispatch_command(
+        "pixel.redo",
+        &obj(json!({ "doc_id": "doc_r1", "actor": "human" })),
+        146,
+    );
+    assert!(
+        stale_redo.is_err(),
+        "stale resize_redo must be cleared after new write"
+    );
+
     // Invalid dimension fails closed
     let bad = engine.dispatch_command(
         "pixel.doc_resize",
@@ -190,7 +224,12 @@ fn tier1_doc_save_and_open_roundtrip_and_path_confinement() {
         )
         .expect("doc_save");
     assert!(save_path.is_file());
-    assert!(saved["bytes"].as_u64().unwrap_or(0) > 0);
+    let disk_bytes = fs::read(&save_path).expect("read saved opix");
+    assert_eq!(saved["bytes"].as_u64(), Some(disk_bytes.len() as u64));
+    assert_eq!(
+        saved["blake3"].as_str(),
+        Some(blake3::hash(&disk_bytes).to_hex().as_str())
+    );
     assert_eq!(evs[0].kind, "doc_saved");
 
     // Open into a new doc_id and verify pixel round-trip

@@ -114,6 +114,8 @@ export class DirtyRectStreamClient {
     this.eventsDropped = 0;
     this._eventSource = null;
     this._abortController = null;
+    this._reconnectTimer = null;
+    this._reconnectAttempt = 0;
   }
 
   /** Reset sequence tracking (e.g. on reconnect or daemon restart). */
@@ -225,6 +227,28 @@ export class DirtyRectStreamClient {
     return true;
   }
 
+  _scheduleReconnect(endpoint, token) {
+    if (this._reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(8000, 500 * Math.pow(2, Math.min(this._reconnectAttempt, 4)));
+    this._reconnectAttempt += 1;
+    this._emitStatus("reconnecting");
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._abortController && this._abortController.signal.aborted) {
+        return;
+      }
+      this.resetSequence();
+      const controller = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+      this._abortController = controller;
+      this._connectFetchSse(endpoint, token, controller);
+    }, delayMs);
+    if (this._reconnectTimer && typeof this._reconnectTimer.unref === "function") {
+      this._reconnectTimer.unref();
+    }
+  }
+
   _connectFetchSse(endpoint, token, controller) {
     const fetchInit = {
       method: "GET",
@@ -241,6 +265,7 @@ export class DirtyRectStreamClient {
           this._emitStatus("error");
           return;
         }
+        this._reconnectAttempt = 0;
         this._emitStatus("live");
         const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
         if (!reader) {
@@ -266,17 +291,22 @@ export class DirtyRectStreamClient {
           }
         }
         if (!controller || !controller.signal.aborted) {
-          this._emitStatus("reconnecting");
+          this._scheduleReconnect(endpoint, token);
         }
       })
       .catch(() => {
         if (!controller || !controller.signal.aborted) {
-          this._emitStatus("reconnecting");
+          this._scheduleReconnect(endpoint, token);
         }
       });
   }
 
   disconnect() {
+    if (this._reconnectTimer !== null) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnectAttempt = 0;
     if (this._eventSource && typeof this._eventSource.close === "function") {
       this._eventSource.close();
     }

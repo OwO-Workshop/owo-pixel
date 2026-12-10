@@ -564,6 +564,7 @@ const openRes = await shell.openProjectFromPath('art/test.opix');
 assert.equal(openRes.ok, true);
 assert.equal(shell.state.docId, 'doc_opened_8');
 assert.equal(shell.renderer.canvasWidth, 16);
+shell.stream.disconnect();
 
 console.log(JSON.stringify({ ok: true, rpcCount: rpcLog.length }));
 """

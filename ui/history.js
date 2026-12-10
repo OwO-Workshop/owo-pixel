@@ -192,6 +192,8 @@ export class UnifiedHistoryStack {
       dirtyRect: spec.dirtyRect
         ? { x: spec.dirtyRect.x, y: spec.dirtyRect.y, w: spec.dirtyRect.w, h: spec.dirtyRect.h }
         : null,
+      daemonBatchCount:
+        Number.isInteger(spec.daemonBatchCount) && spec.daemonBatchCount > 0 ? spec.daemonBatchCount : 1,
       pixelDiffCount: deltasCopy.size,
       deltas: deltasCopy,
       bytes: 0,
@@ -277,9 +279,13 @@ export class UnifiedHistoryStack {
       return null;
     }
     // Collect pixel offsets touched by any later entry on the same cel so we never clobber subsequent human strokes.
+    // Refuse if a later doc_state (e.g. canvas resize) invalidated pre-resize pixel byte offsets.
     const laterTouched = new Set();
-    for (let i = index + 1; i < this.undoStack.length; i -= -1) {
+    for (let i = index + 1; i < this.undoStack.length; i += 1) {
       const later = this.undoStack[i];
+      if (later.kind === "doc_state") {
+        return null;
+      }
       if (
         later.kind === "cel_delta" &&
         later.layerId === entry.layerId &&
@@ -398,14 +404,53 @@ export function decodeStandaloneOpix(rawBytes) {
   if (!Array.isArray(parsed.layers) || parsed.layers.length === 0 || parsed.layers.length > 128) {
     return { ok: false, error: "invalid .opix layer list" };
   }
+  const layers = [];
+  for (const l of parsed.layers) {
+    if (!l || typeof l !== "object" || !Number.isInteger(l.id) || l.id < 1 || typeof l.name !== "string") {
+      return { ok: false, error: "malformed layer entry in .opix" };
+    }
+    layers.push({
+      id: l.id,
+      name: l.name.slice(0, 256) || `Layer ${l.id}`,
+      visible: l.visible !== false,
+      locked: Boolean(l.locked),
+      opacity: Number.isInteger(l.opacity) ? Math.max(0, Math.min(255, l.opacity)) : 255,
+      blendMode: typeof l.blendMode === "string" ? l.blendMode : "normal",
+    });
+  }
   if (!Array.isArray(parsed.frames) || parsed.frames.length === 0 || parsed.frames.length > 1024) {
     return { ok: false, error: "invalid .opix frame list" };
   }
+  const frames = [];
+  for (const f of parsed.frames) {
+    if (!f || typeof f !== "object" || !Number.isInteger(f.id) || f.id < 1) {
+      return { ok: false, error: "malformed frame entry in .opix" };
+    }
+    frames.push({
+      id: f.id,
+      durationMs: Number.isInteger(f.durationMs) ? Math.max(1, Math.min(60000, f.durationMs)) : 100,
+    });
+  }
   const expectedBytes = width * height * 4;
+  const MAX_DECODED_BYTES = 64 * 1024 * 1024;
+  const maxCels = Math.min(layers.length * frames.length, 4096);
   const cels = [];
   if (Array.isArray(parsed.cels)) {
+    if (parsed.cels.length > maxCels) {
+      return { ok: false, error: ".opix cel count exceeds bounded limit" };
+    }
+    if (parsed.cels.length * expectedBytes > MAX_DECODED_BYTES) {
+      return { ok: false, error: ".opix decoded cel memory exceeds 64 MiB limit" };
+    }
     for (const c of parsed.cels) {
-      if (!c || !Number.isInteger(c.layerId) || !Number.isInteger(c.frameIndex) || !Array.isArray(c.rle)) {
+      if (
+        !c ||
+        !Number.isInteger(c.layerId) ||
+        !Number.isInteger(c.frameIndex) ||
+        c.frameIndex < 0 ||
+        c.frameIndex >= frames.length ||
+        !Array.isArray(c.rle)
+      ) {
         return { ok: false, error: "malformed cel entry in .opix" };
       }
       const rgba = rleDecodeRgba(c.rle, expectedBytes);
@@ -415,15 +460,32 @@ export function decodeStandaloneOpix(rawBytes) {
       cels.push({ layerId: c.layerId, frameIndex: c.frameIndex, rgba });
     }
   }
+  const palette = Array.isArray(parsed.palette)
+    ? parsed.palette
+        .filter((c) => Array.isArray(c) && c.length === 4 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 255))
+        .slice(0, 256)
+    : [];
+  const tags = Array.isArray(parsed.tags)
+    ? parsed.tags.filter(
+        (t) =>
+          t &&
+          typeof t.name === "string" &&
+          Number.isInteger(t.from) &&
+          Number.isInteger(t.to) &&
+          t.from >= 0 &&
+          t.to >= t.from &&
+          t.to < frames.length
+      )
+    : [];
   return {
     ok: true,
     doc: {
       width,
       height,
-      palette: Array.isArray(parsed.palette) ? parsed.palette : [],
-      layers: parsed.layers,
-      frames: parsed.frames,
-      tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+      palette,
+      layers,
+      frames,
+      tags,
       cels,
     },
   };

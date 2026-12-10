@@ -15,7 +15,7 @@ use owo_pixel_io::{
     OWO_BUDDY_FRAMES_PER_POSE, OWO_BUDDY_LOGICAL_SIZE, OWO_BUDDY_MAX_COLORS_PER_FRAME,
     OWO_BUDDY_POSE_COUNT, OWO_MUX_AMBIENT_DEFAULT_FPS, OpixDecodeLimits, OpixMetadata,
     OwoBuddyOptions, OwoMuxAmbientOptions, SpriteSheetLayout, encode_document, encode_frame_png,
-    encode_owo_engine_clut, export_aseprite_spritesheet_atomic, export_gif_atomic,
+    encode_opix, encode_owo_engine_clut, export_aseprite_spritesheet_atomic, export_gif_atomic,
     export_owo_buddy_atomic, export_owo_engine_clut_atomic, export_owo_mux_ambient_atomic,
     export_png_atomic, export_spritesheet_png_atomic, load_opix, save_aseprite_atomic,
     save_opix_atomic, write_atomic,
@@ -1405,7 +1405,10 @@ impl PixelEngine {
             }
         }
 
-        let bus = self.get_doc_mut(&doc_id)?;
+        let bus = self
+            .docs
+            .get_mut(&doc_id)
+            .ok_or_else(|| DaemonError::DocumentNotFound(doc_id.clone()))?;
         if let Some(want_id) = target_batch_id {
             if is_redo {
                 return Err(DaemonError::InvalidParams(
@@ -1427,8 +1430,8 @@ impl PixelEngine {
         let width = bus.doc().size().width();
         let height = bus.doc().size().height();
         let revision = bus.revision();
-        let undo_len = bus.undo_len();
-        let redo_len = bus.redo_len();
+        let undo_len = bus.undo_len() + self.resize_undo.get(&doc_id).map_or(0, Vec::len);
+        let redo_len = bus.redo_len() + self.resize_redo.get(&doc_id).map_or(0, Vec::len);
         let label = if is_redo { "redo" } else { "undo" };
         let notif = self.build_event_notif(&doc_id, &ev, None, None, Some(label.into()));
 
@@ -1570,9 +1573,9 @@ impl PixelEngine {
         let (bytes, blake3_hex, revision) = {
             let bus = self.get_doc(&doc_id)?;
             let doc = bus.doc();
-            let encoded = encode_document(doc)?;
+            let encoded = encode_opix(doc, &OpixMetadata::default())?;
             let digest = blake3::hash(&encoded).to_hex().to_string();
-            save_opix_atomic(&target, doc, &OpixMetadata::default(), Some(&confined_root))?;
+            write_atomic(&target, &encoded, Some(&confined_root))?;
             (encoded.len(), digest, bus.revision())
         };
 
@@ -1620,11 +1623,12 @@ impl PixelEngine {
         let raw_path = req_str(args, "path")?;
         let (confined_root, resolved) =
             resolve_workspace_path(&self.allowed_roots, Path::new(raw_path))?;
-        let project = load_opix(
-            &resolved,
-            &OpixDecodeLimits::default(),
-            Some(&confined_root),
-        )?;
+        let doc_limits = self.config.document_limits()?;
+        let decode_limits = OpixDecodeLimits {
+            document: doc_limits,
+            ..OpixDecodeLimits::default()
+        };
+        let project = load_opix(&resolved, &decode_limits, Some(&confined_root))?;
         let hist_limits = self.config.history_limits()?;
 
         let doc_id = match args.get("doc_id").and_then(Value::as_str) {
@@ -1637,12 +1641,18 @@ impl PixelEngine {
                 }
                 id.to_owned()
             }
-            None => {
+            None => loop {
                 let seq = self.next_doc_seq;
                 self.next_doc_seq = self.next_doc_seq.saturating_add(1);
-                format!("doc_{seq}")
-            }
+                let candidate = format!("doc_{seq}");
+                if !self.docs.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
         };
+        self.selections.remove(&doc_id);
+        self.resize_undo.remove(&doc_id);
+        self.resize_redo.remove(&doc_id);
 
         let doc = project.document;
         let width = doc.size().width();
@@ -1654,6 +1664,7 @@ impl PixelEngine {
             .root_layers()
             .iter()
             .filter_map(|id| doc.layer(*id))
+            .filter(|layer| layer.kind() == LayerKind::Image)
             .map(|layer| {
                 json!({
                     "id": layer.id().0,
@@ -2752,6 +2763,8 @@ impl PixelEngine {
     }
 
     fn get_doc_mut(&mut self, doc_id: &str) -> Result<&mut CommandBus, DaemonError> {
+        // Any mutating command invalidates pending resize redo snapshots for this doc.
+        self.resize_redo.remove(doc_id);
         self.docs
             .get_mut(doc_id)
             .ok_or_else(|| DaemonError::DocumentNotFound(doc_id.to_owned()))

@@ -3,6 +3,8 @@
 // collapsible live action feed, Instant Human Takeover Lock (fail-closed),
 // and single-keystroke Cmd+Z / Ctrl+Z atomic ActorId::Agent BatchId undo.
 
+import { unionDirtyRects } from "./history.js";
+
 export const MAX_FEED_ENTRIES = 200;
 export const MAX_PULSE_ENTRIES = 32;
 export const MAX_AGENT_UNDO_BATCHES = 128;
@@ -42,6 +44,55 @@ export function tileDirtyRect(rect, maxDim = MAX_READ_REGION_DIM) {
     }
   }
   return tiles;
+}
+
+/**
+ * Fetch an arbitrary rectangular pixel region from owo-pixeld by chunking into <=64x64 pixel.read_region RPCs.
+ * Shared by LiveAgentController hydration and .opix document open.
+ */
+export async function fetchRegionRgba(caller, opts) {
+  const { docId, layerId, frameId, rect, resolvePaletteColor } = opts;
+  const tiles = tileDirtyRect(rect, MAX_READ_REGION_DIM);
+  if (tiles.length === 0) {
+    return { ok: false, error: "empty_dirty_rect" };
+  }
+  const rgba = new Uint8ClampedArray(rect.w * rect.h * 4);
+  for (const tile of tiles) {
+    const params = {
+      doc_id: docId,
+      x: tile.x,
+      y: tile.y,
+      w: tile.w,
+      h: tile.h,
+      ...(Number.isInteger(layerId) ? { layer_id: layerId } : {}),
+      ...(Number.isInteger(frameId) ? { frame_id: frameId } : {}),
+    };
+    const rawResp = await caller("/api/pixel/rpc", { method: "pixel.read_region", params });
+    const payload = rawResp?.output || rawResp?.result || rawResp;
+    const pixels = payload?.pixels;
+    if (!Array.isArray(pixels) || pixels.length < tile.w * tile.h) {
+      throw new Error("pixel.read_region returned truncated pixel array");
+    }
+    for (let py = 0; py < tile.h; py += 1) {
+      for (let px = 0; px < tile.w; px += 1) {
+        const pVal = pixels[py * tile.w + px];
+        let color;
+        if (Array.isArray(pVal) && pVal.length >= 4) {
+          color = pVal;
+        } else if (Number.isInteger(pVal) && typeof resolvePaletteColor === "function") {
+          color = resolvePaletteColor(pVal) || [0, 0, 0, 0];
+        } else {
+          color = [0, 0, 0, 0];
+        }
+        const dstOff = ((tile.offsetY + py) * rect.w + (tile.offsetX + px)) * 4;
+        rgba[dstOff] = color[0] & 255;
+        rgba[dstOff + 1] = color[1] & 255;
+        rgba[dstOff + 2] = color[2] & 255;
+        rgba[dstOff + 3] = color[3] & 255;
+      }
+    }
+  }
+  return { ok: true, rgba, tiles: tiles.length };
 }
 
 const DEFAULT_AGENT_COLOR_HEX = "#C8A86B";
@@ -328,7 +379,16 @@ export class LiveAgentController {
         frameId: ev.frame_id ?? null,
         pixelDiffCountHint: ev.pixel_diff_count,
       });
-    } else if (!hasRgba && dirtyRect && dirtyRect.w > 0 && dirtyRect.h > 0 && this._resolveTransport()) {
+    } else if (
+      isAgent &&
+      !hasRgba &&
+      ev.kind !== "undone" &&
+      ev.kind !== "redone" &&
+      dirtyRect &&
+      dirtyRect.w > 0 &&
+      dirtyRect.h > 0 &&
+      this._resolveTransport()
+    ) {
       pixelDiffCount =
         Number.isInteger(ev.pixel_diff_count) && ev.pixel_diff_count >= 0
           ? ev.pixel_diff_count
@@ -415,47 +475,18 @@ export class LiveAgentController {
     if (!caller) {
       return { ok: false, error: "no_daemon_transport" };
     }
-    const tiles = tileDirtyRect(dirtyRect, MAX_READ_REGION_DIM);
-    if (tiles.length === 0) {
-      return { ok: false, error: "empty_dirty_rect" };
-    }
-    const assembled = new Uint8ClampedArray(dirtyRect.w * dirtyRect.h * 4);
+    const startWidth = this.renderer ? this.renderer.canvasWidth : null;
+    const startHeight = this.renderer ? this.renderer.canvasHeight : null;
+
+    let fetched;
     try {
-      for (const tile of tiles) {
-        const params = {
-          doc_id: docId,
-          x: tile.x,
-          y: tile.y,
-          w: tile.w,
-          h: tile.h,
-          ...(Number.isInteger(ev.layer_id) ? { layer_id: ev.layer_id } : {}),
-          ...(Number.isInteger(ev.frame_id) ? { frame_id: ev.frame_id } : {}),
-        };
-        const rawResp = await caller("/api/pixel/rpc", { method: "pixel.read_region", params });
-        const payload = rawResp?.output || rawResp?.result || rawResp;
-        const pixels = payload?.pixels;
-        if (!Array.isArray(pixels) || pixels.length < tile.w * tile.h) {
-          throw new Error("pixel.read_region returned truncated pixel array");
-        }
-        for (let py = 0; py < tile.h; py += 1) {
-          for (let px = 0; px < tile.w; px += 1) {
-            const pVal = pixels[py * tile.w + px];
-            let rgba;
-            if (Array.isArray(pVal) && pVal.length >= 4) {
-              rgba = pVal;
-            } else if (Number.isInteger(pVal) && this.onResolvePaletteColor) {
-              rgba = this.onResolvePaletteColor(pVal) || [0, 0, 0, 0];
-            } else {
-              rgba = [0, 0, 0, 0];
-            }
-            const dstOff = ((tile.offsetY + py) * dirtyRect.w + (tile.offsetX + px)) * 4;
-            assembled[dstOff] = rgba[0] & 255;
-            assembled[dstOff + 1] = rgba[1] & 255;
-            assembled[dstOff + 2] = rgba[2] & 255;
-            assembled[dstOff + 3] = rgba[3] & 255;
-          }
-        }
-      }
+      fetched = await fetchRegionRgba(caller, {
+        docId,
+        layerId: ev.layer_id,
+        frameId: ev.frame_id,
+        rect: dirtyRect,
+        resolvePaletteColor: this.onResolvePaletteColor,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (this.onRpcError) {
@@ -463,9 +494,20 @@ export class LiveAgentController {
       }
       return { ok: false, mode: "daemon_error", error: msg };
     }
+    if (!fetched.ok) {
+      return fetched;
+    }
+
+    // Abort stale hydration if document switched or canvas was resized while RPCs were in flight.
+    if (
+      (this.docId && this.docId !== docId) ||
+      (this.renderer && (this.renderer.canvasWidth !== startWidth || this.renderer.canvasHeight !== startHeight))
+    ) {
+      return { ok: false, error: "stale_hydration_discarded" };
+    }
 
     const actor = typeof ev.actor === "string" ? ev.actor : "unknown";
-    const patched = this._applyPatchWithDelta(dirtyRect, assembled, {
+    const patched = this._applyPatchWithDelta(dirtyRect, fetched.rgba, {
       actor,
       isAgent: isAgentActor(actor),
       batchId: Number.isInteger(ev.batch_id) ? ev.batch_id : null,
@@ -475,7 +517,7 @@ export class LiveAgentController {
       pixelDiffCountHint: ev.pixel_diff_count,
     });
     this._notifyChange();
-    return { ok: true, patched, tiles: tiles.length, rgba: assembled };
+    return { ok: true, patched, tiles: fetched.tiles, rgba: fetched.rgba };
   }
 
   _applyPatchWithDelta(dirtyRect, rgba, meta) {
@@ -757,13 +799,20 @@ export class LiveAgentController {
     };
   }
 
-  _canExtendTopAgentBatch(batchId, actor) {
+  _canExtendTopAgentBatch(batchId, actor, layerId = null, frameIndex = 0) {
     const top = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
-    return Boolean(top && !top.undone && top.batchId === batchId && top.actor === actor);
+    return Boolean(
+      top &&
+        !top.undone &&
+        top.batchId === batchId &&
+        top.actor === actor &&
+        top.layerId === (Number.isInteger(layerId) ? layerId : null) &&
+        top.frameIndex === (Number.isInteger(frameIndex) ? frameIndex : 0)
+    );
   }
 
   _recordOrExtendAgentBatch(batchId, actor, label, dirtyRect, pixelDiffCount, deltas, layerId, frameIndex) {
-    if (this._canExtendTopAgentBatch(batchId, actor)) {
+    if (this._canExtendTopAgentBatch(batchId, actor, layerId, frameIndex)) {
       const existing = this.undoStack[this.undoStack.length - 1];
       const oldBytes = existing.bytes || 0;
       for (const [off, pair] of deltas) {
@@ -778,7 +827,7 @@ export class LiveAgentController {
         }
       }
       existing.pixelDiffCount += pixelDiffCount;
-      existing.dirtyRect = _unionRects(existing.dirtyRect, dirtyRect);
+      existing.dirtyRect = unionDirtyRects(existing.dirtyRect, dirtyRect);
       existing.bytes = 128 + existing.deltas.size * 32;
       this._undoBytes += existing.bytes - oldBytes;
       this._enforceUndoBounds();
@@ -888,14 +937,4 @@ export class LiveAgentController {
       this.onChange();
     }
   }
-}
-
-function _unionRects(a, b) {
-  if (!a) return { x: b.x, y: b.y, w: b.w, h: b.h };
-  if (!b) return a;
-  const x0 = Math.min(a.x, b.x);
-  const y0 = Math.min(a.y, b.y);
-  const x1 = Math.max(a.x + a.w, b.x + b.w);
-  const y1 = Math.max(a.y + a.h, b.y + b.h);
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
