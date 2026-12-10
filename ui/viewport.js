@@ -300,6 +300,7 @@ export class Canvas2DRenderer {
     this.agentOverlay = null;
     this.selectionMask = null;
     this.selectionPreview = null;
+    this.toolPreview = null;
     this.mirrorMode = "none";
     this.pendingDirtyCount = 0;
     this.themePalette = opts.themePalette || readDocumentStagePalette();
@@ -399,6 +400,7 @@ export class Canvas2DRenderer {
     this.canvasWidth = check.width;
     this.canvasHeight = check.height;
     this.onionOverlays = [];
+    this.toolPreview = null;
     this.pendingDirtyCount = 0;
     this._stagingCanvas = null;
     this._stagingCtx = null;
@@ -456,6 +458,19 @@ export class Canvas2DRenderer {
 
   setSelectionPreview(preview) {
     this.selectionPreview = preview && typeof preview === "object" ? preview : null;
+  }
+
+  /** Set non-destructive live tool preview overlay ({ pixels: [{ x, y, rgba }] }) without mutating framebuffer. */
+  setToolPreview(preview) {
+    if (!preview || typeof preview !== "object" || !Array.isArray(preview.pixels) || preview.pixels.length === 0) {
+      this.toolPreview = null;
+      return;
+    }
+    this.toolPreview = { pixels: preview.pixels };
+  }
+
+  clearToolPreview() {
+    this.toolPreview = null;
   }
 
   /** Set optional onion-skin ghost overlays ([{ rgba, alpha, role }]) drawn beneath active pixels. */
@@ -589,6 +604,9 @@ export class Canvas2DRenderer {
         this._drawOnionOverlays(ctx, tile.x, tile.y);
       }
       this._drawFramebufferTile(ctx, tile.x, tile.y, drawW, drawH);
+      if (this.toolPreview) {
+        this._drawToolPreviewTile(ctx, tile.x, tile.y);
+      }
       ctx.restore();
     }
 
@@ -765,6 +783,28 @@ export class Canvas2DRenderer {
         ctx.fillStyle = `rgba(${fb[off]},${fb[off + 1]},${fb[off + 2]},${(a / 255).toFixed(3)})`;
         ctx.fillRect(originX + x * z, originY + y * z, z, z);
       }
+    }
+  }
+
+  _drawToolPreviewTile(ctx, originX, originY) {
+    const preview = this.toolPreview;
+    if (!preview || !Array.isArray(preview.pixels) || preview.pixels.length === 0) {
+      return;
+    }
+    const z = this.zoom;
+    for (const item of preview.pixels) {
+      if (!item || !Number.isInteger(item.x) || !Number.isInteger(item.y) || !Array.isArray(item.rgba)) {
+        continue;
+      }
+      if (item.x < 0 || item.y < 0 || item.x >= this.canvasWidth || item.y >= this.canvasHeight) {
+        continue;
+      }
+      const a = item.rgba[3] & 255;
+      if (a === 0) {
+        continue;
+      }
+      ctx.fillStyle = `rgba(${item.rgba[0] & 255},${item.rgba[1] & 255},${item.rgba[2] & 255},${(a / 255).toFixed(3)})`;
+      ctx.fillRect(originX + item.x * z, originY + item.y * z, z, z);
     }
   }
 

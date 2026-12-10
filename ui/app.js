@@ -19,11 +19,17 @@ import {
   SelectionMask,
   expandMirrorPoints,
   floodFillCoords,
+  normalizeBrushSize,
   normalizeDitherMode,
+  normalizeFillConnectivity,
   normalizeMirrorMode,
+  normalizeShapeMode,
+  pixelPerfectStroke,
+  rasterizeEllipse,
   rasterizeLine,
   rasterizeRect,
   sampleDitherColor,
+  stampBrush,
 } from "./selection.js";
 
 const TOOLS = Object.freeze([
@@ -32,6 +38,7 @@ const TOOLS = Object.freeze([
   { id: "fill", label: "Fill", key: "G" },
   { id: "line", label: "Line", key: "L" },
   { id: "rect", label: "Rect", key: "R" },
+  { id: "ellipse", label: "Ellipse", key: "C" },
   { id: "eyedropper", label: "Picker", key: "I" },
   { id: "select", label: "Select", key: "M" },
   { id: "lasso", label: "Lasso", key: "O" },
@@ -47,6 +54,7 @@ const SVG_ICONS = Object.freeze({
   fill: [["path", { d: "M3 8.5L7.8 3.7l4.5 4.5-4.8 4.8L3 8.5z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linejoin": "round" }], ["path", { d: "M6.2 2.3l1.6 1.6M13.2 10.2c.8 1 .8 2.2 0 2.8-.8.6-1.9 0-1.9-1.1 0-.7.5-1.3 1-1.7l.9 0z", fill: "currentColor" }]],
   line: [["path", { d: "M3 13L13 3", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round" }], ["circle", { cx: "3.2", cy: "12.8", r: "1.4", fill: "currentColor" }], ["circle", { cx: "12.8", cy: "3.2", r: "1.4", fill: "currentColor" }]],
   rect: [["rect", { x: "2.8", y: "3.5", width: "10.4", height: "9", rx: "1", fill: "none", stroke: "currentColor", "stroke-width": "1.5" }]],
+  ellipse: [["ellipse", { cx: "8", cy: "8", rx: "5.2", ry: "4.4", fill: "none", stroke: "currentColor", "stroke-width": "1.5" }]],
   eyedropper: [["path", { d: "M10.2 3.2l2.6 2.6M9.4 4.4l2.2 2.2-5.4 5.4-2.5.7.7-2.5 5-5.8z", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-linecap": "round", "stroke-linejoin": "round" }]],
   select: [["rect", { x: "2.8", y: "3.2", width: "10.4", height: "9.6", rx: "0.8", fill: "none", stroke: "currentColor", "stroke-width": "1.4", "stroke-dasharray": "2.4 2" }]],
   lasso: [["path", { d: "M8 3.2c3.2 0 5.4 1.8 5.4 4.1 0 2.2-2.2 4-5.4 4-3.2 0-5.4-1.8-5.4-4 0-2.3 2.2-4.1 5.4-4.1z", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }], ["path", { d: "M6.5 11.2c-.8.9-.6 2.1.5 2.4 1 .3 1.9-.3 1.7-1.2", fill: "none", stroke: "currentColor", "stroke-width": "1.3", "stroke-linecap": "round" }]],
@@ -125,6 +133,12 @@ function initEditorShell() {
     lastCanvasPt: null,
     dragOrigin: null,
     lassoPoints: [],
+    strokePoints: [],
+    strokeBaseRgba: null,
+    brushSize: 1,
+    pixelPerfect: false,
+    shapeMode: "outline",
+    fillConnectivity: 4,
     mirrorMode: "none",
     ditherMode: "none",
     wandContiguous: true,
@@ -184,10 +198,22 @@ function initEditorShell() {
       return false;
     }
     const off = (y * renderer.canvasWidth + x) * 4;
-    cel.rgba[off] = rgba[0] & 255;
-    cel.rgba[off + 1] = rgba[1] & 255;
-    cel.rgba[off + 2] = rgba[2] & 255;
-    cel.rgba[off + 3] = rgba[3] & 255;
+    const r = rgba[0] & 255;
+    const g = rgba[1] & 255;
+    const b = rgba[2] & 255;
+    const a = rgba[3] & 255;
+    if (
+      cel.rgba[off] === r &&
+      cel.rgba[off + 1] === g &&
+      cel.rgba[off + 2] === b &&
+      cel.rgba[off + 3] === a
+    ) {
+      return false;
+    }
+    cel.rgba[off] = r;
+    cel.rgba[off + 1] = g;
+    cel.rgba[off + 2] = b;
+    cel.rgba[off + 3] = a;
     return true;
   }
 
@@ -230,6 +256,12 @@ function initEditorShell() {
   const paletteAddBtn = document.getElementById("palette-add-btn");
   const paletteEditBtn = document.getElementById("palette-edit-btn");
   const paletteRemoveBtn = document.getElementById("palette-remove-btn");
+
+  // Tool options controls
+  const brushSizeInput = document.getElementById("brush-size-input");
+  const pixelPerfectToggle = document.getElementById("pixel-perfect-toggle");
+  const shapeModeSelect = document.getElementById("shape-mode-select");
+  const fillConnectivitySelect = document.getElementById("fill-connectivity-select");
 
   // Selection, Symmetry & Bayer Dither controls
   const symmetrySelect = document.getElementById("symmetry-select");
@@ -355,6 +387,10 @@ function initEditorShell() {
       wandContiguousToggle.textContent = state.wandContiguous ? "Wand: Contig" : "Wand: Global";
       wandContiguousToggle.setAttribute("aria-pressed", String(state.wandContiguous));
       wandContiguousToggle.classList.toggle("pixel-btn-active", state.wandContiguous);
+    }
+    if (pixelPerfectToggle) {
+      pixelPerfectToggle.setAttribute("aria-pressed", String(state.pixelPerfect));
+      pixelPerfectToggle.classList.toggle("pixel-btn-active", state.pixelPerfect);
     }
   }
 
@@ -1219,6 +1255,7 @@ function initEditorShell() {
     selection.resize(check.width, check.height);
     renderer.setSelectionMask(selection);
     renderer.setSelectionPreview(null);
+    renderer.clearToolPreview();
     procgen.setDimensions(check.width, check.height);
     exporter.setDimensions(check.width, check.height);
     liveAgent.clearUndoHistory();
@@ -1695,6 +1732,28 @@ function initEditorShell() {
     }
   });
 
+  // Tool options controls
+  if (brushSizeInput instanceof HTMLInputElement) {
+    brushSizeInput.addEventListener("change", () => {
+      state.brushSize = normalizeBrushSize(brushSizeInput.value);
+      brushSizeInput.value = String(state.brushSize);
+    });
+  }
+  pixelPerfectToggle?.addEventListener("click", () => {
+    state.pixelPerfect = !state.pixelPerfect;
+    updateViewportHud();
+  });
+  if (shapeModeSelect instanceof HTMLSelectElement) {
+    shapeModeSelect.addEventListener("change", () => {
+      state.shapeMode = normalizeShapeMode(shapeModeSelect.value);
+    });
+  }
+  if (fillConnectivitySelect instanceof HTMLSelectElement) {
+    fillConnectivitySelect.addEventListener("change", () => {
+      state.fillConnectivity = normalizeFillConnectivity(fillConnectivitySelect.value);
+    });
+  }
+
   // Symmetry, Bayer Dither & Selection controls
   if (symmetrySelect instanceof HTMLSelectElement) {
     symmetrySelect.addEventListener("change", () => {
@@ -1744,29 +1803,76 @@ function initEditorShell() {
   function plotToolPixel(x, y, options = {}) {
     const isEraser = Boolean(options.isEraser);
     const useSecondary = Boolean(options.useSecondary);
+    const brushSize = normalizeBrushSize(options.brushSize ?? 1);
     const primary = useSecondary ? palette.secondaryColor() : palette.primaryColor();
     const secondary = useSecondary ? palette.primaryColor() : palette.secondaryColor();
-    const pts = expandMirrorPoints(
-      x,
-      y,
-      renderer.canvasWidth,
-      renderer.canvasHeight,
-      state.mirrorMode,
-      renderer.tileWrap
-    );
+    const footprint = stampBrush(x, y, brushSize);
     let wrote = 0;
-    for (const [px, py] of pts) {
-      if (selection.hasSelection() && !selection.contains(px, py)) {
-        continue;
-      }
-      const color = isEraser
-        ? [0, 0, 0, 0]
-        : sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
-      if (writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color)) {
-        wrote += 1;
+    for (const [bx, by] of footprint) {
+      const pts = expandMirrorPoints(
+        bx,
+        by,
+        renderer.canvasWidth,
+        renderer.canvasHeight,
+        state.mirrorMode,
+        renderer.tileWrap
+      );
+      for (const [px, py] of pts) {
+        if (selection.hasSelection() && !selection.contains(px, py)) {
+          continue;
+        }
+        const color = isEraser
+          ? [0, 0, 0, 0]
+          : sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
+        if (writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, px, py, color)) {
+          wrote += 1;
+        }
       }
     }
     return wrote;
+  }
+
+  function rasterizeShapeTool(tool, x0, y0, x1, y1) {
+    if (tool === "line") {
+      return rasterizeLine(x0, y0, x1, y1);
+    }
+    if (tool === "rect") {
+      return rasterizeRect(x0, y0, x1, y1, state.shapeMode);
+    }
+    if (tool === "ellipse") {
+      return rasterizeEllipse(x0, y0, x1, y1, state.shapeMode);
+    }
+    return [];
+  }
+
+  function buildToolPreview(rawPts, useSecondary = false) {
+    const primary = useSecondary ? palette.secondaryColor() : palette.primaryColor();
+    const secondary = useSecondary ? palette.primaryColor() : palette.secondaryColor();
+    const seen = new Set();
+    const pixels = [];
+    for (const [rx, ry] of rawPts) {
+      const expanded = expandMirrorPoints(
+        rx,
+        ry,
+        renderer.canvasWidth,
+        renderer.canvasHeight,
+        state.mirrorMode,
+        renderer.tileWrap
+      );
+      for (const [px, py] of expanded) {
+        if (selection.hasSelection() && !selection.contains(px, py)) {
+          continue;
+        }
+        const key = py * renderer.canvasWidth + px;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        const rgba = sampleDitherColor(px, py, state.ditherMode, primary, secondary, 128);
+        pixels.push({ x: px, y: py, rgba });
+      }
+    }
+    return { pixels };
   }
 
   function applyPointerToolAt(pt, useSecondary = false, phase = "down") {
@@ -1782,14 +1888,47 @@ function initEditorShell() {
       }
       const isEraser = state.activeTool === "eraser";
       const prev = phase === "move" ? state.lastCanvasPt : null;
-      const canInterpolate =
-        prev &&
-        Math.abs(pt.x - prev.x) <= Math.max(1, renderer.canvasWidth >> 1) &&
-        Math.abs(pt.y - prev.y) <= Math.max(1, renderer.canvasHeight >> 1);
-      const pts = canInterpolate ? rasterizeLine(prev.x, prev.y, pt.x, pt.y) : [[pt.x, pt.y]];
+      if (phase === "move" && prev && prev.x === pt.x && prev.y === pt.y) {
+        return;
+      }
       let wrote = 0;
-      for (const [px, py] of pts) {
-        wrote += plotToolPixel(px, py, { isEraser, useSecondary });
+      if (state.pixelPerfect) {
+        const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
+        if (!cel) {
+          return;
+        }
+        if (phase === "down" || !state.strokeBaseRgba) {
+          state.strokeBaseRgba = new Uint8ClampedArray(cel.rgba);
+          state.strokePoints = [[pt.x, pt.y]];
+        } else {
+          state.strokePoints.push([pt.x, pt.y]);
+        }
+        const prevSnapshot = new Uint8ClampedArray(cel.rgba);
+        cel.rgba.set(state.strokeBaseRgba);
+        const filtered = pixelPerfectStroke(state.strokePoints);
+        for (const [px, py] of filtered) {
+          plotToolPixel(px, py, { isEraser, useSecondary, brushSize: state.brushSize });
+        }
+        for (let i = 0; i < cel.rgba.length; i += 4) {
+          if (
+            cel.rgba[i] !== prevSnapshot[i] ||
+            cel.rgba[i + 1] !== prevSnapshot[i + 1] ||
+            cel.rgba[i + 2] !== prevSnapshot[i + 2] ||
+            cel.rgba[i + 3] !== prevSnapshot[i + 3]
+          ) {
+            wrote += 1;
+          }
+        }
+      } else {
+        const canInterpolate =
+          prev &&
+          Math.abs(pt.x - prev.x) <= Math.max(1, renderer.canvasWidth >> 1) &&
+          Math.abs(pt.y - prev.y) <= Math.max(1, renderer.canvasHeight >> 1);
+        const pts = canInterpolate ? rasterizeLine(prev.x, prev.y, pt.x, pt.y) : [[pt.x, pt.y]];
+        for (let i = canInterpolate ? 1 : 0; i < pts.length; i += 1) {
+          const [px, py] = pts[i];
+          wrote += plotToolPixel(px, py, { isEraser, useSecondary, brushSize: state.brushSize });
+        }
       }
       state.lastCanvasPt = { x: pt.x, y: pt.y };
       if (wrote > 0) {
@@ -1811,6 +1950,7 @@ function initEditorShell() {
         return;
       }
       const coords = floodFillCoords(cel.rgba, renderer.canvasWidth, renderer.canvasHeight, pt.x, pt.y, {
+        connectivity: state.fillConnectivity,
         tolerance: state.wandTolerance,
         wrap: renderer.tileWrap,
         selection,
@@ -1824,29 +1964,38 @@ function initEditorShell() {
         compositeActiveFrameToCanvas();
         updateViewportHud();
       }
-    } else if (state.activeTool === "line" || state.activeTool === "rect") {
+    } else if (state.activeTool === "line" || state.activeTool === "rect" || state.activeTool === "ellipse") {
       if (!checkActiveLayerWritable(`draw ${state.activeTool}`).ok) {
         state.dragOrigin = null;
+        renderer.clearToolPreview();
+        renderer.scheduleRender();
         return;
       }
       const dx = renderer.tileWrap && Number.isInteger(pt.rawX) ? pt.rawX : pt.x;
       const dy = renderer.tileWrap && Number.isInteger(pt.rawY) ? pt.rawY : pt.y;
       if (phase === "down") {
         state.dragOrigin = { x: dx, y: dy };
+        const pts = rasterizeShapeTool(state.activeTool, dx, dy, dx, dy);
+        renderer.setToolPreview(buildToolPreview(pts, useSecondary));
+        renderer.scheduleRender();
+      } else if (phase === "move" && state.dragOrigin) {
+        const pts = rasterizeShapeTool(state.activeTool, state.dragOrigin.x, state.dragOrigin.y, dx, dy);
+        renderer.setToolPreview(buildToolPreview(pts, useSecondary));
+        renderer.scheduleRender();
       } else if (phase === "up" && state.dragOrigin) {
-        const pts =
-          state.activeTool === "line"
-            ? rasterizeLine(state.dragOrigin.x, state.dragOrigin.y, dx, dy)
-            : rasterizeRect(state.dragOrigin.x, state.dragOrigin.y, dx, dy);
+        const pts = rasterizeShapeTool(state.activeTool, state.dragOrigin.x, state.dragOrigin.y, dx, dy);
         let wrote = 0;
         for (const [px, py] of pts) {
           wrote += plotToolPixel(px, py, { isEraser: false, useSecondary });
         }
         state.dragOrigin = null;
+        renderer.clearToolPreview();
         if (wrote > 0) {
           state.revision += 1;
           compositeActiveFrameToCanvas();
           updateViewportHud();
+        } else {
+          renderer.scheduleRender();
         }
       }
     } else if (state.activeTool === "select") {
@@ -1924,7 +2073,15 @@ function initEditorShell() {
   }
 
   function endPointerGesture(ev) {
-    if (state.drawing && ev && (state.activeTool === "select" || state.activeTool === "lasso" || state.activeTool === "line" || state.activeTool === "rect")) {
+    if (
+      state.drawing &&
+      ev &&
+      (state.activeTool === "select" ||
+        state.activeTool === "lasso" ||
+        state.activeTool === "line" ||
+        state.activeTool === "rect" ||
+        state.activeTool === "ellipse")
+    ) {
       const pt = canvasPointFromEvent(ev);
       if (pt.inBounds) {
         applyPointerToolAt(pt, state.drawingSecondary, "up");
@@ -1936,9 +2093,10 @@ function initEditorShell() {
         const clampedY = Math.max(0, Math.min(renderer.canvasHeight - 1, pt.rawY));
         applyPointerToolAt({ x: clampedX, y: clampedY, rawX: clampedX, rawY: clampedY, inBounds: true }, state.drawingSecondary, "up");
       }
-      renderer.setSelectionPreview(null);
-      renderer.scheduleRender();
     }
+    renderer.setSelectionPreview(null);
+    renderer.clearToolPreview();
+    renderer.scheduleRender();
     state.drawing = false;
     state.drawingSecondary = false;
     state.panning = false;
@@ -1946,6 +2104,8 @@ function initEditorShell() {
     state.lastCanvasPt = null;
     state.dragOrigin = null;
     state.lassoPoints = [];
+    state.strokePoints = [];
+    state.strokeBaseRgba = null;
   }
 
   // Instant Human Takeover Lock release, atomic Cmd+Z undo button & collapsible live feed
@@ -2076,6 +2236,7 @@ function initEditorShell() {
     }
     if (ev.key === "Escape") {
       ev.preventDefault();
+      endPointerGesture(null);
       void liveAgent.engageTakeover("escape_key");
       return;
     }

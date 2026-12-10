@@ -4,10 +4,13 @@
 
 export const MAX_CANVAS_DIM = 2048;
 export const MAX_LASSO_VERTICES = 4096;
+export const MAX_BRUSH_SIZE = 16;
 const MAX_TOOL_SPAN = MAX_CANVAS_DIM * 4;
 
 export const MIRROR_MODES = Object.freeze(["none", "x", "y", "quad"]);
 export const DITHER_MODES = Object.freeze(["none", "bayer2x2", "bayer4x4", "bayer8x8"]);
+export const SHAPE_MODES = Object.freeze(["outline", "filled"]);
+export const FILL_CONNECTIVITIES = Object.freeze([4, 8]);
 
 export const BAYER_2X2 = Object.freeze([
   Object.freeze([0, 2]),
@@ -49,6 +52,25 @@ export function normalizeMirrorMode(raw) {
 /** Normalize DitherMode fail-closed to "none" | "bayer2x2" | "bayer4x4" | "bayer8x8". */
 export function normalizeDitherMode(raw) {
   return DITHER_MODES.includes(raw) ? raw : "none";
+}
+
+/** Normalize brush diameter fail-closed to an integer in 1..=MAX_BRUSH_SIZE. */
+export function normalizeBrushSize(raw) {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) {
+    return 1;
+  }
+  return Math.max(1, Math.min(MAX_BRUSH_SIZE, Math.trunc(n)));
+}
+
+/** Normalize shape fill mode fail-closed to "outline" | "filled". */
+export function normalizeShapeMode(raw) {
+  return raw === "filled" ? "filled" : "outline";
+}
+
+/** Normalize flood-fill connectivity fail-closed to 4 | 8. */
+export function normalizeFillConnectivity(raw) {
+  return Number(raw) === 8 ? 8 : 4;
 }
 
 /** Deterministic integer Bayer threshold matching owo_pixel_core::tools::BayerMatrix. */
@@ -163,17 +185,105 @@ export function rasterizeLine(x0, y0, x1, y1) {
   return out;
 }
 
-/** Pure-integer rectangle outline rasterizer bounded by MAX_TOOL_SPAN. */
-export function rasterizeRect(x0, y0, x1, y1) {
+export const bresenhamLine = rasterizeLine;
+
+function isLCorner(a, b, c) {
+  const abX = Math.abs(b[0] - a[0]);
+  const abY = Math.abs(b[1] - a[1]);
+  const bcX = Math.abs(c[0] - b[0]);
+  const bcY = Math.abs(c[1] - b[1]);
+  const acX = Math.abs(c[0] - a[0]);
+  const acY = Math.abs(c[1] - a[1]);
+  return abX + abY === 1 && bcX + bcY === 1 && acX === 1 && acY === 1;
+}
+
+/** Expand a polyline via Bresenham interpolation and remove Aseprite pixel-perfect L-corners. */
+export function pixelPerfectStroke(points) {
+  if (!Array.isArray(points) || points.length === 0) {
+    return [];
+  }
+  const normalized = [];
+  for (const pt of points) {
+    const px = Array.isArray(pt) ? pt[0] : pt?.x;
+    const py = Array.isArray(pt) ? pt[1] : pt?.y;
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      continue;
+    }
+    normalized.push([Math.trunc(px), Math.trunc(py)]);
+  }
+  if (normalized.length === 0) {
+    return [];
+  }
+
+  const dense = [normalized[0]];
+  for (let i = 1; i < normalized.length; i += 1) {
+    const seg = rasterizeLine(normalized[i - 1][0], normalized[i - 1][1], normalized[i][0], normalized[i][1]);
+    for (const pt of seg) {
+      const last = dense[dense.length - 1];
+      if (!last || last[0] !== pt[0] || last[1] !== pt[1]) {
+        dense.push(pt);
+      }
+    }
+  }
+  if (dense.length < 3) {
+    return dense;
+  }
+
+  const out = [];
+  let i = 0;
+  while (i < dense.length) {
+    out.push(dense[i]);
+    if (i + 2 < dense.length && isLCorner(dense[i], dense[i + 1], dense[i + 2])) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** Pure-integer square brush footprint centered on (x, y) for size in 1..=16. */
+export function stampBrush(x, y, size = 1) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return [];
+  }
+  const cx = Math.trunc(x);
+  const cy = Math.trunc(y);
+  const s = normalizeBrushSize(size);
+  if (s === 1) {
+    return [[cx, cy]];
+  }
+  const offset = -Math.floor((s - 1) / 2);
+  const out = [];
+  for (let dy = 0; dy < s; dy += 1) {
+    for (let dx = 0; dx < s; dx += 1) {
+      out.push([cx + offset + dx, cy + offset + dy]);
+    }
+  }
+  return out;
+}
+
+/** Pure-integer rectangle rasterizer ("outline" | "filled") bounded by MAX_TOOL_SPAN. */
+export function rasterizeRect(x0, y0, x1, y1, mode = "outline") {
   if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
     return [];
   }
+  const fillMode = normalizeShapeMode(mode);
   const minX = Math.min(Math.trunc(x0), Math.trunc(x1));
   const maxX = Math.min(minX + MAX_TOOL_SPAN, Math.max(Math.trunc(x0), Math.trunc(x1)));
   const minY = Math.min(Math.trunc(y0), Math.trunc(y1));
   const maxY = Math.min(minY + MAX_TOOL_SPAN, Math.max(Math.trunc(y0), Math.trunc(y1)));
 
   const out = [];
+  if (fillMode === "filled") {
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let x = minX; x <= maxX; x += 1) {
+        out.push([x, y]);
+      }
+    }
+    return out;
+  }
+
   for (let x = minX; x <= maxX; x += 1) {
     out.push([x, minY]);
     if (maxY !== minY) {
@@ -189,6 +299,88 @@ export function rasterizeRect(x0, y0, x1, y1) {
   return out;
 }
 
+/** Pure-integer midpoint ellipse rasterizer ("outline" | "filled") matching owo_pixel_core::tools::draw_ellipse. */
+export function rasterizeEllipse(x0, y0, x1, y1, mode = "outline") {
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
+    return [];
+  }
+  const fillMode = normalizeShapeMode(mode);
+  let xa = Math.min(Math.trunc(x0), Math.trunc(x1));
+  let xb = Math.min(xa + MAX_TOOL_SPAN, Math.max(Math.trunc(x0), Math.trunc(x1)));
+  let ya = Math.min(Math.trunc(y0), Math.trunc(y1));
+  let yb = Math.min(ya + MAX_TOOL_SPAN, Math.max(Math.trunc(y0), Math.trunc(y1)));
+
+  const out = [];
+  const seen = new Set();
+  const push = (px, py) => {
+    const key = `${px},${py}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push([px, py]);
+    }
+  };
+
+  const a = xb - xa;
+  const b = yb - ya;
+  if (a === 0 || b === 0) {
+    for (let y = ya; y <= yb; y += 1) {
+      for (let x = xa; x <= xb; x += 1) {
+        push(x, y);
+      }
+    }
+    return out;
+  }
+
+  const b1 = b & 1;
+  let dx = 4 * (1 - a) * b * b;
+  let dy = 4 * (b1 + 1) * a * a;
+  let err = dx + dy + b1 * a * a;
+
+  ya += Math.trunc((b + 1) / 2);
+  yb = ya - b1;
+  const a8 = 8 * a * a;
+  const b8 = 8 * b * b;
+
+  while (xa <= xb) {
+    if (fillMode === "filled") {
+      for (let x = xa; x <= xb; x += 1) {
+        push(x, ya);
+        if (yb !== ya) {
+          push(x, yb);
+        }
+      }
+    } else {
+      push(xb, ya);
+      push(xa, ya);
+      push(xa, yb);
+      push(xb, yb);
+    }
+    const e2 = 2 * err;
+    if (e2 <= dy) {
+      ya += 1;
+      yb -= 1;
+      dy += a8;
+      err += dy;
+    }
+    if (e2 >= dx || 2 * err > dy) {
+      xa += 1;
+      xb -= 1;
+      dx += b8;
+      err += dx;
+    }
+  }
+
+  while (ya - yb <= b) {
+    push(xa - 1, ya);
+    push(xb + 1, ya);
+    ya += 1;
+    push(xa - 1, yb);
+    push(xb + 1, yb);
+    yb -= 1;
+  }
+  return out;
+}
+
 function rgbaWithinTolerance(buf, offA, rB, gB, bB, aB, tol) {
   return (
     Math.abs(buf[offA] - rB) <= tol &&
@@ -198,7 +390,7 @@ function rgbaWithinTolerance(buf, offA, rB, gB, bB, aB, tol) {
   );
 }
 
-/** Iterative 4-connected flood fill returning matching canvas [x, y] coordinates. */
+/** Iterative 4- or 8-connected flood fill returning matching canvas [x, y] coordinates. */
 export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options = {}) {
   if (
     !(rgbaBuffer instanceof Uint8ClampedArray || rgbaBuffer instanceof Uint8Array) ||
@@ -211,6 +403,7 @@ export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options
     return [];
   }
   const wrap = Boolean(options?.wrap);
+  const connectivity = normalizeFillConnectivity(options?.connectivity);
   const tol = Number.isFinite(options?.tolerance)
     ? Math.max(0, Math.min(255, Math.trunc(options.tolerance)))
     : 0;
@@ -240,6 +433,24 @@ export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options
   const stack = [sy * width + sx];
   visited[sy * width + sx] = 1;
   const coords = [];
+  const offsets =
+    connectivity === 8
+      ? [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+          [1, 1],
+          [1, -1],
+          [-1, 1],
+          [-1, -1],
+        ]
+      : [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ];
 
   while (stack.length > 0) {
     const idx = stack.pop();
@@ -253,15 +464,9 @@ export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options
     }
     coords.push([cx, cy]);
 
-    const neighbors = [
-      [cx + 1, cy],
-      [cx - 1, cy],
-      [cx, cy + 1],
-      [cx, cy - 1],
-    ];
-    for (const [nxRaw, nyRaw] of neighbors) {
-      let nx = nxRaw;
-      let ny = nyRaw;
+    for (const [dx, dy] of offsets) {
+      let nx = cx + dx;
+      let ny = cy + dy;
       if (wrap) {
         nx = wrapCoord(nx, width);
         ny = wrapCoord(ny, height);
@@ -276,6 +481,38 @@ export function floodFillCoords(rgbaBuffer, width, height, seedX, seedY, options
     }
   }
   return coords;
+}
+
+/** Iterative 4/8-connected flood fill directly into a cel RGBA buffer (no-op safe). */
+export function floodFillCel(celRgba, width, height, seedX, seedY, fillRgba, options = {}) {
+  if (!Array.isArray(fillRgba) || fillRgba.length < 4) {
+    return { changed: 0, coords: [] };
+  }
+  const coords = floodFillCoords(celRgba, width, height, seedX, seedY, options);
+  if (coords.length === 0) {
+    return { changed: 0, coords };
+  }
+  const fr = fillRgba[0] & 255;
+  const fg = fillRgba[1] & 255;
+  const fb = fillRgba[2] & 255;
+  const fa = fillRgba[3] & 255;
+  let changed = 0;
+  for (const [cx, cy] of coords) {
+    const off = (cy * width + cx) * 4;
+    if (
+      celRgba[off] !== fr ||
+      celRgba[off + 1] !== fg ||
+      celRgba[off + 2] !== fb ||
+      celRgba[off + 3] !== fa
+    ) {
+      celRgba[off] = fr;
+      celRgba[off + 1] = fg;
+      celRgba[off + 2] = fb;
+      celRgba[off + 3] = fa;
+      changed += 1;
+    }
+  }
+  return { changed, coords };
 }
 
 function clampDim(value) {
