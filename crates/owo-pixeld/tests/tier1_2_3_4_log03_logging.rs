@@ -41,10 +41,8 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = root.join(format!(
-        "owo-pixel-log03-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    // Keep path short so AF_UNIX sun_path stays well under 103 bytes on macOS /var/folders/.../T.
+    let dir = root.join(format!("p69-{tag}-{:x}", nanos & 0xFFFF_FFFF));
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
 }
@@ -236,9 +234,9 @@ fn tier1_jsonl_schema_and_adr0002_redaction() {
 
 #[test]
 fn tier2_daemon_emits_structured_jsonl_and_reloads_via_standalone_watcher() {
-    let dir = unique_tmp_dir("t2-standalone");
-    let state_dir = dir.join("state");
-    let sock_path = dir.join("control.sock");
+    let dir = unique_tmp_dir("t2s");
+    let state_dir = dir.join("s");
+    let sock_path = dir.join("c.sock");
     let log_dir = dir.join("logs");
     let owo_cfg_dir = dir.join("cfg");
     fs::create_dir_all(&owo_cfg_dir).unwrap();
@@ -401,10 +399,10 @@ fn tier2_daemon_emits_structured_jsonl_and_reloads_via_standalone_watcher() {
 
 #[test]
 fn tier2_owod_config_changed_notification_reloads_level_live() {
-    let dir = unique_tmp_dir("t2-owod");
-    let state_dir = dir.join("state");
-    let sock_path = dir.join("control.sock");
-    let owod_sock = dir.join("owod.sock");
+    let dir = unique_tmp_dir("t2o");
+    let state_dir = dir.join("s");
+    let sock_path = dir.join("c.sock");
+    let owod_sock = dir.join("o.sock");
     let log_dir = dir.join("logs");
     let owo_cfg_dir = dir.join("cfg");
     fs::create_dir_all(&owo_cfg_dir).unwrap();
