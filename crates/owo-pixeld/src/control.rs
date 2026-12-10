@@ -20,12 +20,14 @@ use serde_json::{Map, Value, json};
 use crate::abilities::{PIXEL_SERVICE_ID, pixel_ability_manifest_with_approvals};
 use crate::config::PixelConfig;
 use crate::ctl::{
-    ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject, EventLaggedParams,
-    HANDSHAKE_TIMEOUT_MS, HelloParams, HelloSnapshot, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat,
-    RESERVED_HEALTH_SLOTS, ServerConfig, ThemePreset, WRITE_TIMEOUT_MS, is_valid_topic_pattern,
-    negotiate_hello_params, read_frame, write_frame,
+    CAPABILITY_LIFECYCLE, ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject,
+    EventLaggedParams, HANDSHAKE_TIMEOUT_MS, HelloParams, HelloSnapshot, LIVENESS_TIMEOUT_MS,
+    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuitParams,
+    LifecycleQuitResult, MAX_CONNECTIONS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerRole, ProtocolCompat, RESERVED_HEALTH_SLOTS, ServerConfig,
+    ThemePreset, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    WRITE_TIMEOUT_MS, is_valid_topic_pattern, negotiate_hello_params, read_frame, write_frame,
 };
 use crate::engine::{PixelEngine, PixelEventNotification};
 use crate::error::DaemonError;
@@ -423,6 +425,7 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicUsize>,
+    active_jobs: Arc<AtomicUsize>,
     pub owod_connected: Arc<AtomicBool>,
     pub engine: Mutex<PixelEngine>,
     pub hub: EventHub,
@@ -464,6 +467,29 @@ impl DaemonState {
 
     fn next_session_id(&self, pid: i32, seq: u64) -> String {
         format!("ses_{:08x}{:08x}", pid as u32, seq as u32)
+    }
+
+    /// Mark an export or render job as in-flight; decrements automatically on drop.
+    #[must_use]
+    pub fn begin_active_job(&self) -> ActiveJobGuard {
+        self.active_jobs.fetch_add(1, Ordering::SeqCst);
+        ActiveJobGuard(Arc::clone(&self.active_jobs))
+    }
+
+    /// Count of currently active export/render jobs.
+    #[must_use]
+    pub fn active_jobs(&self) -> usize {
+        self.active_jobs.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard tracking an in-flight export or render job for `update.{prepare,drain}` readiness.
+#[derive(Debug)]
+pub struct ActiveJobGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -525,6 +551,7 @@ impl DaemonServer {
             started_at: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            active_jobs: Arc::new(AtomicUsize::new(0)),
             owod_connected: Arc::new(AtomicBool::new(false)),
             engine: Mutex::new(engine),
             hub: EventHub::default(),
@@ -680,7 +707,13 @@ pub fn pixel_server_config() -> ServerConfig {
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         ping_interval_ms: PING_INTERVAL_MS,
         idle_timeout_ms: LIVENESS_TIMEOUT_MS,
-        capabilities: vec!["events".into(), "commands".into(), "health".into()],
+        capabilities: vec![
+            "events".into(),
+            "commands".into(),
+            "health".into(),
+            CAPABILITY_LIFECYCLE.into(),
+            "update".into(),
+        ],
     }
 }
 
@@ -701,7 +734,12 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                     instance_id: format!("pixeld_{}", std::process::id()),
                 },
                 max_frame_bytes: MAX_FRAME_BYTES as u32,
-                capabilities: vec!["events".into(), "commands".into()],
+                capabilities: vec![
+                    "events".into(),
+                    "commands".into(),
+                    CAPABILITY_LIFECYCLE.into(),
+                    "update".into(),
+                ],
             };
             if let Ok(hello_res) = client.handshake(&hello) {
                 let approval_reqs = state
@@ -715,7 +753,7 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                     "protocol_version": PROTOCOL_VERSION_STR,
                     "negotiated_protocol_version": hello_res.negotiated_protocol_version.to_string(),
                     "pid": std::process::id(),
-                    "capabilities": ["events", "commands"],
+                    "capabilities": ["events", "commands", CAPABILITY_LIFECYCLE, "update"],
                     "direct_socket_path": state.control_socket_path.to_string_lossy(),
                     "abilities": pixel_ability_manifest_with_approvals(approval_reqs),
                 });
@@ -747,11 +785,17 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                             Ok(Envelope::Req { id, method, params }) => {
                                 let dummy_ch = SubscriberChannel::new(1);
                                 let req_id_str = id.to_string();
-                                let reply =
+                                let (reply, shutdown_after_flush) =
                                     match handle_request(&method, params, 0, &dummy_ch, &state) {
-                                        Ok((result, events)) => {
-                                            publish_events(&state, &events, "owod_bridge");
-                                            Envelope::ResOk { id, result }
+                                        Ok(outcome) => {
+                                            publish_events(&state, &outcome.events, "owod_bridge");
+                                            (
+                                                Envelope::ResOk {
+                                                    id,
+                                                    result: outcome.result,
+                                                },
+                                                outcome.shutdown_after_flush,
+                                            )
                                         }
                                         Err(err) => {
                                             state.log(
@@ -768,13 +812,21 @@ fn run_owod_bridge(owod_path: PathBuf, state: Arc<DaemonState>) {
                                                     "error_code": err.code(),
                                                 })),
                                             );
-                                            Envelope::ResErr {
-                                                id,
-                                                error: err.to_error_object(),
-                                            }
+                                            (
+                                                Envelope::ResErr {
+                                                    id,
+                                                    error: err.to_error_object(),
+                                                },
+                                                false,
+                                            )
                                         }
                                     };
-                                if client.send_envelope(&reply).is_err() {
+                                let send_res = client.send_envelope(&reply);
+                                if shutdown_after_flush {
+                                    state.shutdown.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                                if send_res.is_err() {
                                     break;
                                 }
                             }
@@ -1052,17 +1104,21 @@ fn dispatch_envelope(
         Envelope::Req { id, method, params } => {
             let req_id_str = id.to_string();
             match handle_request(&method, params, sub_id, channel, state) {
-                Ok((result_map, events)) => {
+                Ok(outcome) => {
                     let ok = write_env(
                         write_lock,
                         &Envelope::ResOk {
                             id,
-                            result: result_map,
+                            result: outcome.result,
                         },
                         max_frame_bytes,
                     )
                     .is_ok();
-                    publish_events(state, &events, "control_sock");
+                    publish_events(state, &outcome.events, "control_sock");
+                    if outcome.shutdown_after_flush {
+                        state.shutdown.store(true, Ordering::SeqCst);
+                        return false;
+                    }
                     ok
                 }
                 Err(err) => {
@@ -1116,13 +1172,79 @@ fn publish_events(state: &DaemonState, events: &[PixelEventNotification], source
     }
 }
 
+struct RequestOutcome {
+    result: Map<String, Value>,
+    events: Vec<PixelEventNotification>,
+    shutdown_after_flush: bool,
+}
+
+impl RequestOutcome {
+    fn ok(result: Map<String, Value>) -> Self {
+        Self {
+            result,
+            events: Vec::new(),
+            shutdown_after_flush: false,
+        }
+    }
+
+    fn with_events(result: Map<String, Value>, events: Vec<PixelEventNotification>) -> Self {
+        Self {
+            result,
+            events,
+            shutdown_after_flush: false,
+        }
+    }
+
+    fn shutdown(result: Map<String, Value>) -> Self {
+        Self {
+            result,
+            events: Vec::new(),
+            shutdown_after_flush: true,
+        }
+    }
+}
+
+fn is_export_or_render_command(command: &str) -> bool {
+    matches!(
+        command,
+        "pixel.frame_render"
+            | "pixel.export_workspace"
+            | "pixel.export_outside_workspace"
+            | "pixel.baseline_overwrite"
+            | "pixel.doc_save"
+    )
+}
+
+fn tracks_active_job(command: &str, arguments: &Map<String, Value>) -> bool {
+    is_export_or_render_command(command)
+        || (command == "pixel.approved_invoke"
+            && arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_export_or_render_command))
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(
+    method: &str,
+    params: Map<String, Value>,
+) -> Result<T, DaemonError> {
+    serde_json::from_value(Value::Object(params))
+        .map_err(|err| DaemonError::InvalidParams(format!("invalid {method} params: {err}")))
+}
+
+fn to_obj<T: serde::Serialize>(val: &T) -> Result<Map<String, Value>, DaemonError> {
+    let json_val = serde_json::to_value(val)
+        .map_err(|err| DaemonError::InvalidParams(format!("encode response: {err}")))?;
+    expect_obj(json_val)
+}
+
 fn handle_request(
     method: &str,
     params: Map<String, Value>,
     sub_id: u64,
     channel: &SubscriberChannel,
     state: &Arc<DaemonState>,
-) -> Result<(Map<String, Value>, Vec<PixelEventNotification>), DaemonError> {
+) -> Result<RequestOutcome, DaemonError> {
     match method {
         "health.get" => {
             let filter = params.get("service_id").and_then(Value::as_str);
@@ -1150,7 +1272,7 @@ fn handle_request(
                 "daemon_min_protocol_version": MIN_PROTOCOL_VERSION_STR,
                 "services": services,
             });
-            Ok((expect_obj(val)?, Vec::new()))
+            Ok(RequestOutcome::ok(expect_obj(val)?))
         }
         "abilities.get" => {
             let filter = params.get("service_id").and_then(Value::as_str);
@@ -1168,13 +1290,103 @@ fn handle_request(
                     "protocol_version": PROTOCOL_VERSION_STR,
                     "negotiated_protocol_version": PROTOCOL_VERSION_STR,
                     "protocol_compat": ProtocolCompat::Current,
-                    "capabilities": ["events", "commands", "health"],
+                    "capabilities": ["events", "commands", "health", CAPABILITY_LIFECYCLE, "update"],
                     "abilities": pixel_ability_manifest_with_approvals(approval_reqs),
                 }])
             } else {
                 json!([])
             };
-            Ok((expect_obj(json!({ "products": products }))?, Vec::new()))
+            Ok(RequestOutcome::ok(expect_obj(
+                json!({ "products": products }),
+            )?))
+        }
+        "lifecycle.close_windows" => {
+            let req: LifecycleCloseWindowsParams = parse_params(method, params)?;
+            req.validate()?;
+            let res = LifecycleCloseWindowsResult {
+                closed_count: 0,
+                hidden: None,
+            };
+            Ok(RequestOutcome::ok(to_obj(&res)?))
+        }
+        "lifecycle.quit" => {
+            let req: LifecycleQuitParams = parse_params(method, params)?;
+            req.validate()?;
+            state.log(
+                LogLevel::Info,
+                "pixel::lifecycle",
+                "lifecycle.quit",
+                LogContext::default(),
+                json_fields(json!({
+                    "reason": req.reason,
+                    "deadline_ms": req.deadline_ms,
+                })),
+            );
+            Ok(RequestOutcome::shutdown(to_obj(
+                &LifecycleQuitResult::ack(),
+            )?))
+        }
+        "update.prepare" => {
+            let req: UpdatePrepareParams = parse_params(method, params)?;
+            req.validate()?;
+            let force = req.force.unwrap_or(false);
+            let res = if !force && state.active_jobs() > 0 {
+                UpdatePrepareResult {
+                    ready: false,
+                    busy_reason: Some("active_export_or_render".into()),
+                    retry_after_ms: Some(500),
+                }
+            } else {
+                UpdatePrepareResult {
+                    ready: true,
+                    busy_reason: None,
+                    retry_after_ms: None,
+                }
+            };
+            Ok(RequestOutcome::ok(to_obj(&res)?))
+        }
+        "update.drain" => {
+            let req: UpdateDrainParams = parse_params(method, params)?;
+            req.validate()?;
+            let force = req.force.unwrap_or(false);
+            let deadline_ms = req.effective_deadline_ms().unwrap_or(500);
+            // Leave a 100ms margin to flush the drain ACK before the caller's deadline expires.
+            let wait_until =
+                Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(100));
+            while !force
+                && state.active_jobs() > 0
+                && !state.shutdown.load(Ordering::SeqCst)
+                && Instant::now() < wait_until
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !force && state.active_jobs() > 0 {
+                let res = UpdateDrainResult {
+                    ready: false,
+                    flushed: Some(false),
+                    exiting: Some(false),
+                    busy_reason: Some("active_export_or_render".into()),
+                };
+                return Ok(RequestOutcome::ok(to_obj(&res)?));
+            }
+            state.log(
+                LogLevel::Info,
+                "pixel::lifecycle",
+                "update.drain",
+                LogContext::default(),
+                json_fields(json!({
+                    "target_version": req.target_version,
+                    "deadline_ms": deadline_ms,
+                    "force": force,
+                })),
+            );
+            let res = UpdateDrainResult {
+                ready: true,
+                flushed: Some(true),
+                exiting: Some(true),
+                busy_reason: None,
+            };
+            Ok(RequestOutcome::shutdown(to_obj(&res)?))
         }
         "event.subscribe" => {
             let topics = extract_topics(&params)?;
@@ -1191,7 +1403,9 @@ fn handle_request(
                     "topic_count": subscribed.len(),
                 })),
             );
-            Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
+            Ok(RequestOutcome::ok(expect_obj(
+                json!({ "subscribed": subscribed }),
+            )?))
         }
         "event.unsubscribe" => {
             let topics = extract_topics(&params)?;
@@ -1206,7 +1420,9 @@ fn handle_request(
                     "remaining_topics": subscribed.len(),
                 })),
             );
-            Ok((expect_obj(json!({ "subscribed": subscribed }))?, Vec::new()))
+            Ok(RequestOutcome::ok(expect_obj(
+                json!({ "subscribed": subscribed }),
+            )?))
         }
         "command.invoke" => {
             let command = params
@@ -1222,6 +1438,8 @@ fn handle_request(
                 })?
                 .clone();
             let started = Instant::now();
+            let _job_guard =
+                tracks_active_job(&command, &arguments).then(|| state.begin_active_job());
             let (value, events) = {
                 let mut eng = state
                     .engine
@@ -1274,7 +1492,7 @@ fn handle_request(
                 "duration_ms": duration_ms,
                 "output": output,
             });
-            Ok((expect_obj(res)?, events))
+            Ok(RequestOutcome::with_events(expect_obj(res)?, events))
         }
         other => Err(DaemonError::MethodNotFound(other.to_owned())),
     }
