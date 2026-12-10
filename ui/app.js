@@ -367,6 +367,8 @@ function initEditorShell() {
   const timelineTagDeleteBtn = document.getElementById("timeline-tag-delete-btn");
 
   // Procgen panel DOM elements
+  const procgenToggle = document.getElementById("procgen-toggle");
+  const procgenBody = document.getElementById("procgen-body");
   const procgenBiomeSelect = document.getElementById("procgen-biome-select");
   const procgenSeedInput = document.getElementById("procgen-seed-input");
   const procgenSeedSlider = document.getElementById("procgen-seed-slider");
@@ -470,6 +472,9 @@ function initEditorShell() {
   }
 
   function renderTools() {
+    if (canvas) {
+      canvas.dataset.tool = state.activeTool;
+    }
     if (!toolList) {
       return;
     }
@@ -801,30 +806,6 @@ function initEditorShell() {
       const actions = document.createElement("div");
       actions.className = "pixel-layer-actions";
 
-      const upBtn = document.createElement("button");
-      upBtn.type = "button";
-      upBtn.className = "pixel-layer-action-btn owo-mono";
-      upBtn.dataset.action = "up";
-      upBtn.textContent = "↑";
-      upBtn.title = "Move layer up";
-      upBtn.disabled = idx === 0;
-      upBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        moveLayer(layer.id, -1);
-      });
-
-      const downBtn = document.createElement("button");
-      downBtn.type = "button";
-      downBtn.className = "pixel-layer-action-btn owo-mono";
-      downBtn.dataset.action = "down";
-      downBtn.textContent = "↓";
-      downBtn.title = "Move layer down";
-      downBtn.disabled = idx === total - 1;
-      downBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        moveLayer(layer.id, 1);
-      });
-
       const lockBtn = document.createElement("button");
       lockBtn.type = "button";
       lockBtn.className = "pixel-layer-action-btn pixel-icon-btn";
@@ -851,19 +832,7 @@ function initEditorShell() {
         setLayerVisible(layer.id, !layer.visible);
       });
 
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "pixel-layer-action-btn owo-mono";
-      delBtn.dataset.action = "delete";
-      delBtn.textContent = "×";
-      delBtn.title = "Delete layer";
-      delBtn.disabled = total <= 1 || layer.locked;
-      delBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        deleteLayer(layer.id);
-      });
-
-      actions.append(upBtn, downBtn, lockBtn, visBtn, delBtn);
+      actions.append(lockBtn, visBtn);
 
       li.addEventListener("click", () => {
         if (state.activeLayerId === layer.id) {
@@ -1385,11 +1354,20 @@ function initEditorShell() {
   let agentOverlayRafId = null;
   let agentCursorHideTimer = null;
 
+  function setPillState(el, pillState) {
+    if (!el) {
+      return;
+    }
+    el.classList.remove("owo-pill--idle", "owo-pill--thinking", "owo-pill--working", "owo-pill--happy", "owo-pill--alert", "owo-pill--sleeping");
+    el.classList.add(`owo-pill--${pillState}`);
+  }
+
   function renderTakeoverUi() {
     const snap = liveAgent.takeover.snapshot();
     state.takeoverActive = snap.active;
     if (lockBadge) {
-      lockBadge.textContent = snap.active ? "Lock: Human Takeover" : "Lock: Ready";
+      lockBadge.textContent = snap.active ? "Takeover Lock" : "Lock: Ready";
+      setPillState(lockBadge, snap.active ? "working" : "idle");
     }
     if (takeoverBanner) {
       takeoverBanner.hidden = !snap.active;
@@ -1503,16 +1481,18 @@ function initEditorShell() {
       return;
     }
     if (state.connectionMode === "connected" && state.docId) {
-      streamBadge.textContent =
-        streamStatus && streamStatus !== "live"
-          ? `Daemon (${streamStatus}): ${state.docId}`
-          : `Daemon: ${state.docId}`;
+      const degraded = Boolean(streamStatus && streamStatus !== "live");
+      streamBadge.textContent = degraded ? `Daemon (${streamStatus}): ${state.docId}` : `Daemon: ${state.docId}`;
+      setPillState(streamBadge, degraded ? "alert" : "happy");
     } else if (state.connectionMode === "error") {
       streamBadge.textContent = "Daemon: Error";
+      setPillState(streamBadge, "alert");
     } else if (state.connectionMode === "connecting") {
       streamBadge.textContent = "Daemon: Connecting…";
+      setPillState(streamBadge, "working");
     } else {
       streamBadge.textContent = "Standalone";
+      setPillState(streamBadge, "idle");
     }
   }
 
@@ -2228,6 +2208,14 @@ function initEditorShell() {
   }
 
   // Theme switcher across all 9 OwO themes (including external OwOUI.applyTheme events)
+  function syncColorSchemeMeta(themeId) {
+    const scheme = themeId === "slate_light" || themeId === "monochrome_light" ? "light" : "dark";
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute("content", scheme);
+    }
+  }
+
   if (themeSelect instanceof HTMLSelectElement) {
     themeSelect.addEventListener("change", () => {
       const owo = globalThis.OwOUI;
@@ -2236,14 +2224,18 @@ function initEditorShell() {
       } else {
         document.documentElement.dataset.owoTheme = themeSelect.value;
       }
+      syncColorSchemeMeta(themeSelect.value);
       renderer.refreshThemePalette();
       renderer.scheduleRender();
     });
   }
   document.documentElement?.addEventListener?.("owo:theme-change", (ev) => {
-    const nextTheme = ev?.detail?.theme || document.documentElement?.dataset?.owoTheme;
+    const nextTheme = ev?.detail?.preset || ev?.detail?.theme || document.documentElement?.dataset?.owoTheme;
     if (themeSelect instanceof HTMLSelectElement && typeof nextTheme === "string" && nextTheme) {
       themeSelect.value = nextTheme;
+    }
+    if (typeof nextTheme === "string" && nextTheme) {
+      syncColorSchemeMeta(nextTheme);
     }
     renderer.refreshThemePalette();
     renderer.scheduleRender();
@@ -3309,6 +3301,7 @@ function initEditorShell() {
     state.drawing = false;
     state.drawingSecondary = false;
     state.panning = false;
+    delete canvas.dataset.panning;
     state.lastPointer = null;
     state.lastCanvasPt = null;
     state.dragOrigin = null;
@@ -3422,6 +3415,14 @@ function initEditorShell() {
   agentUndoBtn?.addEventListener("click", () => {
     liveAgent.undoLatestAgentBatch();
   });
+  procgenToggle?.addEventListener("click", () => {
+    if (!procgenBody) {
+      return;
+    }
+    const nextHidden = !procgenBody.hidden;
+    procgenBody.hidden = nextHidden;
+    procgenToggle.setAttribute("aria-expanded", String(!nextHidden));
+  });
   agentFeedToggle?.addEventListener("click", () => {
     if (!agentFeedList) {
       return;
@@ -3439,6 +3440,7 @@ function initEditorShell() {
     if (ev.button === 1 || (ev.button === 0 && state.activeTool === "pan")) {
       canvas.setPointerCapture?.(ev.pointerId);
       state.panning = true;
+      canvas.dataset.panning = "true";
       state.lastPointer = { x: ev.clientX, y: ev.clientY };
       return;
     }

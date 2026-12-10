@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-owo-theme="owo_brass">
+<html lang="en" data-owo-surface="pixel" data-owo-theme="owo_brass">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,15 +17,6 @@
 <body>
   <div class="pixel-app">
     <header class="owo-topbar pixel-topbar">
-      <div class="owo-topbar-title pixel-topbar-brand">
-        <div class="pixel-brand">
-          <img src="./assets/owo-pixel.svg" alt="" width="24" height="24" class="pixel-brand-icon">
-          <h1>OwO Pixel</h1>
-        </div>
-        <span id="status-badge" class="owo-pill owo-pill--happy">Canvas2D · Strict CSP</span>
-        <span id="stream-badge" class="owo-pill">Standalone</span>
-      </div>
-
       <div class="pixel-viewport-controls" role="toolbar" aria-label="Viewport controls">
         <div class="owo-segmented pixel-history-group" role="group" aria-label="Undo and redo">
           <button id="undo-btn" type="button" class="owo-segment pixel-icon-btn" aria-label="Undo" title="Undo (⌘Z)" disabled>
@@ -46,7 +37,6 @@
           <button id="zoom-fit-btn" type="button" class="owo-segment" aria-label="Center canvas" title="Fit &amp; center canvas">Center</button>
         </div>
         <button id="tile-wrap-toggle" type="button" class="owo-btn pixel-topbar-btn" aria-pressed="false" title="Toggle 3×3 toroidal wrap (T)">3×3 Tile</button>
-        <span id="grid-badge" class="owo-pill">Grid ≥8×</span>
       </div>
 
       <div class="owo-topbar-actions">
@@ -55,7 +45,8 @@
         <input id="file-open-input" type="file" accept=".opix,application/octet-stream" hidden aria-label="Choose .opix file">
         <button id="canvas-size-open-btn" type="button" class="owo-btn pixel-topbar-btn owo-mono" aria-label="New or resize canvas" title="New or resize canvas">64×64 ▾</button>
         <button id="export-open-btn" type="button" class="owo-btn owo-btn-primary pixel-topbar-btn" title="Export workspace asset">Export…</button>
-        <span id="lock-badge" class="owo-pill">Lock: Ready</span>
+        <span id="stream-badge" class="owo-pill owo-pill--idle">Stream: Local</span>
+        <span id="lock-badge" class="owo-pill owo-pill--idle">Lock: Ready</span>
         <label class="pixel-theme-label" for="theme-select">Theme</label>
         <select id="theme-select" class="pixel-select" aria-label="OwO Theme">
           <option value="owo_brass">OwO Brass</option>
@@ -68,6 +59,10 @@
           <option value="slate_light">Slate Light</option>
           <option value="monochrome_light">Monochrome Light</option>
         </select>
+        <span class="owo-product-badge" data-owo-product="owo-pixel">
+          <img src="./assets/owo-pixel.svg" alt="" width="18" height="18" class="owo-product-badge-icon">
+          <span class="owo-product-badge-title">OwO Pixel</span>
+        </span>
       </div>
     </header>
 
@@ -163,6 +158,7 @@
       <footer class="pixel-hud owo-mono">
         <span id="hud-coords">X: — Y: —</span>
         <span id="hud-canvas">64×64 · CLUT-16</span>
+        <span id="grid-badge">Grid: ≥8×</span>
         <span id="hud-frame">Frame 1/1 · 100ms</span>
         <span id="hud-dirty">Rev: 0 · Events: 0</span>
       </footer>
@@ -233,46 +229,53 @@
 
       <section id="procgen-dock" class="pixel-panel" aria-label="Noise and CLUT generator panel">
         <div class="pixel-dock-header">
-          <h2>Noise &amp; CLUT</h2>
+          <h2>
+            <button id="procgen-toggle" type="button" class="pixel-feed-toggle" aria-expanded="false" aria-controls="procgen-body">
+              <svg class="pixel-feed-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Noise &amp; CLUT</span>
+            </button>
+          </h2>
           <span id="procgen-status" class="owo-mono owo-muted">64×64 · 4-bit</span>
         </div>
-        <div class="pixel-form-grid">
-          <label class="pixel-field-label" for="procgen-biome-select">Biome</label>
-          <select id="procgen-biome-select" class="pixel-select" aria-label="Biome preset">
-            <option value="rock">.rock · Red-Rock Canyon</option>
-            <option value="sand">.sand · Desert Dunes</option>
-            <option value="mud">.mud · Alpine Mud</option>
-            <option value="snow">.snow · Glacier Snow</option>
-            <option value="ice">.ice · Glacial Ice</option>
-            <option value="wood">.wood · Weathered Wood</option>
-            <option value="brick">.brick · Masonry Brick</option>
-            <option value="foliage">.foliage · Retro Foliage</option>
-          </select>
+        <div id="procgen-body" class="pixel-procgen-body" hidden>
+          <div class="pixel-form-grid">
+            <label class="pixel-field-label" for="procgen-biome-select">Biome</label>
+            <select id="procgen-biome-select" class="pixel-select" aria-label="Biome preset">
+              <option value="rock">.rock · Red-Rock Canyon</option>
+              <option value="sand">.sand · Desert Dunes</option>
+              <option value="mud">.mud · Alpine Mud</option>
+              <option value="snow">.snow · Glacier Snow</option>
+              <option value="ice">.ice · Glacial Ice</option>
+              <option value="wood">.wood · Weathered Wood</option>
+              <option value="brick">.brick · Masonry Brick</option>
+              <option value="foliage">.foliage · Retro Foliage</option>
+            </select>
 
-          <label class="pixel-field-label" for="procgen-seed-input">Seed</label>
-          <div class="pixel-seed-row">
-            <input id="procgen-seed-input" type="number" class="pixel-input owo-mono" min="0" max="4294967295" value="1337" aria-label="Noise seed">
-            <button id="procgen-seed-step-btn" type="button" class="owo-btn pixel-btn-sm pixel-seed-step" aria-label="Next seed" title="Increment seed by 1">+1</button>
+            <label class="pixel-field-label" for="procgen-seed-input">Seed</label>
+            <div class="pixel-seed-row">
+              <input id="procgen-seed-input" type="number" class="pixel-input owo-mono" min="0" max="4294967295" value="1337" aria-label="Noise seed">
+              <button id="procgen-seed-step-btn" type="button" class="owo-btn pixel-btn-sm pixel-seed-step" aria-label="Next seed" title="Increment seed by 1">+1</button>
+            </div>
+
+            <label class="pixel-field-label" for="procgen-seed-slider">Scrub</label>
+            <input id="procgen-seed-slider" type="range" class="pixel-range" min="0" max="4096" value="1337" aria-label="Scrub noise seed">
+
+            <label class="pixel-field-label" for="procgen-clut-select">CLUT</label>
+            <select id="procgen-clut-select" class="pixel-select" aria-label="CLUT bit depth">
+              <option value="4">4-bit (16 colors)</option>
+              <option value="8">8-bit (256 colors)</option>
+            </select>
+
+            <label class="pixel-field-label" for="procgen-dither-select">Dither</label>
+            <select id="procgen-dither-select" class="pixel-select" aria-label="Dither mode">
+              <option value="bayer4x4">4×4 Bayer</option>
+              <option value="none">None</option>
+            </select>
           </div>
-
-          <label class="pixel-field-label" for="procgen-seed-slider">Scrub</label>
-          <input id="procgen-seed-slider" type="range" class="pixel-range" min="0" max="4096" value="1337" aria-label="Scrub noise seed">
-
-          <label class="pixel-field-label" for="procgen-clut-select">CLUT</label>
-          <select id="procgen-clut-select" class="pixel-select" aria-label="CLUT bit depth">
-            <option value="4">4-bit (16 colors)</option>
-            <option value="8">8-bit (256 colors)</option>
-          </select>
-
-          <label class="pixel-field-label" for="procgen-dither-select">Dither</label>
-          <select id="procgen-dither-select" class="pixel-select" aria-label="Dither mode">
-            <option value="bayer4x4">4×4 Bayer</option>
-            <option value="none">None</option>
-          </select>
-        </div>
-        <div class="pixel-procgen-actions">
-          <button id="procgen-preview-btn" type="button" class="owo-btn pixel-btn-sm">Preview</button>
-          <button id="procgen-apply-btn" type="button" class="owo-btn owo-btn-primary pixel-btn-sm">Apply to Cel</button>
+          <div class="pixel-procgen-actions">
+            <button id="procgen-preview-btn" type="button" class="owo-btn pixel-btn-sm">Preview</button>
+            <button id="procgen-apply-btn" type="button" class="owo-btn owo-btn-primary pixel-btn-sm">Apply to Cel</button>
+          </div>
         </div>
       </section>
 
@@ -318,6 +321,7 @@
           <button id="timeline-add-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Add new frame">+ Frame</button>
           <button id="timeline-dup-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Duplicate active frame">Dup</button>
           <button id="timeline-del-frame-btn" type="button" class="owo-btn pixel-btn-sm" title="Delete active frame">− Frame</button>
+          <label class="pixel-field-label" for="timeline-link-source-select">Src</label>
           <select id="timeline-link-source-select" class="pixel-select pixel-link-source-select owo-mono" aria-label="Link cel source frame" title="Source frame for Link Cel">
             <option value="">—</option>
           </select>

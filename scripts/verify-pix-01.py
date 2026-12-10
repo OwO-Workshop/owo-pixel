@@ -387,6 +387,8 @@ def check_ui_content(rel_path: str, content: str) -> list[dict[str, str]]:
     """Check a single UI file for strict-CSP, zero-WASM, zero-CDN hygiene."""
     violations: list[dict[str, str]] = []
     url_scan_content = ALLOWED_XML_NS_RE.sub("", content)
+    if rel_path.lower().endswith(".css"):
+        url_scan_content = re.sub(r"/\*.*?\*/", "", url_scan_content, flags=re.DOTALL)
     for code, pat in CSP_FORBIDDEN_PATTERNS:
         target = url_scan_content if code == "external_http_url" else content
         if pat.search(target):
@@ -416,6 +418,7 @@ def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
     if not ui_root.is_dir():
         return [{"code": "missing_ui_dir", "file": str(ui_root), "message": "ui/ directory missing"}]
     violations: list[dict[str, str]] = []
+    woff2_total_bytes = 0
     for path in sorted(ui_root.rglob("*")):
         if path.is_symlink():
             violations.append(
@@ -425,6 +428,14 @@ def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
         if not path.is_file():
             continue
         rel = path.relative_to(ui_root.parent).as_posix()
+        if rel.startswith("ui/ui-kit/fonts/") and path.suffix.lower() == ".woff2":
+            raw = path.read_bytes()
+            if not raw.startswith(b"wOF2"):
+                violations.append(
+                    {"code": "invalid_woff2_font", "file": rel, "message": "font under ui/ui-kit/fonts/ lacks wOF2 header"}
+                )
+            woff2_total_bytes += len(raw)
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
@@ -432,7 +443,17 @@ def check_ui_tree(ui_root: Path) -> list[dict[str, str]]:
                 {"code": "binary_in_ui_scaffold", "file": rel, "message": "unexpected binary file in ui/"}
             )
             continue
+        if rel.startswith("ui/ui-kit/fonts/OFL-") and path.suffix.lower() == ".txt":
+            continue
         violations.extend(check_ui_content(rel, text))
+    if woff2_total_bytes > 30720:
+        violations.append(
+            {
+                "code": "woff2_budget_exceeded",
+                "file": "ui/ui-kit/fonts/",
+                "message": f"self-hosted woff2 fonts total {woff2_total_bytes} bytes (> 30720 B budget)",
+            }
+        )
     return violations
 
 
