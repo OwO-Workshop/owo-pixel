@@ -924,7 +924,11 @@ function initEditorShell() {
       if (exportSizeSelect.value !== "64" && exportSizeSelect.value !== "128") {
         exportSizeSelect.value = "64";
       }
-    } else if (exportPresetSelect.value === "sprite_sheet" || exportPresetSelect.value === "aseprite") {
+    } else if (
+      exportPresetSelect.value === "sprite_sheet" ||
+      exportPresetSelect.value === "aseprite" ||
+      exportPresetSelect.value === "owo_mux_ambient"
+    ) {
       exportSizeSelect.value = "canvas";
     }
   }

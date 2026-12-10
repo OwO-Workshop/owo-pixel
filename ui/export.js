@@ -1,7 +1,38 @@
 // One-click export dialogs & fail-closed path confinement validator for owo ui pixel.
-// Supports OwO Engine (64x64/128x128 4/8-bit CLUT), 16x16 OwO Spec Buddy, PNG/GIF/JSON sheets, and .aseprite.
+// Supports OwO Engine (64x64/128x128 4/8-bit CLUT), 16x16 OwO Spec Buddy, OwO Mux Ambient (160x18),
+// PNG/GIF/JSON sheets, and .aseprite.
 
 import { MAX_CANVAS_DIM, MIN_CANVAS_DIM, validateCanvasDimensions } from "./viewport.js";
+
+export const AMBIENT_DEFAULT_WIDTH = 160;
+export const AMBIENT_DEFAULT_HEIGHT = 18;
+export const AMBIENT_MIN_WIDTH = 1;
+export const AMBIENT_MIN_HEIGHT = 1;
+export const AMBIENT_MAX_WIDTH = 256;
+export const AMBIENT_MAX_HEIGHT = 64;
+export const AMBIENT_DEFAULT_FPS = 24;
+export const AMBIENT_DEFAULT_FRAME_DURATION_MS = 41;
+export const AMBIENT_MIN_FPS = 1;
+export const AMBIENT_MAX_FPS = 60;
+
+/** Fail-closed OwO Mux ambient sliver dimension validator (1..=256 x 1..=64). */
+export function validateAmbientDimensions(width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height)) {
+    return { ok: false, error: "ambient dimensions must be integers" };
+  }
+  if (
+    width < AMBIENT_MIN_WIDTH ||
+    width > AMBIENT_MAX_WIDTH ||
+    height < AMBIENT_MIN_HEIGHT ||
+    height > AMBIENT_MAX_HEIGHT
+  ) {
+    return {
+      ok: false,
+      error: `ambient dimensions must be ${AMBIENT_MIN_WIDTH}..=${AMBIENT_MAX_WIDTH} x ${AMBIENT_MIN_HEIGHT}..=${AMBIENT_MAX_HEIGHT}`,
+    };
+  }
+  return { ok: true, width, height };
+}
 
 export const EXPORT_PRESETS = Object.freeze({
   owo_engine_clut: Object.freeze({
@@ -22,6 +53,18 @@ export const EXPORT_PRESETS = Object.freeze({
     poses: 4,
     framesPerPose: 8,
     format: "png",
+  }),
+  owo_mux_ambient: Object.freeze({
+    id: "owo_mux_ambient",
+    label: "OwO Mux Ambient (160×18 · 24 FPS)",
+    defaultPath: "exports/custom_ambient.json",
+    defaultWidth: AMBIENT_DEFAULT_WIDTH,
+    defaultHeight: AMBIENT_DEFAULT_HEIGHT,
+    maxWidth: AMBIENT_MAX_WIDTH,
+    maxHeight: AMBIENT_MAX_HEIGHT,
+    defaultFps: AMBIENT_DEFAULT_FPS,
+    defaultFrameDurationMs: AMBIENT_DEFAULT_FRAME_DURATION_MS,
+    format: "owo_mux_ambient",
   }),
   sprite_sheet: Object.freeze({
     id: "sprite_sheet",
@@ -64,7 +107,7 @@ export function validateWorkspaceExportPath(rawPath) {
   return { ok: true, path: trimmed };
 }
 
-/** Validate and construct a pixel.export_workspace RPC request for any of the 4 export presets. */
+/** Validate and construct a pixel.export_workspace RPC request for any of the 5 export presets. */
 export function buildExportRequest(options) {
   const opts = options && typeof options === "object" ? options : {};
   const presetId = typeof opts.presetId === "string" ? opts.presetId : "";
@@ -103,6 +146,50 @@ export function buildExportRequest(options) {
     params.max_opaque_colors = 2;
     params.poses = 4;
     params.frames_per_pose = 8;
+  } else if (preset.id === "owo_mux_ambient") {
+    const lowerPath = pathCheck.path.toLowerCase();
+    if (!lowerPath.endsWith(".json") && !lowerPath.endsWith(".png")) {
+      return { ok: false, error: "owo_mux_ambient export path must end with '.json' or '.png'" };
+    }
+    const w = opts.width !== undefined ? opts.width : AMBIENT_DEFAULT_WIDTH;
+    const h = opts.height !== undefined ? opts.height : AMBIENT_DEFAULT_HEIGHT;
+    const dim = validateAmbientDimensions(w, h);
+    if (!dim.ok) {
+      return dim;
+    }
+    const fps = opts.fps !== undefined ? opts.fps : AMBIENT_DEFAULT_FPS;
+    if (!Number.isInteger(fps) || fps < AMBIENT_MIN_FPS || fps > AMBIENT_MAX_FPS) {
+      return {
+        ok: false,
+        error: `ambient fps must be an integer in ${AMBIENT_MIN_FPS}..=${AMBIENT_MAX_FPS}`,
+      };
+    }
+    if (opts.id !== undefined) {
+      if (typeof opts.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(opts.id.trim())) {
+        return { ok: false, error: "ambient id must be 1..=64 ASCII [a-z0-9_-] starting with [a-z0-9]" };
+      }
+      params.id = opts.id.trim();
+    }
+    if (opts.label !== undefined) {
+      if (
+        typeof opts.label !== "string" ||
+        !opts.label.trim() ||
+        opts.label.trim().length > 128 ||
+        /[\x00-\x1f\x7f]/.test(opts.label)
+      ) {
+        return { ok: false, error: "ambient label must be 1..=128 printable characters" };
+      }
+      params.label = opts.label.trim();
+    }
+    params.format = "owo_mux_ambient";
+    params.fps = fps;
+    params.loop = opts.loop !== false;
+    params.gif_preview = Boolean(opts.gifPreview);
+    params.width = dim.width;
+    params.height = dim.height;
+    if (typeof opts.tag === "string" && opts.tag.trim()) {
+      params.tag = opts.tag.trim();
+    }
   } else if (preset.id === "sprite_sheet" || preset.id === "aseprite") {
     if (preset.id === "sprite_sheet") {
       const fmt = typeof opts.format === "string" ? opts.format.toLowerCase() : "png";
