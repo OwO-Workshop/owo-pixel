@@ -141,10 +141,40 @@ pub fn pixel_ability_manifest() -> AbilityManifest {
             false,
         ),
         cmd(
-            "pixel.undo",
-            "Undo the latest atomic batch on a document.",
+            "pixel.doc_open",
+            "Open a confined workspace .opix project into an active document session.",
             obj_schema(
-                json!({ "doc_id": { "type": "string" }, "actor": { "type": "string" } }),
+                json!({ "path": { "type": "string" }, "doc_id": { "type": "string" }, "actor": { "type": "string" } }),
+                &["path"],
+            ),
+            RiskTier::Write,
+            false,
+        ),
+        cmd(
+            "pixel.doc_save",
+            "Atomically save an active document to a workspace .opix path (or trigger Pillar 5 approval outside workspace).",
+            obj_schema(
+                json!({ "doc_id": { "type": "string" }, "path": { "type": "string" }, "actor": { "type": "string" }, "approval_token": { "type": "string" } }),
+                &["doc_id", "path"],
+            ),
+            RiskTier::Write,
+            false,
+        ),
+        cmd(
+            "pixel.doc_resize",
+            "Resize an active document to deterministic integer dimensions, preserving pixels when requested.",
+            obj_schema(
+                json!({ "doc_id": { "type": "string" }, "width": { "type": "integer", "minimum": 8, "maximum": 2048 }, "height": { "type": "integer", "minimum": 8, "maximum": 2048 }, "preserve_pixels": { "type": "boolean" }, "actor": { "type": "string" } }),
+                &["doc_id", "width", "height"],
+            ),
+            RiskTier::Write,
+            false,
+        ),
+        cmd(
+            "pixel.undo",
+            "Undo the latest atomic batch on a document (optionally verifying batch_id).",
+            obj_schema(
+                json!({ "doc_id": { "type": "string" }, "actor": { "type": "string" }, "batch_id": { "type": "integer", "minimum": 0 } }),
                 &["doc_id"],
             ),
             RiskTier::Write,

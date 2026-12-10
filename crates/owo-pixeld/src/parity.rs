@@ -178,6 +178,7 @@ impl ParityToolSpec {
                     "doc_id": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "actor": { "type": "string" },
                     "op": { "type": "string", "enum": ["undo", "redo"] },
+                    "batch_id": { "type": "integer", "minimum": 0 },
                     "approval_token": { "type": "string" }
                 }),
                 &["doc_id", "op"],

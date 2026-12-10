@@ -1047,3 +1047,23 @@
   border-left-color: var(--owo-status-error, #ff6a5c);
   color: var(--owo-status-error, #ff6a5c);
 }
+
+.pixel-rpc-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  font-size: 11px;
+  background: rgba(255, 106, 92, 0.14);
+  border-bottom: 1px solid var(--owo-status-error, #ff6a5c);
+  color: var(--owo-status-error, #ff6a5c);
+}
+
+.pixel-rpc-error-banner[hidden] {
+  display: none;
+}
+
+#file-save-btn[data-dirty="true"] {
+  border-color: var(--owo-border-accent, #c8a86b);
+}

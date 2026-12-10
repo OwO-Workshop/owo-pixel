@@ -23,7 +23,14 @@ import {
   defaultExportPathForPreset,
   exportStandaloneBrowser,
 } from "./export.js";
-import { CURSOR_IDLE_HIDE_MS, LiveAgentController } from "./live-agent.js";
+import { CURSOR_IDLE_HIDE_MS, LiveAgentController, fetchRegionRgba } from "./live-agent.js";
+import {
+  UnifiedHistoryStack,
+  applyCelDelta,
+  decodeStandaloneOpix,
+  encodeStandaloneOpix,
+  unionDirtyRects,
+} from "./history.js";
 import { PaletteController, parseHexColor, rgbaToHex } from "./palette.js";
 import {
   MAX_LASSO_VERTICES,
@@ -114,7 +121,7 @@ function initEditorShell() {
   }
 
   const palette = new PaletteController({
-    docId: "doc-active",
+    docId: "",
     onChange: () => {
       syncPaletteStateMirror();
       renderPalette();
@@ -123,7 +130,12 @@ function initEditorShell() {
   });
 
   const state = {
-    docId: "doc-active",
+    docId: null,
+    connectionMode: "standalone",
+    dirty: false,
+    lastSavePath: "project.opix",
+    lastRpcError: null,
+    activeHumanDelta: null,
     activeTool: "pencil",
     activeColorIndex: palette.activeColorIndex,
     secondaryColorIndex: palette.secondaryColorIndex,
@@ -215,13 +227,33 @@ function initEditorShell() {
     const g = rgba[1] & 255;
     const b = rgba[2] & 255;
     const a = rgba[3] & 255;
-    if (
-      cel.rgba[off] === r &&
-      cel.rgba[off + 1] === g &&
-      cel.rgba[off + 2] === b &&
-      cel.rgba[off + 3] === a
-    ) {
+    const prevR = cel.rgba[off];
+    const prevG = cel.rgba[off + 1];
+    const prevB = cel.rgba[off + 2];
+    const prevA = cel.rgba[off + 3];
+    if (prevR === r && prevG === g && prevB === b && prevA === a) {
       return false;
+    }
+    if (
+      state.activeHumanDelta &&
+      state.activeHumanDelta.layerId === layerId &&
+      state.activeHumanDelta.frameIndex === frameIndex
+    ) {
+      const existing = state.activeHumanDelta.deltas.get(off);
+      if (existing) {
+        existing[4] = r;
+        existing[5] = g;
+        existing[6] = b;
+        existing[7] = a;
+      } else {
+        state.activeHumanDelta.deltas.set(off, [prevR, prevG, prevB, prevA, r, g, b, a]);
+      }
+      state.activeHumanDelta.dirtyRect = unionDirtyRects(state.activeHumanDelta.dirtyRect, {
+        x,
+        y,
+        w: 1,
+        h: 1,
+      });
     }
     cel.rgba[off] = r;
     cel.rgba[off + 1] = g;
@@ -245,6 +277,19 @@ function initEditorShell() {
   const tileToggle = document.getElementById("tile-wrap-toggle");
   const lockBadge = document.getElementById("lock-badge");
   const streamBadge = document.getElementById("stream-badge");
+  const undoBtn = document.getElementById("undo-btn");
+  const redoBtn = document.getElementById("redo-btn");
+  const fileOpenBtn = document.getElementById("file-open-btn");
+  const fileSaveBtn = document.getElementById("file-save-btn");
+  const fileOpenInput = document.getElementById("file-open-input");
+  const fileDialog = document.getElementById("file-dialog");
+  const fileDialogTitle = document.getElementById("file-dialog-title");
+  const filePathInput = document.getElementById("file-path-input");
+  const fileDialogStatus = document.getElementById("file-dialog-status");
+  const fileDialogSubmitBtn = document.getElementById("file-dialog-submit-btn");
+  const rpcErrorBanner = document.getElementById("rpc-error-banner");
+  const rpcErrorText = document.getElementById("rpc-error-text");
+  const rpcErrorDismissBtn = document.getElementById("rpc-error-dismiss-btn");
   const hudCoords = document.getElementById("hud-coords");
   const hudCanvas = document.getElementById("hud-canvas");
   const hudFrame = document.getElementById("hud-frame");
@@ -1421,14 +1466,456 @@ function initEditorShell() {
     }
   }
 
+  function reportRpcError(context, message) {
+    const text = `${context}: ${message || "daemon error"}`;
+    state.lastRpcError = { context, message: String(message || "daemon error") };
+    if (rpcErrorText) {
+      rpcErrorText.textContent = text;
+    }
+    if (rpcErrorBanner) {
+      rpcErrorBanner.hidden = false;
+    }
+    const owo = typeof globalThis.OwOUI === "object" ? globalThis.OwOUI : null;
+    if (owo && typeof owo.toast === "function") {
+      owo.toast(text, "error");
+    }
+  }
+
+  function clearRpcError() {
+    state.lastRpcError = null;
+    if (rpcErrorBanner) {
+      rpcErrorBanner.hidden = true;
+    }
+  }
+
+  rpcErrorDismissBtn?.addEventListener("click", clearRpcError);
+
+  function setDirty(flag) {
+    state.dirty = Boolean(flag);
+    if (fileSaveBtn) {
+      fileSaveBtn.dataset.dirty = String(state.dirty);
+      fileSaveBtn.textContent = state.dirty ? "Save*" : "Save";
+    }
+  }
+
+  function updateConnectionBadge(streamStatus = null) {
+    if (!streamBadge) {
+      return;
+    }
+    if (state.connectionMode === "connected" && state.docId) {
+      streamBadge.textContent =
+        streamStatus && streamStatus !== "live"
+          ? `Daemon (${streamStatus}): ${state.docId}`
+          : `Daemon: ${state.docId}`;
+    } else if (state.connectionMode === "error") {
+      streamBadge.textContent = "Daemon: Error";
+    } else if (state.connectionMode === "connecting") {
+      streamBadge.textContent = "Daemon: Connecting…";
+    } else {
+      streamBadge.textContent = "Standalone";
+    }
+  }
+
+  function setActiveDocId(docId) {
+    const normalized = typeof docId === "string" && docId.trim() ? docId.trim() : null;
+    state.docId = normalized;
+    palette.docId = normalized || "";
+    procgen.docId = normalized || "";
+    exporter.docId = normalized || "";
+    liveAgent.docId = normalized;
+    updateConnectionBadge();
+  }
+
+  function resolveDaemonCaller() {
+    const owo = typeof globalThis.OwOUI === "object" ? globalThis.OwOUI : null;
+    if (owo && typeof owo.transport === "function" && owo.transport() !== "offline" && typeof owo.call === "function") {
+      return (endpoint, body) => owo.call(endpoint, body);
+    }
+    return null;
+  }
+
+  async function callDaemonRpc(method, params) {
+    const caller = resolveDaemonCaller();
+    if (!caller) {
+      return { ok: true, mode: "standalone" };
+    }
+    try {
+      const response = await caller("/api/pixel/rpc", { method, params });
+      if (response && response.ok === false) {
+        const msg =
+          typeof response.error === "string"
+            ? response.error
+            : response.error?.message || `daemon rejected ${method}`;
+        reportRpcError(method, msg);
+        return { ok: false, mode: "daemon_error", error: msg, response };
+      }
+      return { ok: true, mode: "daemon", response, output: response?.output || response?.result || response };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      reportRpcError(method, msg);
+      return { ok: false, mode: "daemon_error", error: msg };
+    }
+  }
+
+  async function syncHumanEditsToDaemon(deltas, layerId, frameId, label = "human_stroke") {
+    if (state.connectionMode !== "connected" || !state.docId || !(deltas instanceof Map) || deltas.size === 0) {
+      return { ok: true, mode: "standalone" };
+    }
+    const w = renderer.canvasWidth;
+    const edits = [];
+    for (const [off, pair] of deltas) {
+      const pxIndex = off >> 2;
+      const x = pxIndex % w;
+      const y = (pxIndex - x) / w;
+      edits.push({ x, y, rgba: [pair[4], pair[5], pair[6], pair[7]] });
+    }
+    const MAX_CHUNK = 4096;
+    let lastRes = { ok: true, mode: "daemon" };
+    for (let i = 0; i < edits.length; i += MAX_CHUNK) {
+      const chunk = edits.slice(i, i + MAX_CHUNK);
+      lastRes = await callDaemonRpc("pixel.paint_batch", {
+        doc_id: state.docId,
+        actor: "human",
+        label,
+        layer_id: layerId,
+        frame_id: frameId,
+        edits: chunk,
+      });
+      if (!lastRes.ok) {
+        return lastRes;
+      }
+    }
+    return lastRes;
+  }
+
+  function captureDocumentSnapshot() {
+    const cels = [];
+    for (const layer of state.layers) {
+      for (let fIdx = 0; fIdx < timeline.frames.length; fIdx += 1) {
+        const cel = timeline.getCel(layer.id, fIdx);
+        if (cel && cel.rgba) {
+          cels.push({
+            layerId: layer.id,
+            frameIndex: fIdx,
+            rgba: new Uint8ClampedArray(cel.rgba),
+          });
+        }
+      }
+    }
+    return {
+      width: renderer.canvasWidth,
+      height: renderer.canvasHeight,
+      palette: palette.palette.map((c) => c.slice()),
+      layers: state.layers.map((l) => ({ ...l })),
+      activeLayerId: state.activeLayerId,
+      nextLayerId: state.nextLayerId,
+      frames: timeline.frames.map((f) => ({ id: f.id, durationMs: f.durationMs })),
+      activeFrameIndex: timeline.activeFrameIndex,
+      tags: timeline.tags.map((t) => ({ ...t })),
+      activeTag: timeline.activeTag,
+      cels,
+    };
+  }
+
+  function restoreDocumentSnapshot(snap) {
+    if (!snap || !Number.isInteger(snap.width) || !Number.isInteger(snap.height)) {
+      return false;
+    }
+    if (snap.width !== renderer.canvasWidth || snap.height !== renderer.canvasHeight) {
+      timeline.resizeCanvas(snap.width, snap.height, { preservePixels: false });
+      renderer.resizeCanvas(snap.width, snap.height, { preservePixels: false, fit: true });
+      selection.resize(snap.width, snap.height);
+      renderer.setSelectionMask(selection);
+      procgen.setDimensions(snap.width, snap.height);
+      exporter.setDimensions(snap.width, snap.height);
+    }
+    if (Array.isArray(snap.palette) && snap.palette.length > 0) {
+      palette.replacePalette(snap.palette);
+    }
+    state.layers = snap.layers.map((l) => ({ ...l }));
+    state.nextLayerId = Number.isInteger(snap.nextLayerId)
+      ? snap.nextLayerId
+      : Math.max(1, ...state.layers.map((l) => l.id)) + 1;
+    state.activeLayerId = snap.activeLayerId ?? state.layers[0]?.id ?? 1;
+
+    // Rebuild timeline layers/frames cleanly to match snapshot
+    timeline.layerIds = state.layers.map((l) => l.id);
+    timeline.activeLayerId = state.activeLayerId;
+    timeline.frames = [];
+    timeline._cels.clear();
+    timeline._celRefs.clear();
+    timeline._nextFrameId = 1;
+    timeline._nextCelId = 1;
+    for (const f of snap.frames) {
+      const created = timeline.addFrame(f.durationMs ?? 100);
+      if (Number.isInteger(f.id)) {
+        // Keep stable frame IDs when restoring snapshots
+        for (const lid of timeline.layerIds) {
+          const cid = timeline._celRefs.get(`${lid}:${created.id}`);
+          if (cid !== undefined) {
+            timeline._celRefs.delete(`${lid}:${created.id}`);
+            timeline._celRefs.set(`${lid}:${f.id}`, cid);
+          }
+        }
+        created.id = f.id;
+        timeline._nextFrameId = Math.max(timeline._nextFrameId, f.id + 1);
+      }
+    }
+    if (timeline.frames.length === 0) {
+      timeline.addFrame(100);
+    }
+    timeline.tags = Array.isArray(snap.tags) ? snap.tags.map((t) => ({ ...t })) : [];
+    timeline.activeTag = snap.activeTag ?? null;
+    timeline.seekFrame(Math.max(0, Math.min(timeline.frames.length - 1, snap.activeFrameIndex ?? 0)));
+
+    if (Array.isArray(snap.cels)) {
+      for (const c of snap.cels) {
+        const cel = timeline.getCel(c.layerId, c.frameIndex);
+        if (cel && c.rgba && cel.rgba.length === c.rgba.length) {
+          cel.rgba.set(c.rgba);
+        }
+      }
+    }
+
+    if (procgenStatus) {
+      procgenStatus.textContent = `${snap.width}×${snap.height} · ${procgen.state.clutBits}-bit`;
+    }
+    renderLayers();
+    renderTimeline();
+    compositeActiveFrameToCanvas();
+    updateViewportHud();
+    return true;
+  }
+
+  function syncHistoryButtons() {
+    if (undoBtn instanceof HTMLButtonElement) {
+      undoBtn.disabled = !history.canUndo();
+    }
+    if (redoBtn instanceof HTMLButtonElement) {
+      redoBtn.disabled = !history.canRedo();
+    }
+  }
+
+  const history = new UnifiedHistoryStack({
+    onChange: syncHistoryButtons,
+  });
+
+  function beginHumanPixelOp(label = "human_stroke") {
+    const activeFrame = timeline.frames[timeline.activeFrameIndex];
+    state.activeHumanDelta = {
+      layerId: state.activeLayerId,
+      frameIndex: timeline.activeFrameIndex,
+      frameId: activeFrame ? activeFrame.id : 1,
+      label,
+      dirtyRect: null,
+      deltas: new Map(),
+    };
+  }
+
+  let daemonRpcQueue = Promise.resolve();
+
+  function enqueueDaemonRpc(task) {
+    const next = daemonRpcQueue.then(task, task);
+    daemonRpcQueue = next.catch(() => {});
+    return next;
+  }
+
+  function commitHumanPixelOp({ syncDaemon = true } = {}) {
+    const pending = state.activeHumanDelta;
+    state.activeHumanDelta = null;
+    if (!pending || pending.deltas.size === 0) {
+      return null;
+    }
+    const daemonBatchCount = syncDaemon ? Math.max(1, Math.ceil(pending.deltas.size / 4096)) : 1;
+    const entry = history.pushCelDelta({
+      actor: "human",
+      batchId: null,
+      label: pending.label,
+      layerId: pending.layerId,
+      frameIndex: pending.frameIndex,
+      frameId: pending.frameId,
+      canvasWidth: renderer.canvasWidth,
+      canvasHeight: renderer.canvasHeight,
+      dirtyRect: pending.dirtyRect,
+      daemonBatchCount,
+      deltas: pending.deltas,
+    });
+    setDirty(true);
+    if (syncDaemon) {
+      enqueueDaemonRpc(() =>
+        syncHumanEditsToDaemon(pending.deltas, pending.layerId, pending.frameId, pending.label)
+      );
+    }
+    return entry;
+  }
+
+  async function applyHistoryStep(direction) {
+    const isRedo = direction === "redo";
+    const entry = isRedo ? history.popRedo() : history.popUndo();
+    if (!entry) {
+      return { ok: false, error: isRedo ? "nothing_to_redo" : "nothing_to_undo" };
+    }
+    if (entry.kind === "cel_delta") {
+      const cel = timeline.getCel(entry.layerId, entry.frameIndex);
+      if (cel) {
+        applyCelDelta(cel.rgba, entry.deltas, direction);
+      }
+      if (typeof entry.actor === "string" && entry.actor.startsWith("agent:")) {
+        liveAgent.markFeedBatchUndone(entry.batchId, entry.actor, !isRedo);
+        for (let i = liveAgent.undoStack.length - 1; i >= 0; i -= 1) {
+          const item = liveAgent.undoStack[i];
+          if (item.undone === isRedo && item.batchId === entry.batchId && item.actor === entry.actor) {
+            item.undone = !isRedo;
+            break;
+          }
+        }
+      }
+      state.revision += 1;
+      compositeActiveFrameToCanvas();
+      updateViewportHud();
+      setDirty(true);
+    } else if (entry.kind === "doc_state") {
+      restoreDocumentSnapshot(isRedo ? entry.afterState : entry.beforeState);
+      state.revision += 1;
+      updateViewportHud();
+      setDirty(true);
+    } else {
+      return { ok: false, error: "unsupported_history_entry" };
+    }
+
+    if (state.connectionMode === "connected" && state.docId) {
+      const rpcMethod = isRedo ? "pixel.redo" : "pixel.undo";
+      const steps =
+        entry.kind === "cel_delta" && Number.isInteger(entry.daemonBatchCount) && entry.daemonBatchCount > 1
+          ? entry.daemonBatchCount
+          : 1;
+      const rpc = await enqueueDaemonRpc(async () => {
+        let last = { ok: true, mode: "daemon" };
+        for (let i = 0; i < steps; i += 1) {
+          const params = {
+            doc_id: state.docId,
+            actor: "human",
+            ...(!isRedo && steps === 1 && Number.isInteger(entry.batchId) && entry.batchId >= 0
+              ? { batch_id: entry.batchId }
+              : {}),
+          };
+          last = await callDaemonRpc(rpcMethod, params);
+          if (!last.ok) {
+            return last;
+          }
+        }
+        return last;
+      });
+      if (!rpc.ok) {
+        return { ok: false, localApplied: true, mode: "daemon_error", error: rpc.error, entry };
+      }
+      return { ok: true, mode: "daemon", entry, response: rpc.response };
+    }
+    return { ok: true, mode: "local", entry };
+  }
+
+  const undoUnified = () => applyHistoryStep("undo");
+  const redoUnified = () => applyHistoryStep("redo");
+
   const liveAgent = new LiveAgentController({
     docId: state.docId,
     renderer,
-    onRestoreFramebuffer: () => {
-      state.revision += 1;
-      renderer.scheduleRender();
-      updateViewportHud();
+    onApplyPatch: (dirtyRect, rgba, meta) => {
+      const targetLayerId =
+        Number.isInteger(meta.layerId) && state.layers.some((l) => l.id === meta.layerId)
+          ? meta.layerId
+          : state.activeLayerId;
+      let targetFrameIndex = timeline.activeFrameIndex;
+      if (Number.isInteger(meta.frameId)) {
+        const foundIdx = timeline.frames.findIndex((f) => f.id === meta.frameId);
+        if (foundIdx >= 0) {
+          targetFrameIndex = foundIdx;
+        }
+      }
+      const cel = timeline.getCel(targetLayerId, targetFrameIndex);
+      const cw = renderer.canvasWidth;
+      const ch = renderer.canvasHeight;
+      const deltas = new Map();
+      let patched = 0;
+      if (cel && cel.rgba) {
+        for (let dy = 0; dy < dirtyRect.h; dy += 1) {
+          const cy = dirtyRect.y + dy;
+          if (cy < 0 || cy >= ch) {
+            continue;
+          }
+          for (let dx = 0; dx < dirtyRect.w; dx += 1) {
+            const cx = dirtyRect.x + dx;
+            if (cx < 0 || cx >= cw) {
+              continue;
+            }
+            const srcOff = (dy * dirtyRect.w + dx) * 4;
+            const dstOff = (cy * cw + cx) * 4;
+            const ar = rgba[srcOff];
+            const ag = rgba[srcOff + 1];
+            const ab = rgba[srcOff + 2];
+            const aa = rgba[srcOff + 3];
+            const br = cel.rgba[dstOff];
+            const bg = cel.rgba[dstOff + 1];
+            const bb = cel.rgba[dstOff + 2];
+            const ba = cel.rgba[dstOff + 3];
+            if (br !== ar || bg !== ag || bb !== ab || ba !== aa) {
+              deltas.set(dstOff, [br, bg, bb, ba, ar, ag, ab, aa]);
+              cel.rgba[dstOff] = ar;
+              cel.rgba[dstOff + 1] = ag;
+              cel.rgba[dstOff + 2] = ab;
+              cel.rgba[dstOff + 3] = aa;
+            }
+            patched += 1;
+          }
+        }
+        if (deltas.size > 0) {
+          const frameObj = timeline.frames[targetFrameIndex];
+          history.pushCelDelta(
+            {
+              actor: meta.actor,
+              batchId: meta.batchId,
+              label: meta.label,
+              layerId: targetLayerId,
+              frameIndex: targetFrameIndex,
+              frameId: frameObj ? frameObj.id : 1,
+              canvasWidth: cw,
+              canvasHeight: ch,
+              dirtyRect,
+              deltas,
+            },
+            true
+          );
+          setDirty(true);
+        }
+        compositeActiveFrameToCanvas();
+      } else {
+        patched = renderer.applyPatch(dirtyRect, rgba);
+      }
+      return { deltas, patched, layerId: targetLayerId, frameIndex: targetFrameIndex };
     },
+    onApplyUndoDelta: (target) => {
+      const extracted = history.extractAgentBatchUndo(target.batchId);
+      if (
+        extracted &&
+        (extracted.entry.canvasWidth !== renderer.canvasWidth ||
+          extracted.entry.canvasHeight !== renderer.canvasHeight)
+      ) {
+        return;
+      }
+      const layerId = extracted ? extracted.entry.layerId : target.layerId ?? state.activeLayerId;
+      const frameIndex = extracted ? extracted.entry.frameIndex : target.frameIndex ?? timeline.activeFrameIndex;
+      const deltasToApply = extracted ? extracted.safeDeltas : target.deltas;
+      const cel = timeline.getCel(layerId, frameIndex);
+      if (cel && deltasToApply instanceof Map) {
+        applyCelDelta(cel.rgba, deltasToApply, "undo");
+        compositeActiveFrameToCanvas();
+      }
+      state.revision += 1;
+      updateViewportHud();
+      setDirty(true);
+    },
+    onResolvePaletteColor: (idx) => palette.palette[idx] || [0, 0, 0, 0],
+    onRpcError: (method, msg) => reportRpcError(method, msg),
     onChange: () => {
       renderTakeoverUi();
       renderAgentFeed();
@@ -1440,7 +1927,10 @@ function initEditorShell() {
   const stream = new DirtyRectStreamClient({
     onDirtyRect: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
-      liveAgent.handlePixelEvent(ev);
+      const res = liveAgent.handlePixelEvent(ev);
+      if (res && res.hydrationPromise) {
+        res.hydrationPromise.then(() => updateViewportHud());
+      }
       updateViewportHud();
       if (
         (ev.label === "palette_set" && ev.actor !== "human") ||
@@ -1448,26 +1938,32 @@ function initEditorShell() {
         ev.kind === "undone" ||
         ev.kind === "redone"
       ) {
-        void palette.syncFromDaemon();
+        palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err));
       }
     },
     onDocChanged: (ev) => {
       state.revision = Math.max(state.revision, ev.revision);
+      if (typeof ev.doc_id === "string" && ev.doc_id && !state.docId) {
+        setActiveDocId(ev.doc_id);
+      }
       updateViewportHud();
-      void palette.syncFromDaemon();
+      palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err));
     },
     onLockChanged: (ev) => {
       liveAgent.syncLockFromDaemon(ev);
     },
     onStatus: (status) => {
-      if (streamBadge) {
-        streamBadge.textContent = `Stream: ${status}`;
+      if (status === "standalone") {
+        state.connectionMode = "standalone";
+      } else if (status === "error" || status === "unauthorized" || status === "rejected") {
+        state.connectionMode = "error";
       }
+      updateConnectionBadge(status);
     },
   });
 
   const procgen = new ProcgenPanelController({
-    docId: state.docId,
+    docId: state.docId || "",
     width: renderer.canvasWidth,
     height: renderer.canvasHeight,
     onPreview: (dirtyRect, rgba) => {
@@ -1477,7 +1973,7 @@ function initEditorShell() {
   });
 
   const exporter = new ExportDialogController({
-    docId: state.docId,
+    docId: state.docId || "",
     width: renderer.canvasWidth,
     height: renderer.canvasHeight,
     localExporter: (params) =>
@@ -1515,6 +2011,7 @@ function initEditorShell() {
       endPointerGesture(null);
     }
 
+    const beforeState = captureDocumentSnapshot();
     timeline.resizeCanvas(check.width, check.height, { preservePixels });
     renderer.resizeCanvas(check.width, check.height, { preservePixels: false, fit: true });
     selection.resize(check.width, check.height);
@@ -1531,7 +2028,182 @@ function initEditorShell() {
     }
     compositeActiveFrameToCanvas();
     updateViewportHud();
+
+    const afterState = captureDocumentSnapshot();
+    if (!options.skipHistory) {
+      history.pushDocState({
+        actor: "human",
+        label: mode === "new" ? "new_canvas" : "resize_canvas",
+        beforeState,
+        afterState,
+      });
+    }
+    setDirty(mode !== "new");
+
+    if (state.connectionMode === "connected" && state.docId) {
+      enqueueDaemonRpc(() =>
+        callDaemonRpc("pixel.doc_resize", {
+          doc_id: state.docId,
+          width: check.width,
+          height: check.height,
+          preserve_pixels: preservePixels,
+          actor: "human",
+        })
+      );
+    }
     return { ok: true, width: check.width, height: check.height, mode };
+  }
+
+  async function saveProject(path = null) {
+    const targetPath = (typeof path === "string" && path.trim()) || state.lastSavePath || "project.opix";
+    if (state.connectionMode === "connected" && state.docId) {
+      const res = await enqueueDaemonRpc(() =>
+        callDaemonRpc("pixel.doc_save", {
+          doc_id: state.docId,
+          actor: "human",
+          path: targetPath,
+        })
+      );
+      if (res.ok) {
+        state.lastSavePath = targetPath;
+        setDirty(false);
+        return { ok: true, mode: "daemon", path: res.output?.path || targetPath, output: res.output };
+      }
+      return res;
+    }
+    // Standalone browser .opix download
+    const bytes = encodeStandaloneOpix(captureDocumentSnapshot());
+    const filename = targetPath.endsWith(".opix") ? targetPath.split("/").pop() : `${targetPath.split("/").pop()}.opix`;
+    if (typeof Blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || "project.opix";
+      document.body?.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    state.lastSavePath = filename || "project.opix";
+    setDirty(false);
+    return { ok: true, mode: "browser_download", filename: state.lastSavePath, bytes: bytes.length };
+  }
+
+  async function openProjectFromBytes(rawBytes) {
+    const decoded = decodeStandaloneOpix(rawBytes);
+    if (!decoded.ok) {
+      reportRpcError("open .opix", decoded.error);
+      return decoded;
+    }
+    restoreDocumentSnapshot(decoded.doc);
+    history.clear();
+    liveAgent.clearUndoHistory();
+    state.revision += 1;
+    setDirty(false);
+    updateViewportHud();
+    return { ok: true, mode: "standalone", width: decoded.doc.width, height: decoded.doc.height };
+  }
+
+  async function openProjectFromPath(path) {
+    if (state.connectionMode !== "connected") {
+      return { ok: false, error: "daemon not connected; use browser file picker in standalone mode" };
+    }
+    const res = await callDaemonRpc("pixel.doc_open", { actor: "human", path });
+    if (!res.ok || !res.output) {
+      return res;
+    }
+    const out = res.output;
+    setActiveDocId(out.doc_id);
+    const w = out.width;
+    const h = out.height;
+    const layers =
+      Array.isArray(out.layers) && out.layers.length > 0
+        ? out.layers.map((l) => ({
+            id: l.id,
+            name: l.name,
+            visible: Boolean(l.visible),
+            locked: Boolean(l.locked),
+            opacity: l.opacity ?? 255,
+            blendMode: l.blend_mode || "normal",
+          }))
+        : [{ id: 1, name: "Layer 1", visible: true, locked: false, opacity: 255, blendMode: "normal" }];
+    const frames =
+      Array.isArray(out.frames) && out.frames.length > 0
+        ? out.frames.map((f) => ({ id: f.id, durationMs: f.duration_ms ?? 100 }))
+        : [{ id: 1, durationMs: 100 }];
+
+    // Hydrate cel pixels from daemon via shared chunked pixel.read_region helper
+    const caller = resolveDaemonCaller();
+    const cels = [];
+    for (const layer of layers) {
+      for (let fIdx = 0; fIdx < frames.length; fIdx += 1) {
+        try {
+          const fetched = await fetchRegionRgba(caller, {
+            docId: out.doc_id,
+            layerId: layer.id,
+            frameId: frames[fIdx].id,
+            rect: { x: 0, y: 0, w, h },
+            resolvePaletteColor: (idx) => (Array.isArray(out.palette) && out.palette[idx]) || [0, 0, 0, 0],
+          });
+          if (!fetched.ok) {
+            return { ok: false, error: fetched.error || "failed to hydrate opened document pixels" };
+          }
+          cels.push({ layerId: layer.id, frameIndex: fIdx, rgba: fetched.rgba });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          reportRpcError("pixel.read_region", msg);
+          return { ok: false, error: msg };
+        }
+      }
+    }
+
+    restoreDocumentSnapshot({
+      width: w,
+      height: h,
+      palette: Array.isArray(out.palette) ? out.palette : palette.palette,
+      layers,
+      activeLayerId: layers[0].id,
+      nextLayerId: Math.max(...layers.map((l) => l.id)) + 1,
+      frames,
+      activeFrameIndex: 0,
+      tags: Array.isArray(out.tags) ? out.tags : [],
+      activeTag: null,
+      cels,
+    });
+    history.clear();
+    liveAgent.clearUndoHistory();
+    state.lastSavePath = path;
+    setDirty(false);
+    return { ok: true, mode: "daemon", docId: out.doc_id, width: w, height: h };
+  }
+
+  async function bootstrapDaemonSession() {
+    const caller = resolveDaemonCaller();
+    if (!caller) {
+      state.connectionMode = "standalone";
+      setActiveDocId(null);
+      return { ok: true, mode: "standalone" };
+    }
+    state.connectionMode = "connecting";
+    updateConnectionBadge();
+    const res = await callDaemonRpc("pixel.doc_create", {
+      width: renderer.canvasWidth,
+      height: renderer.canvasHeight,
+      color_mode: "rgba32",
+      actor: "human",
+    });
+    if (!res.ok || !res.output?.doc_id) {
+      state.connectionMode = "error";
+      updateConnectionBadge();
+      return { ok: false, mode: "daemon_error", error: res.error || "failed to create daemon document" };
+    }
+    state.connectionMode = "connected";
+    setActiveDocId(res.output.doc_id);
+    clearRpcError();
+    stream.connect();
+    palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err));
+    return { ok: true, mode: "daemon", docId: res.output.doc_id };
   }
 
   let lastProcgenClutKey = null;
@@ -1972,24 +2644,25 @@ function initEditorShell() {
     }
     const cel = timeline.getCel(state.activeLayerId, timeline.activeFrameIndex);
     if (cel && cel.rgba.length === previewRes.rgba.length) {
-      if (selection.hasSelection()) {
-        const w = renderer.canvasWidth;
-        const h = renderer.canvasHeight;
-        for (let y = 0; y < h; y += 1) {
-          for (let x = 0; x < w; x += 1) {
-            if (!selection.contains(x, y)) {
-              continue;
-            }
-            const off = (y * w + x) * 4;
-            cel.rgba[off] = previewRes.rgba[off];
-            cel.rgba[off + 1] = previewRes.rgba[off + 1];
-            cel.rgba[off + 2] = previewRes.rgba[off + 2];
-            cel.rgba[off + 3] = previewRes.rgba[off + 3];
+      beginHumanPixelOp(`procgen:${previewRes.params.preset}`);
+      const w = renderer.canvasWidth;
+      const h = renderer.canvasHeight;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          if (selection.hasSelection() && !selection.contains(x, y)) {
+            continue;
           }
+          const off = (y * w + x) * 4;
+          writeCelPixel(state.activeLayerId, timeline.activeFrameIndex, x, y, [
+            previewRes.rgba[off],
+            previewRes.rgba[off + 1],
+            previewRes.rgba[off + 2],
+            previewRes.rgba[off + 3],
+          ]);
         }
-      } else {
-        cel.rgba.set(previewRes.rgba);
       }
+      // Record in unified history without sending duplicate paint_batch (procgen.applyToDaemon sends noise_generate)
+      commitHumanPixelOp({ syncDaemon: false });
       state.revision += 1;
       compositeActiveFrameToCanvas();
       updateViewportHud();
@@ -2003,7 +2676,9 @@ function initEditorShell() {
       procgenStatus.textContent = res.ok ? `Applied (${res.mode})` : `Err: ${res.error}`;
     }
     if (res.ok && res.mode === "daemon") {
-      void palette.syncFromDaemon();
+      palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err));
+    } else if (!res.ok) {
+      reportRpcError("pixel.noise_generate", res.error);
     }
   });
 
@@ -2469,10 +3144,12 @@ function initEditorShell() {
         wrap: renderer.tileWrap,
         selection,
       });
+      beginHumanPixelOp("fill");
       let wrote = 0;
       for (const [fx, fy] of coords) {
         wrote += plotToolPixel(fx, fy, { isEraser: false, useSecondary });
       }
+      commitHumanPixelOp();
       if (wrote > 0) {
         state.revision += 1;
         compositeActiveFrameToCanvas();
@@ -2503,10 +3180,12 @@ function initEditorShell() {
         renderer.scheduleRender();
       } else if (phase === "up" && state.dragOrigin) {
         const pts = rasterizeShapeTool(state.activeTool, state.dragOrigin.x, state.dragOrigin.y, dx, dy);
+        beginHumanPixelOp(state.activeTool);
         let wrote = 0;
         for (const [px, py] of pts) {
           wrote += plotToolPixel(px, py, { isEraser: false, useSecondary });
         }
+        commitHumanPixelOp();
         state.dragOrigin = null;
         state.lastShapeEnd = null;
         renderer.clearToolPreview();
@@ -2618,6 +3297,9 @@ function initEditorShell() {
         applyPointerToolAt({ x: clampedX, y: clampedY, rawX: clampedX, rawY: clampedY, inBounds: true }, state.drawingSecondary, "up");
       }
     }
+    if (state.activeHumanDelta) {
+      commitHumanPixelOp();
+    }
     const hadPreview = renderer.selectionPreview !== null || renderer.toolPreview !== null;
     renderer.setSelectionPreview(null);
     renderer.clearToolPreview();
@@ -2637,12 +3319,108 @@ function initEditorShell() {
     state.strokeTarget = null;
   }
 
+  // Toolbar Undo/Redo & .opix Save/Open controls
+  undoBtn?.addEventListener("click", () => {
+    undoUnified();
+  });
+  redoBtn?.addEventListener("click", () => {
+    redoUnified();
+  });
+
+  let fileDialogMode = "save";
+
+  function openFileDialog(mode) {
+    fileDialogMode = mode === "open" ? "open" : "save";
+    if (state.connectionMode !== "connected") {
+      if (fileDialogMode === "save") {
+        saveProject(state.lastSavePath).catch((err) => reportRpcError("save .opix", err?.message || err));
+      } else if (fileOpenInput instanceof HTMLInputElement) {
+        fileOpenInput.value = "";
+        fileOpenInput.click();
+      }
+      return;
+    }
+    if (fileDialogTitle) {
+      fileDialogTitle.textContent = fileDialogMode === "open" ? "Open .opix Project" : "Save .opix Project";
+    }
+    if (fileDialogSubmitBtn) {
+      fileDialogSubmitBtn.textContent = fileDialogMode === "open" ? "Open" : "Save";
+    }
+    if (filePathInput instanceof HTMLInputElement) {
+      filePathInput.value = state.lastSavePath || "project.opix";
+    }
+    if (fileDialogStatus) {
+      fileDialogStatus.textContent = "Confined to workspace root";
+      fileDialogStatus.dataset.tone = "neutral";
+    }
+    if (fileDialog instanceof HTMLDialogElement && typeof fileDialog.showModal === "function") {
+      fileDialog.showModal();
+    }
+  }
+
+  const closeFileDialog = () => {
+    if (fileDialog instanceof HTMLDialogElement && fileDialog.open) {
+      fileDialog.close();
+    }
+  };
+
+  fileOpenBtn?.addEventListener("click", () => openFileDialog("open"));
+  fileSaveBtn?.addEventListener("click", () => openFileDialog("save"));
+  document.getElementById("file-dialog-close-btn")?.addEventListener("click", closeFileDialog);
+  document.getElementById("file-dialog-cancel-btn")?.addEventListener("click", closeFileDialog);
+  fileDialogSubmitBtn?.addEventListener("click", async () => {
+    const path = filePathInput instanceof HTMLInputElement ? filePathInput.value.trim() : "";
+    if (!path) {
+      if (fileDialogStatus) {
+        fileDialogStatus.textContent = "Rejected: path cannot be empty";
+        fileDialogStatus.dataset.tone = "error";
+      }
+      return;
+    }
+    const res = fileDialogMode === "open" ? await openProjectFromPath(path) : await saveProject(path);
+    if (!res.ok) {
+      if (fileDialogStatus) {
+        fileDialogStatus.textContent = `Rejected: ${res.error}`;
+        fileDialogStatus.dataset.tone = "error";
+      }
+      return;
+    }
+    if (fileDialogStatus) {
+      fileDialogStatus.textContent = fileDialogMode === "open" ? `Opened: ${path}` : `Saved: ${path}`;
+      fileDialogStatus.dataset.tone = "ok";
+    }
+    closeFileDialog();
+  });
+
+  if (fileOpenInput instanceof HTMLInputElement) {
+    fileOpenInput.addEventListener("change", async () => {
+      const file = fileOpenInput.files && fileOpenInput.files[0];
+      if (!file) {
+        return;
+      }
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        await openProjectFromBytes(buf);
+      } catch (err) {
+        reportRpcError("open .opix", err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
+
+  // Unsaved-changes guard on page unload
+  window.addEventListener("beforeunload", (ev) => {
+    if (state.dirty) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+  });
+
   // Instant Human Takeover Lock release, atomic Cmd+Z undo button & collapsible live feed
   takeoverReleaseBtn?.addEventListener("click", () => {
-    void liveAgent.releaseTakeover("human");
+    liveAgent.releaseTakeover("human");
   });
   agentUndoBtn?.addEventListener("click", () => {
-    void liveAgent.undoLatestAgentBatch();
+    liveAgent.undoLatestAgentBatch();
   });
   agentFeedToggle?.addEventListener("click", () => {
     if (!agentFeedList) {
@@ -2670,10 +3448,13 @@ function initEditorShell() {
     const useSecondary = ev.button === 2;
     // Capture pointer coordinate BEFORE showing #takeover-banner so layout shift cannot offset the stroke.
     const pt = canvasPointFromEvent(ev);
-    void liveAgent.engageTakeover("pointer_down");
+    liveAgent.engageTakeover("pointer_down");
     canvas.setPointerCapture?.(ev.pointerId);
     state.drawing = state.activeTool !== "eyedropper" && state.activeTool !== "wand" && state.activeTool !== "fill";
     state.drawingSecondary = useSecondary;
+    if (state.activeTool === "pencil" || state.activeTool === "eraser") {
+      beginHumanPixelOp(state.activeTool);
+    }
     applyPointerToolAt(pt, useSecondary, "down");
   });
 
@@ -2709,21 +3490,45 @@ function initEditorShell() {
     const anyDialogOpen =
       (exportDialog instanceof HTMLDialogElement && exportDialog.open) ||
       (canvasSizeDialog instanceof HTMLDialogElement && canvasSizeDialog.open) ||
-      (timelineTagDialog instanceof HTMLDialogElement && timelineTagDialog.open);
-    // Single-keystroke Cmd+Z / Ctrl+Z atomic ActorId::Agent batch undo
-    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "z") {
-      if (anyDialogOpen) {
-        return;
+      (timelineTagDialog instanceof HTMLDialogElement && timelineTagDialog.open) ||
+      (fileDialog instanceof HTMLDialogElement && fileDialog.open);
+
+    // Pillar 4/5 safety guarantee: Escape ALWAYS engages Instant Human Takeover Lock immediately,
+    // even when focus is inside <input>, <select>, or <textarea>.
+    if (ev.key === "Escape" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      endPointerGesture(null);
+      liveAgent.engageTakeover("escape_key");
+      if (!anyDialogOpen) {
+        ev.preventDefault();
       }
-      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) {
-        return;
-      }
-      ev.preventDefault();
-      void liveAgent.undoLatestAgentBatch();
       return;
     }
-    // Selection shortcuts: Cmd/Ctrl+A (Select All), Cmd/Ctrl+D (Clear), Cmd/Ctrl+Shift+I (Invert)
+
+    // Unified Human + Agent Undo / Redo & File Save/Open shortcuts
     if ((ev.metaKey || ev.ctrlKey) && !ev.altKey) {
+      const lower = ev.key.toLowerCase();
+      if (!anyDialogOpen && !(ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement)) {
+        if (!ev.shiftKey && lower === "z") {
+          ev.preventDefault();
+          undoUnified();
+          return;
+        }
+        if ((ev.shiftKey && lower === "z") || (!ev.shiftKey && lower === "y")) {
+          ev.preventDefault();
+          redoUnified();
+          return;
+        }
+      }
+      if (!ev.shiftKey && lower === "s") {
+        ev.preventDefault();
+        openFileDialog("save");
+        return;
+      }
+      if (!ev.shiftKey && lower === "o") {
+        ev.preventDefault();
+        openFileDialog("open");
+        return;
+      }
       if (anyDialogOpen) {
         return;
       }
@@ -2734,7 +3539,6 @@ function initEditorShell() {
       ) {
         return;
       }
-      const lower = ev.key.toLowerCase();
       if (!ev.shiftKey && lower === "a") {
         ev.preventDefault();
         runSelectAll();
@@ -2762,12 +3566,6 @@ function initEditorShell() {
       ev.target instanceof HTMLInputElement ||
       ev.target instanceof HTMLTextAreaElement
     ) {
-      return;
-    }
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      endPointerGesture(null);
-      void liveAgent.engageTakeover("escape_key");
       return;
     }
     const upper = ev.key.toUpperCase();
@@ -2829,11 +3627,11 @@ function initEditorShell() {
   renderAgentFeed();
   compositeActiveFrameToCanvas();
   syncCanvasSize();
+  syncHistoryButtons();
   updateViewportHud();
-  stream.connect();
-  void palette.syncFromDaemon();
+  bootstrapDaemonSession().catch((err) => reportRpcError("bootstrap", err?.message || err));
 
-  // Expose shell handle for PIX-14/PIX-15/PIX-34 hooks and deterministic verification
+  // Expose shell handle for PIX-14/PIX-15/PIX-34/PIX-40 hooks and deterministic verification
   globalThis.__owoPixelShell = Object.freeze({
     renderer,
     stream,
@@ -2844,7 +3642,15 @@ function initEditorShell() {
     procgen,
     exporter,
     liveAgent,
+    history,
     resizeDocument,
+    undoUnified,
+    redoUnified,
+    saveProject,
+    openProjectFromPath,
+    openProjectFromBytes,
+    bootstrapDaemonSession,
+    setActiveDocId,
     timelineOps: Object.freeze({
       refreshTimelineView,
     }),

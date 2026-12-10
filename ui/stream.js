@@ -66,8 +66,37 @@ export function parsePixelEvent(raw) {
     cursor,
     pixel_diff_count: Number.isInteger(raw.pixel_diff_count) && raw.pixel_diff_count >= 0 ? raw.pixel_diff_count : null,
     ts_ms: Number.isFinite(raw.ts_ms) ? Math.trunc(raw.ts_ms) : null,
+    epoch:
+      typeof raw.epoch === "string" || Number.isInteger(raw.epoch)
+        ? String(raw.epoch)
+        : typeof raw.session_id === "string"
+          ? raw.session_id
+          : null,
     rgba,
   };
+}
+
+/** Parse complete SSE frames from a text buffer, returning { events, remainder }. */
+export function parseSseBuffer(buffer) {
+  const events = [];
+  const normalized = buffer.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const remainder = blocks.pop() ?? "";
+  for (const block of blocks) {
+    if (!block.trim()) {
+      continue;
+    }
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push(dataLines.join("\n"));
+    }
+  }
+  return { events, remainder };
 }
 
 /** Monotonic event stream subscriber for live DirtyRect mirroring and deterministic replay. */
@@ -80,9 +109,19 @@ export class DirtyRectStreamClient {
     this._onStatus = typeof h.onStatus === "function" ? h.onStatus : null;
 
     this.lastSeq = -1;
+    this.epoch = null;
     this.eventsApplied = 0;
     this.eventsDropped = 0;
     this._eventSource = null;
+    this._abortController = null;
+    this._reconnectTimer = null;
+    this._reconnectAttempt = 0;
+  }
+
+  /** Reset sequence tracking (e.g. on reconnect or daemon restart). */
+  resetSequence() {
+    this.lastSeq = -1;
+    this.epoch = null;
   }
 
   /** Ingest a single daemon notification; drops stale/duplicate seqs fail-closed. */
@@ -91,6 +130,12 @@ export class DirtyRectStreamClient {
     if (!ev) {
       this.eventsDropped += 1;
       return false;
+    }
+    if (ev.epoch !== null) {
+      if (this.epoch !== null && ev.epoch !== this.epoch) {
+        this.lastSeq = -1;
+      }
+      this.epoch = ev.epoch;
     }
     if (ev.seq <= this.lastSeq) {
       this.eventsDropped += 1;
@@ -126,14 +171,38 @@ export class DirtyRectStreamClient {
   /** Subscribe to same-origin owo-pixeld SSE stream when hosted by owo-control. */
   connect(endpoint = "/api/pixel/events") {
     this.disconnect();
+    // Always reset monotonic seq on fresh connection so daemon restarts (seq restarting at 0/1) are never dropped.
+    this.resetSequence();
     const owo = typeof globalThis.OwOUI === "object" ? globalThis.OwOUI : null;
     const mode = owo && typeof owo.transport === "function" ? owo.transport() : "offline";
-    if (mode === "offline" || typeof globalThis.EventSource !== "function") {
-      this._emitStatus("local");
+    if (mode === "offline") {
+      this._emitStatus("standalone");
       return false;
     }
     if (typeof endpoint !== "string" || !endpoint.startsWith("/") || endpoint.startsWith("//") || endpoint.includes("..")) {
       this._emitStatus("rejected");
+      return false;
+    }
+
+    // Loopback (127.0.0.1) requires X-OwO-Token header auth, which EventSource cannot send.
+    if (mode === "loopback") {
+      const token = owo && typeof owo.getToken === "function" ? owo.getToken() : null;
+      if (!token) {
+        this._emitStatus("unauthorized");
+        return false;
+      }
+      if (typeof globalThis.fetch !== "function") {
+        this._emitStatus("standalone");
+        return false;
+      }
+      const controller = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+      this._abortController = controller;
+      this._connectFetchSse(endpoint, token, controller);
+      return true;
+    }
+
+    if (typeof globalThis.EventSource !== "function") {
+      this._emitStatus("standalone");
       return false;
     }
     const source = new globalThis.EventSource(endpoint);
@@ -149,17 +218,103 @@ export class DirtyRectStreamClient {
     source.addEventListener(TOPIC_DIRTY_RECT, onMessage);
     source.addEventListener(TOPIC_DOC_CHANGED, onMessage);
     source.addEventListener(TOPIC_LOCK_CHANGED, onMessage);
-    source.addEventListener("open", () => this._emitStatus("live"));
+    source.addEventListener("open", () => {
+      this.resetSequence();
+      this._emitStatus("live");
+    });
     source.addEventListener("error", () => this._emitStatus("reconnecting"));
     this._eventSource = source;
     return true;
   }
 
+  _scheduleReconnect(endpoint, token) {
+    if (this._reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(8000, 500 * Math.pow(2, Math.min(this._reconnectAttempt, 4)));
+    this._reconnectAttempt += 1;
+    this._emitStatus("reconnecting");
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._abortController && this._abortController.signal.aborted) {
+        return;
+      }
+      this.resetSequence();
+      const controller = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+      this._abortController = controller;
+      this._connectFetchSse(endpoint, token, controller);
+    }, delayMs);
+    if (this._reconnectTimer && typeof this._reconnectTimer.unref === "function") {
+      this._reconnectTimer.unref();
+    }
+  }
+
+  _connectFetchSse(endpoint, token, controller) {
+    const fetchInit = {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+        "X-OwO-Token": token,
+      },
+      credentials: "same-origin",
+      ...(controller ? { signal: controller.signal } : {}),
+    };
+    Promise.resolve(globalThis.fetch(endpoint, fetchInit))
+      .then(async (response) => {
+        if (!response || !response.ok) {
+          this._emitStatus("error");
+          return;
+        }
+        this._reconnectAttempt = 0;
+        this._emitStatus("live");
+        const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+        if (!reader) {
+          return;
+        }
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const { events, remainder } = parseSseBuffer(buffer);
+          buffer = remainder;
+          for (const dataStr of events) {
+            try {
+              const parsed = JSON.parse(dataStr);
+              this.ingestEvent(parsed);
+            } catch (_err) {
+              this.eventsDropped += 1;
+            }
+          }
+        }
+        if (!controller || !controller.signal.aborted) {
+          this._scheduleReconnect(endpoint, token);
+        }
+      })
+      .catch(() => {
+        if (!controller || !controller.signal.aborted) {
+          this._scheduleReconnect(endpoint, token);
+        }
+      });
+  }
+
   disconnect() {
+    if (this._reconnectTimer !== null) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnectAttempt = 0;
     if (this._eventSource && typeof this._eventSource.close === "function") {
       this._eventSource.close();
     }
     this._eventSource = null;
+    if (this._abortController && typeof this._abortController.abort === "function") {
+      this._abortController.abort();
+    }
+    this._abortController = null;
   }
 
   _emitStatus(state) {
