@@ -14,7 +14,6 @@ import {
   DirtyRectStreamClient,
   TOPIC_DIRTY_RECT,
   TOPIC_DOC_CHANGED,
-  TOPIC_LOCK_CHANGED,
 } from "../ui/stream.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -129,26 +128,25 @@ async function runLiveSseIntegrationTest() {
     assert.equal(delivered[1].topic, TOPIC_DIRTY_RECT);
     assert.equal(delivered[1].seq, 2);
 
-    // 3. Lag/eviction event -> structured lag_evicted + resync hook.
+    // 3. Canonical Envelope::Notify-shaped lag/eviction event -> structured lag_evicted + resync hook.
     activeRes.write(
       `data: ${JSON.stringify({
         method: "event.lagged",
-        reason: "subscriber_queue_full",
-        resync_required: true,
-        dropped_seq: 99,
+        params: { dropped_count: 3, next_seq: 99 },
       })}\n\n`
     );
     await waitFor(() => errors.some((e) => e.kind === "lag_evicted"));
     const lagErr = errors.find((e) => e.kind === "lag_evicted");
     assert.equal(lagErr.resyncRequired, true);
+    assert.equal(lagErr.droppedCount, 3);
+    assert.equal(lagErr.nextSeq, 99);
 
-    // 4. Transport error (abrupt socket destroy) -> structured transport_error + reconnect.
+    // 4. Transport error (abrupt socket destroy) -> structured transport_error + resync + reconnect.
+    const resyncsBeforeDestroy = resyncs.length;
     activeRes.destroy(new Error("simulated reset"));
-    await waitFor(() => errors.some((e) => e.kind === "transport_error") || statuses.includes("reconnecting"));
-    assert.ok(
-      errors.some((e) => e.kind === "transport_error") || statuses.includes("reconnecting"),
-      "expected transport_error or reconnecting status on abrupt disconnect"
-    );
+    await waitFor(() => errors.some((e) => e.kind === "transport_error"));
+    assert.ok(client.transportErrors >= 1, "expected transportErrors >= 1 on abrupt disconnect");
+    assert.ok(resyncs.length > resyncsBeforeDestroy, "expected onResync on abrupt disconnect");
 
     // 5. HTTP 503 error -> structured http_error + error status.
     client.disconnect();
@@ -159,6 +157,37 @@ async function runLiveSseIntegrationTest() {
     assert.equal(httpErr.status, 503);
     assert.equal(httpErr.resyncRequired, true);
     assert.ok(statuses.includes("error"), "expected error status on HTTP 503");
+
+    // 5b. EventSource mode: named `event.lagged` listener and `error` transportErrors counter.
+    client.disconnect();
+    const listeners = new Map();
+    const prevEventSource = globalThis.EventSource;
+    globalThis.OwOUI = { transport: () => "native" };
+    globalThis.EventSource = class MockEventSource {
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      }
+      close() {}
+    };
+    const esErrors = [];
+    const esClient = new DirtyRectStreamClient({ onError: (e) => esErrors.push(e) });
+    assert.equal(esClient.connect("/api/pixel/events"), true);
+    assert.equal(typeof listeners.get("event.lagged"), "function");
+    listeners.get("event.lagged")({
+      data: JSON.stringify({ method: "event.lagged", params: { dropped_count: 2, next_seq: 12 } }),
+    });
+    assert.equal(esErrors[0].kind, "lag_evicted");
+    assert.equal(esErrors[0].droppedCount, 2);
+    assert.equal(esErrors[0].nextSeq, 12);
+    listeners.get("error")(new Error("es disconnect"));
+    assert.equal(esClient.transportErrors, 1);
+    assert.equal(esErrors[1].kind, "transport_error");
+    esClient.disconnect();
+    if (prevEventSource === undefined) {
+      delete globalThis.EventSource;
+    } else {
+      globalThis.EventSource = prevEventSource;
+    }
 
     // 6. Verify ui/app.js no longer silently swallows daemonRpcQueue rejections.
     const appJs = readFileSync(path.resolve(__dirname, "../ui/app.js"), "utf8");

@@ -218,11 +218,14 @@ export class DirtyRectStreamClient {
     source.addEventListener(TOPIC_DIRTY_RECT, onMessage);
     source.addEventListener(TOPIC_DOC_CHANGED, onMessage);
     source.addEventListener(TOPIC_LOCK_CHANGED, onMessage);
+    source.addEventListener("event.lagged", onMessage);
+    source.addEventListener("pixel.stream.lagged", onMessage);
     source.addEventListener("open", () => {
       this.resetSequence();
       this._emitStatus("live");
     });
     source.addEventListener("error", (err) => {
+      this.transportErrors += 1;
       this._emitError("transport_error", err instanceof Error ? err : new Error("EventSource stream error"), {
         endpoint,
         source: "eventsource",
@@ -249,11 +252,20 @@ export class DirtyRectStreamClient {
       return false;
     }
     if (parsed && typeof parsed === "object" && (parsed.method === "event.lagged" || parsed.topic === "pixel.stream.lagged")) {
-      const reason = typeof parsed.reason === "string" ? parsed.reason : "subscriber_queue_full";
+      const meta = parsed.params && typeof parsed.params === "object" ? parsed.params : parsed;
+      const droppedCount = Number.isInteger(meta.dropped_count) && meta.dropped_count > 0 ? meta.dropped_count : 1;
+      const nextSeq = Number.isInteger(meta.next_seq)
+        ? meta.next_seq
+        : Number.isInteger(meta.dropped_seq)
+          ? meta.dropped_seq
+          : null;
+      const reason = typeof meta.reason === "string" ? meta.reason : "subscriber_queue_full";
       this._emitError("lag_evicted", new Error(`event stream lagged: ${reason}`), {
         source,
         reason,
-        droppedSeq: Number.isInteger(parsed.dropped_seq) ? parsed.dropped_seq : null,
+        droppedCount,
+        nextSeq,
+        droppedSeq: nextSeq,
         resyncRequired: true,
       });
       return false;
@@ -295,6 +307,9 @@ export class DirtyRectStreamClient {
     };
     Promise.resolve(globalThis.fetch(endpoint, fetchInit))
       .then(async (response) => {
+        if (controller && controller.signal.aborted) {
+          return;
+        }
         if (!response || !response.ok) {
           const status = response ? response.status : 0;
           this.transportErrors += 1;
@@ -306,12 +321,19 @@ export class DirtyRectStreamClient {
           this._emitStatus("error");
           return;
         }
-        this._reconnectAttempt = 0;
-        this._emitStatus("live");
         const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
         if (!reader) {
+          this.transportErrors += 1;
+          this._emitError("transport_error", new Error("SSE response body is not readable"), {
+            endpoint,
+            source: "fetch_sse",
+            resyncRequired: true,
+          });
+          this._emitStatus("error");
           return;
         }
+        this._reconnectAttempt = 0;
+        this._emitStatus("live");
         const decoder = new TextDecoder();
         let buffer = "";
         while (true) {
@@ -327,6 +349,13 @@ export class DirtyRectStreamClient {
           }
         }
         if (!controller || !controller.signal.aborted) {
+          this.transportErrors += 1;
+          this._emitError("transport_error", new Error("SSE stream closed unexpectedly"), {
+            endpoint,
+            source: "fetch_sse",
+            attempt: this._reconnectAttempt,
+            resyncRequired: true,
+          });
           this._scheduleReconnect(endpoint, token);
         }
       })

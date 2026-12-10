@@ -20,8 +20,8 @@ use owo_pixeld::control::{
     DaemonOptions, DaemonServer, EventHub, PublishReport, SUBSCRIBER_QUEUE_CAP,
 };
 use owo_pixeld::ctl::{
-    ClientIdentity, CtlClient, Envelope, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
+    ClientIdentity, CtlClient, Envelope, EventLaggedParams, HelloParams, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
 };
 use owo_pixeld::engine::PixelEventNotification;
 use owo_pixeld::error::DaemonError;
@@ -219,24 +219,34 @@ fn live_daemon_event_stream_delivery_lag_eviction_and_disconnect() {
         "expected non-zero lagged count in health.get, got: {detail_lagged}"
     );
 
-    // Drain slow_sub and verify it receives an explicit `event.lagged` notification.
+    // Drain slow_sub and verify it receives a canonical `owo-ctl/v1` `event.lagged` notification
+    // with ZERO stale `event.emit` frames delivered after it.
     slow_sub
         .set_read_timeout(Some(Duration::from_millis(250)))
         .expect("slow timeout");
     let mut saw_lagged_notice = false;
+    let mut emits_after_lagged = 0usize;
     for _ in 0..(fast_received + 16) {
         match slow_sub.recv_envelope() {
             Ok(Envelope::Notify { method, params, .. }) if method == "event.lagged" => {
-                assert_eq!(
-                    params.get("reason").and_then(Value::as_str),
-                    Some("subscriber_queue_full")
+                let parsed: EventLaggedParams = serde_json::from_value(Value::Object(params))
+                    .expect(
+                        "event.lagged params must match canonical owo-ctl/v1 EventLaggedParams",
+                    );
+                assert!(
+                    parsed.dropped_count >= 1,
+                    "expected dropped_count >= 1, got {}",
+                    parsed.dropped_count
                 );
-                assert_eq!(
-                    params.get("resync_required").and_then(Value::as_bool),
-                    Some(true)
+                assert!(
+                    parsed.next_seq >= 1,
+                    "expected next_seq >= 1, got {}",
+                    parsed.next_seq
                 );
                 saw_lagged_notice = true;
-                break;
+            }
+            Ok(Envelope::Notify { method, .. }) if method == "event.emit" && saw_lagged_notice => {
+                emits_after_lagged += 1;
             }
             Ok(_) => continue,
             Err(_) => break,
@@ -245,6 +255,10 @@ fn live_daemon_event_stream_delivery_lag_eviction_and_disconnect() {
     assert!(
         saw_lagged_notice,
         "expected evicted slow subscriber to receive explicit event.lagged notification"
+    );
+    assert_eq!(
+        emits_after_lagged, 0,
+        "expected zero stale event.emit frames after event.lagged"
     );
 
     // 3. Disconnected subscriber eviction: verify unit-level disconnected path via EventHub::publish.

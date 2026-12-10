@@ -29,3 +29,5 @@ jobs:
         run: python3 scripts/verify-pix-01.py --tier all
       - name: Run 4-tier PIX-02 verification
         run: python3 scripts/verify-pix-02.py --tier all
+      - name: Run live UI SSE integration test
+        run: node tests/ui_sse_integration.mjs

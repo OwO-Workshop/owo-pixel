@@ -1972,6 +1972,7 @@ function initEditorShell() {
       updateConnectionBadge(status);
     },
     onError: (err) => reportRpcError(`stream.${err.kind || "error"}`, err.message),
+    // shortcut: stream onResync refreshes palette only; upgrade when full frame+lock resync endpoint lands.
     onResync: () => { if (state.connectionMode === "connected") palette.syncFromDaemon().catch((err) => reportRpcError("pixel.palette_get", err?.message || err)); },
   });
 
